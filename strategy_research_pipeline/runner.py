@@ -35,12 +35,19 @@ from audit_evidence import TABLE_INLINE_CHARS, render_table
 from account_checks import AccountMismatch, ValuationEvidenceGap, reconcile_account
 from document_extract import verify_bundle
 import forecast_preflight
+import managed_replay
 from market_calendar import TUSHARE_CLIENT, mainland_sessions, refresh_calendar
 from simulation_gate import POLICY as SIMULATION_POLICY, decide as decide_simulation
 import pipeline_mail
+import research_turn
+from research_turn import session_id as research_session
 from score_validation import normalized_ledger, verify_values
 import tushare_probe
-from prompts import AUDIT, RECONSTRUCTION_GUIDE, REPLAY_SAMPLE_GUIDE, RESEARCH, RESEARCH_RESUME, RESEARCH_TOOL_GUIDE
+from prompts import (
+    AUDIT, RECONSTRUCTION_GUIDE, REPLAY_EVIDENCE, REPLAY_SAMPLE_GUIDE, REPLAY_SETUP,
+    RESEARCH, RESEARCH_FINISH, RESEARCH_RESUME, RESEARCH_RULES, RESEARCH_TOOL_GUIDE,
+    STAGED_IMPLEMENTATION, STAGED_PLAN,
+)
 from v1_handoff import (
     DataPending, TEMPORARY_DATA, atomic_text, check_replay_seal, check_research_freeze, check_rule_contract, declared_proxy_use, digest,
     expected_sessions, history_problem, inside, ledger_rows,
@@ -68,6 +75,7 @@ BENCHMARK = ROOT / 'strategy_benchmark_v1/evaluate.py'
 PIPELINE_MAIL = Path(os.environ['LOCALAPPDATA']) / 'QuantResearchPipeline' / 'mail.json'
 RESEARCH_MODEL = 'gpt-6.2-sol'
 RESEARCH_EFFORT = 'high'
+IMPLEMENTATION_EFFORT = 'medium'
 AUDIT_MODEL = 'gpt-6.2-sol'
 AUDIT_EFFORT = 'max'
 AUDIT_CONTEXT_WINDOW = 872_000
@@ -122,6 +130,20 @@ RESEARCH_SCHEMA = schema_object({
     'status': {'type': 'string', 'enum': ['official', 'diagnostic', 'scope_excluded',
                                          *(status for status in RESEARCH_STOPS if status!='rules_pending')]},
     'reason': STRING,
+})
+PLAN_SCHEMA = schema_object({
+    'status': {'type':'string','enum':['frozen','scope_excluded','rules_missing','history_short',
+                                       'data_pending','evidence_missing','source_pending']},
+    'reason': STRING,
+})
+IMPLEMENTATION_SCHEMA = schema_object({
+    **RESEARCH_SCHEMA['properties'],
+    'status': {'type':'string','enum':['replay_ready','implementation_blocked',
+                                     *RESEARCH_SCHEMA['properties']['status']['enum']]},
+})
+REPAIR_SCHEMA = schema_object({
+    **RESEARCH_SCHEMA['properties'],
+    'status': {'type':'string','enum':['implementation_blocked',*RESEARCH_SCHEMA['properties']['status']['enum']]},
 })
 AUDIT_SCHEMA = schema_object({
     'checks': {'type': 'array', 'items': schema_object({
@@ -625,6 +647,14 @@ class BackendUnavailable(ModelError):
     """A shared transport or model service failure."""
 
 
+class CandidateBusy(ModelError):
+    """The previous controller's WSL turn or replay still owns this candidate."""
+
+
+class ResearchHandoffError(ValueError):
+    """A staged handoff could not be verified."""
+
+
 class ExecutionPolicyBlocked(RuntimeError):
     pass
 
@@ -654,23 +684,6 @@ def wsl_path(path):
 
 def wsl_command(directory, *args):
     return ['wsl.exe','-d',WSL_DISTRO,'--cd',wsl_path(directory),'--exec',*map(str,args)]
-
-
-def research_session(log_path):
-    if log_path.is_file():
-        with log_path.open(encoding='utf-8', errors='replace') as log:
-            for line in log:
-                # A UTF-16LE WSL startup error can leave a NUL after its final newline.
-                line = line.lstrip('\x00\ufeff')
-                if not line.startswith('{"type":"thread.started"'):
-                    continue
-                try:
-                    thread_id = json.loads(line).get('thread_id', '')
-                except ValueError:
-                    continue
-                if re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', thread_id):
-                    return thread_id
-    return None
 
 
 def recover_research_answer(log_path, answer_path, request_sha):
@@ -747,10 +760,49 @@ def audit_response_matches(job, phase, dispatch, result_path):
     return isinstance(answer,dict) and answer==read_json(result_path)
 
 
-def model_run(job, phase, instruction, model, audit=False, source_only=False):
+def staged_response(job, phase, instruction, command, model, effort, schema, proof):
+    global MODEL_SERVICE_LAST_OK
+    token = sha256(json.dumps([model,effort,schema,proof,instruction]).encode('utf-8')).hexdigest()
+    log,stderr,_,dispatch = research_turn.paths(job,phase)
+    answer = research_turn.cached(job,phase,token)
+    if answer is None:
+        request = dict(request_sha256=token,model=model,effort=effort,command=command,instruction=instruction)
+        launcher = wsl_command(job,WSL_PYTHON,'-B',wsl_path(HERE/'research_turn.py'),phase)
+        transport = job/f'{phase}.transport.log'
+        offset = transport.stat().st_size if transport.is_file() else 0
+        with transport.open('ab') as stream:
+            result = subprocess.run(launcher,input=json.dumps(request),encoding='utf-8',cwd=job,
+                                    stdout=stream,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode==research_turn.BUSY:
+            raise CandidateBusy('原 WSL 研究回合仍在运行，待接续同一会话')
+        if result.returncode==research_turn.REQUEST_CHANGED:
+            raise ResearchHandoffError('本阶段的有效请求或输出与已有回执不一致')
+        if result.returncode:
+            receipt = read_json(dispatch) if dispatch.is_file() else {}
+            errors = appended_log_tail(transport,offset)
+            output = ''
+            if receipt.get('request_sha256')==token:
+                if log.is_file():
+                    output = appended_log_tail(log,receipt['log_offset'])
+                if stderr.is_file():
+                    errors += appended_log_tail(stderr,receipt['stderr_offset'])
+            if not (job/'evidence.md').is_file() and 'blocked by policy' in (output+errors).lower():
+                raise ExecutionPolicyBlocked('WSL 研究会话的文件命令被执行策略拒绝，原文保留待继续')
+            raise model_failure(phase,model,result.returncode,output,errors,True)
+        answer = research_turn.cached(job,phase,token)
+        MODEL_SERVICE_LAST_OK = time.monotonic()
+    if (not isinstance(answer,dict) or answer.keys()!=schema['properties'].keys()
+            or answer['status'] not in schema['properties']['status']['enum']
+            or not isinstance(answer['reason'],str)):
+        raise ModelError(f'{phase} 缺少与本次派发匹配的结构化结果')
+    save_json(job/f'{phase}_decision.json',answer)
+    return answer
+
+
+def model_run(job, phase, instruction, model, audit=False, source_only=False, *, stage=None, proof=None):
     global MODEL_SERVICE_LAST_OK
     result_path = job/f'{phase}_decision.json'
-    if result_path.is_file():
+    if stage is None and result_path.is_file():
         if audit:
             previous = read_json(inside(job,'audit_dispatch.json'))
             if previous.get('sha256') != sha256(instruction.encode('utf-8')).hexdigest():
@@ -760,7 +812,7 @@ def model_run(job, phase, instruction, model, audit=False, source_only=False):
         return read_json(result_path)
     research = not (audit or source_only)
     log_path = job/f'{phase}.jsonl'
-    if research:
+    if research and stage is None:
         request_sha = sha256(json.dumps([model,RESEARCH_EFFORT,instruction]).encode('utf-8')).hexdigest()
         recovered = recover_research_answer(log_path,job/f'.{phase}.answer.json',request_sha)
         if recovered is not None:
@@ -776,9 +828,14 @@ def model_run(job, phase, instruction, model, audit=False, source_only=False):
     try:
         schema = surface/f'{phase}_schema.json'
         final = surface/f'.{phase}.answer.json'
-        schema_type = AUDIT_SCHEMA if audit else RULE_REVIEW_SCHEMA if source_only else RESEARCH_SCHEMA
+        schema_type = {'plan':PLAN_SCHEMA,'implement':IMPLEMENTATION_SCHEMA,'repair':REPAIR_SCHEMA}.get(stage)
+        if schema_type is None:
+            schema_type = AUDIT_SCHEMA if audit else RULE_REVIEW_SCHEMA if source_only else RESEARCH_SCHEMA
+        if stage is not None:
+            _,_,final,_ = research_turn.paths(job,phase)
         save_json(schema,schema_type)
-        final.unlink(missing_ok=True)
+        if stage is None:
+            final.unlink(missing_ok=True)
         if audit:
             packet = surface/'audit_evidence.txt'
             payload = instruction.encode('utf-8')
@@ -787,7 +844,7 @@ def model_run(job, phase, instruction, model, audit=False, source_only=False):
                                   'audit',wsl_path(packet),WSL_CODEX)
             path_arg = wsl_path
         elif research:
-            command = wsl_command(surface,WSL_CODEX)
+            command = [WSL_CODEX] if stage is not None else wsl_command(surface,WSL_CODEX)
             path_arg = wsl_path
         else:
             command = [str(codex_binary())]
@@ -803,7 +860,7 @@ def model_run(job, phase, instruction, model, audit=False, source_only=False):
             instruction += RESEARCH_TOOL_GUIDE.format(
                 tools=shlex.join([WSL_PYTHON,'-B',wsl_path(HERE/'research_tools.py')]),
                 probe=shlex.join([WSL_PYTHON,'-B',wsl_path(HERE/'tushare_probe.py')]))
-        effort = AUDIT_EFFORT if audit else RESEARCH_EFFORT
+        effort = AUDIT_EFFORT if audit else IMPLEMENTATION_EFFORT if stage in ('implement','repair') else RESEARCH_EFFORT
         command += ['exec','--skip-git-repo-check',
                    '--disable','memories','--disable','apps','-c','approval_policy="never"',
                    '--sandbox','read-only' if audit or source_only else 'workspace-write',
@@ -816,6 +873,10 @@ def model_run(job, phase, instruction, model, audit=False, source_only=False):
             command += ['-c','sandbox_workspace_write.network_access=true','-c','web_search="live"']
         if audit:
             command += ['-c',f'model_context_window={AUDIT_CONTEXT_WINDOW}']
+        if stage is not None:
+            # The WSL supervisor chooses and resumes the original thread while
+            # holding the lease, so a restarted controller cannot race the CLI.
+            return staged_response(job,phase,instruction,command,model,effort,schema_type,proof)
         stderr_path = job/f'{phase}.stderr.log'
         session_id = research_session(job/'research.jsonl') if research else None
         continuation = phase in ('evidence_review','coverage_review','rule_gap_review','scope_review',
@@ -1565,8 +1626,11 @@ def verified_proxy_receipts(job, protocol):
     return proxy_receipts(proxy_approval(protocol),lambda name: inside(job,name),digest)
 
 
-def has_scoring_artifacts(job):
+def has_scoring_artifacts(job, require_handoff=True):
     if not (job/'freeze_receipt.json').is_file():
+        return False
+    if (require_handoff and (job/research_turn.STAGES).is_file()
+            and not (job/managed_replay.BOOK).is_dir() and not (job/'research_handoff.json').is_file()):
         return False
     if any((job/name).is_file() for name in ('v1_ledger_revision.json','compatible_replay_receipt.json',
                                              'compatible_replay_pointer.json')):
@@ -1691,8 +1755,10 @@ def forecast_start(job):
     return assessment,probe
 
 
-def reconstruct_before_stop(job, out, continuation):
+def reconstruct_before_stop(job, out, turn):
     if out['status'] not in ('evidence_missing','invalid_replay','data_pending','official','diagnostic'):
+        return out
+    if (job/managed_replay.WORK/'failure.json').is_file():
         return out
     coverage_note = ''
     if (job/'history_coverage.json').is_file():
@@ -1705,8 +1771,115 @@ def reconstruct_before_stop(job, out, continuation):
             pass
         else:
             coverage_note = ' 已记录部分数据区间不足。先核对是否为核心输入、有无已验证的代理。核心历史确实不足就只记录覆盖。'
-    return model_run(job,'reconstruction_review',continuation+RECONSTRUCTION_GUIDE+coverage_note+
-                     '\n本次尚未定位到可交接的账本。请在原会话完成这次补核。先前说明：'+safe_text(out['reason']),RESEARCH_MODEL)
+    return turn('reconstruction_review',RECONSTRUCTION_GUIDE+coverage_note+
+                '\n本次尚未定位到可交接的账本。请在原会话完成这次补核。先前说明：'+safe_text(out['reason']))
+
+
+def staged_job(job, source_id, phase):
+    marker = job/research_turn.STAGES
+    mode = dict(version=1,source_id=source_id)
+    if marker.is_file():
+        if read_json(marker)!=mode:
+            raise ResearchHandoffError('研究阶段记录与原文候选不符')
+        return True
+    if (phase=='research' and (job/'source.pdf').is_file()
+            and not any((job/name).exists() for name in ('research.jsonl','research_decision.json',
+                                                        'freeze_receipt.json','replay_decision.json'))):
+        save_json(marker,mode)
+        return True
+    return False
+
+
+def program_result(job):
+    try:
+        receipt = managed_replay.published(job)
+    except (OSError,ValueError,TypeError,KeyError,AttributeError) as exc:
+        raise ResearchHandoffError(f'自动回放完成回执需要复核：{safe_text(exc)}') from exc
+    return dict(status='official',reason=f'程序已完成 {receipt["rows"]} 日含费回放，等待流水线独立核账。')
+
+
+def run_program_replay(job, source_id):
+    managed_replay.arm(job,source_id)
+    work = job/managed_replay.WORK
+    with (work/'transport.log').open('ab') as log:
+        result = subprocess.run(wsl_command(job,WSL_PYTHON,'-B',wsl_path(HERE/'managed_replay.py')),
+                                cwd=job,stdout=log,stderr=subprocess.STDOUT,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode==managed_replay.BUSY:
+        raise CandidateBusy('原 WSL 回测进程仍在运行，待接续已有执行')
+    if result.returncode in (-1,0xffffffff):
+        raise BackendUnavailable('WSL 程序回放环境暂不可用，已封存的产物保留待续跑')
+    if result.returncode:
+        raise ModelError(f'程序回放传输退出 {result.returncode}，详见 {managed_replay.WORK}/transport.log')
+    if (job/managed_replay.BOOK).is_dir():
+        return program_result(job),None
+    failure = read_json(inside(work,'failure.json'))
+    if failure.get('request_sha256')!=digest(inside(work,'request.json')):
+        raise ResearchHandoffError('程序回放失败回执与本次请求不一致')
+    return None,f'{safe_text(failure["reason"])}。执行日志 {failure["log"]}'
+
+
+def staged_freeze(job, source_id, expected=None):
+    try:
+        check_research_freeze(job,source_id)
+        binding = digest(job/'freeze_receipt.json')
+        if expected is not None and binding!=expected:
+            raise ValueError('冻结回执与开始实现时不一致')
+        return binding
+    except (OSError,ValueError,KeyError,TypeError,AttributeError) as exc:
+        raise ResearchHandoffError(f'研究接力的冻结回执未通过核验：{safe_text(exc)}') from exc
+
+
+def staged_research(db, row, job, source_id, phase, context, replay_context, feedback):
+    freeze = job/'freeze_receipt.json'
+    if not freeze.is_file():
+        plan = model_run(job,f'{phase}_plan',RESEARCH_RULES+context+feedback+STAGED_PLAN,
+                         RESEARCH_MODEL,stage='plan',proof=row['sha'])
+        if has_scoring_artifacts(job,require_handoff=False):
+            raise ResearchHandoffError('规则设计阶段意外生成了主账本，需复核事前冻结及执行记录')
+        if plan['status']!='frozen':
+            return plan
+    binding = staged_freeze(job,source_id)
+    # The initial implementation phase has a stable name even when a scope
+    # or coverage review made the first valid freeze.
+    name = 'research_implementation'
+    if phase.startswith('data_retry') or (phase=='reconstruction_review'
+                                          and (job/f'{name}_decision.json').is_file()):
+        name = f'{phase}_implementation'
+    advance = feedback if name!='research_implementation' else ''
+    update(db,row['sha'],status='replay',detail='已冻结，同一会话用 Medium 实现及核对小样本',candidate=source_id)
+    summarize(db)
+    emit(f'replay {row["title"]} 冻结方案已交给同会话实现')
+    result = model_run(job,name,REPLAY_SETUP+REPLAY_EVIDENCE+replay_context+advance+STAGED_IMPLEMENTATION,
+                       RESEARCH_MODEL,stage='implement',proof=binding)
+    staged_freeze(job,source_id,binding)
+    if result['status']=='replay_ready':
+        try:
+            update(db,row['sha'],status='replay',detail='已封存，程序独立运行全期回测')
+            summarize(db)
+            emit(f'replay {row["title"]} 程序执行已封存的 Python 回测')
+            out, problem = run_program_replay(job,source_id)
+            if out is not None:
+                return out
+        except ResearchHandoffError:
+            raise
+        except (OSError,ValueError,KeyError,TypeError,AttributeError) as exc:
+            problem = safe_text(exc)
+        staged_freeze(job,source_id,binding)
+        repair = ('\n自动回放或交接未完成。失败依据：'+problem+
+                  '\n沿用原冻结及小样本预期，保留失败现场和锁定文件。修正实现与证据时可在独立子目录重新封存，'
+                  '按同一协议实际补做回测并用 --select-correction 登记。缺关键数据或仍不能完成时说明实际原因。'
+                  '只在规则和数据已核实而仍无法可靠实现时，返回 implementation_blocked 供高阶模型接续。')
+        result = model_run(job,f'{name}_repair',REPLAY_SETUP+REPLAY_EVIDENCE+RESEARCH_FINISH+replay_context+repair,
+                           RESEARCH_MODEL,stage='repair',proof=binding)
+        staged_freeze(job,source_id,binding)
+    if result['status']=='implementation_blocked':
+        feedback = ('\n实现阶段请求接续：'+safe_text(result['reason'])+
+                    '\n在已冻结的协议内检查并解决技术问题。保留既有封存，用独立修正版回放目录交接。')
+        result = model_run(job,f'{name}_escalation',REPLAY_SETUP+REPLAY_EVIDENCE+RESEARCH_FINISH+replay_context+feedback,
+                           RESEARCH_MODEL,stage='escalate',proof=binding)
+        staged_freeze(job,source_id,binding)
+    return result
 
 
 def research_result(db, row, job, origin):
@@ -1714,6 +1887,10 @@ def research_result(db, row, job, origin):
     legacy = job/'replay_decision.json'
     if legacy.is_file() and not (job/'research.jsonl').is_file() and not (job/'research_decision.json').is_file():
         return read_json(legacy), True
+    if (job/managed_replay.BOOK).is_dir():
+        return program_result(job),False
+    route_path = job/'research_active_route.json'
+    route = read_json(route_path) if route_path.is_file() else None
     phase = 'data_retry'
     pointer = job/'data_retry_probe.json'
     if pointer.is_file():
@@ -1726,6 +1903,9 @@ def research_result(db, row, job, origin):
             if (job/f'{previous_phase}_decision.json').is_file():
                 phase = previous_phase
     if has_scoring_artifacts(job):
+        handoff = job/'research_handoff.json'
+        if handoff.is_file():
+            return read_json(handoff)['decision'],False
         for decision in (job/f'{phase}_decision.json',job/'forecast_alternative_decision.json',job/'scope_review_decision.json',
                          job/'reconstruction_review_decision.json',job/'research_decision.json'):
             if decision.is_file():
@@ -1734,9 +1914,9 @@ def research_result(db, row, job, origin):
     if alternative_path.is_file() and row['status']=='forecast_alternative':
         return read_json(alternative_path),False
     retry = job/'data_retry_request.json'
-    forecast, probe = forecast_start(job)
+    forecast, probe = ({},None) if route else forecast_start(job)
     alternative = forecast.get('action')=='alternative'
-    if probe is None and not alternative and retry.is_file() and not has_scoring_artifacts(job):
+    if route is None and probe is None and not alternative and retry.is_file() and not has_scoring_artifacts(job):
         probe = replay_data_request(job)
     if probe is not None and probe['status']!='recovered':
         return probe,False
@@ -1755,14 +1935,36 @@ def research_result(db, row, job, origin):
                f'\n量化工作流技能：{wsl_path(SKILLS/"quant-strategy-workflow/SKILL.md")}。'
                f'\n现有 Tushare 只读客户端：{wsl_path(TUSHARE_CLIENT)}。'
                f'\n后台取得的沪深交易日历：{wsl_path(calendar)}。'
-               f'\n冻结命令（从当前研究目录执行）：{command}'
-               f'\n封存小样本预期：{sample_command}\n核小样本并锁定回放：{seal_command}\n'+REPLAY_SAMPLE_GUIDE)
-    continuation = RESEARCH_RESUME + context
+               f'\n冻结命令（从当前研究目录执行）：{command}')
+    if (job/'study_brief.md').is_file():
+        context += '\n本轮的固定研究范围见当前目录的 study_brief.md，先读后执行。'
+    replay_context = (context+f'\n封存小样本预期：{sample_command}\n核小样本并锁定回放：{seal_command}\n'
+                      +REPLAY_SAMPLE_GUIDE)
+
+    def turn(phase, feedback=''):
+        if staged_job(job,origin['id'],phase):
+            active = dict(phase=phase,feedback=feedback)
+            if not route_path.is_file():
+                save_json(route_path,active)
+            elif read_json(route_path)!=active:
+                raise ResearchHandoffError('研究接续阶段与本次派发不一致')
+            out = staged_research(db,row,job,origin['id'],phase,context,replay_context,feedback)
+            save_json(job/f'{phase}_decision.json',out)
+            if has_scoring_artifacts(job,require_handoff=False):
+                save_json(job/'research_handoff.json',dict(phase=phase,decision=out))
+            route_path.unlink()
+            return out
+        prompt = RESEARCH if phase=='research' else RESEARCH_RESUME
+        return model_run(job,phase,prompt+replay_context+feedback,RESEARCH_MODEL)
     if not retry.is_file():
         update(db,row['sha'],status='research',detail='同一会话负责核对原文、冻结、回测与补证',candidate=origin['id'])
     summarize(db)
     emit(f'research {row["title"]} 同会话复现、回测和补证')
-    if alternative:
+    if route is not None:
+        out = turn(route['phase'],route['feedback'])
+        if route['phase']=='research' and not has_scoring_artifacts(job):
+            out = reconstruct_before_stop(job,out,turn)
+    elif alternative:
         branch_ids = ', '.join(forecast['branch_ids'])
         feedback = (f'\n券商预测接口仍缺该主方案所需的数据。先按原页检查独立候选 {branch_ids}，'
                     '选择不依赖券商预测且能保留各自机制的分支。核实覆盖，满足后冻结、回测和核账。'
@@ -1770,9 +1972,9 @@ def research_result(db, row, job, origin):
         if research_session(job/'research.jsonl'):
             update(db,row['sha'],status='forecast_alternative',
                    detail='券商预测待补，继续核对有原文依据的独立分支',retry_after=0)
-            out = model_run(job,'forecast_alternative',continuation+feedback,RESEARCH_MODEL)
+            out = turn('forecast_alternative',feedback)
         else:
-            out = model_run(job,'research',RESEARCH+context+feedback,RESEARCH_MODEL)
+            out = turn('research',feedback)
     elif retry.is_file() or probe is not None:
         feedback = '\n同一候选的取数暂时失败。仅重试受影响的数据请求，复用已完成产物；缺口仍在就明确落盘。'
         if probe is not None:
@@ -1780,13 +1982,13 @@ def research_result(db, row, job, origin):
             feedback = (f'\n程序已用原参数取回 {probe["rows"]} 行数据。回执 {probe["receipt"]}，'
                         f'原始表 {probe["data"]}。从此回执继续核对可用范围和时点，复用此数据。')
         if research_session(job/'research.jsonl') or retry.is_file():
-            out = model_run(job,phase,continuation+feedback+RECONSTRUCTION_GUIDE,RESEARCH_MODEL)
+            out = turn(phase,feedback+RECONSTRUCTION_GUIDE)
         else:
-            out = model_run(job,'research',RESEARCH+context+feedback,RESEARCH_MODEL)
+            out = turn('research',feedback)
     else:
-        out = model_run(job,'research',RESEARCH+context,RESEARCH_MODEL)
+        out = turn('research')
         if not has_scoring_artifacts(job):
-            out = reconstruct_before_stop(job,out,continuation)
+            out = reconstruct_before_stop(job,out,turn)
     if has_scoring_artifacts(job):
         return out,False
     remaining = remaining_branch_review(job,out['status'])
@@ -1795,8 +1997,8 @@ def research_result(db, row, job, origin):
                     '主方案确实无法实施时，按原文优先级和数据可得性事前选一套可行的独立方案，在本会话冻结并回放。'
                     '对照和参数变体单列。都不可做时逐项说明范围或数据缺口。')
         try:
-            out = model_run(job,'scope_review',continuation+feedback,RESEARCH_MODEL)
-        except (BackendUnavailable,ExecutionPolicyBlocked):
+            out = turn('scope_review',feedback)
+        except (BackendUnavailable,CandidateBusy,ExecutionPolicyBlocked,ResearchHandoffError):
             raise
         except ModelError as exc:
             out = {**out,'reason':f'{out["reason"]}。其他独立分支待核。{safe_text(exc)}'}
@@ -1810,10 +2012,10 @@ def research_result(db, row, job, origin):
                         '核对原文与配套材料，至少落实一个有依据的重建思路。'
                         '可保留机制时按同一任务继续冻结和回测。确认无解时保存 rule_gap.json。')
             try:
-                out = model_run(job,'rule_gap_review',continuation+feedback,RESEARCH_MODEL)
+                out = turn('rule_gap_review',feedback)
                 if out['status']=='rules_missing':
                     validate_rule_gap(job)
-            except (BackendUnavailable,ExecutionPolicyBlocked):
+            except (BackendUnavailable,CandidateBusy,ExecutionPolicyBlocked,ResearchHandoffError):
                 raise
             except (ModelError,OSError,ValueError,KeyError) as problem:
                 out = dict(status='rules_pending',reason=f'核心规则缺口尚未核实：{safe_text(problem)}')
@@ -1826,12 +2028,12 @@ def research_result(db, row, job, origin):
             feedback = (f'\n上次报告历史不足，但缺少可核证的依据（{safe_text(exc)}）。'
                         '按原任务补历史覆盖证据。若有可用长区间或已有合格账本，继续完成研究。')
             try:
-                out = model_run(job,'coverage_review',continuation+feedback,RESEARCH_MODEL)
+                out = turn('coverage_review',feedback)
                 if out['status']=='history_short':
                     validate_short_history(job)
             except DataPending as exc:
                 out = dict(status='data_pending',reason=safe_text(exc),retryable=exc.retryable)
-            except (BackendUnavailable,ExecutionPolicyBlocked):
+            except (BackendUnavailable,CandidateBusy,ExecutionPolicyBlocked,ResearchHandoffError):
                 raise
             except (ModelError,OSError,ValueError,TypeError) as exc:
                 out = dict(status='evidence_missing',reason=f'历史不足尚未核实：{safe_text(exc)}')
@@ -2001,6 +2203,11 @@ def process(db, row):
     else:
         try:
             out, legacy = research_result(db,row,job,origin)
+        except ResearchHandoffError as exc:
+            state('handoff_pending',safe_text(exc),candidate=origin['id'])
+            return
+        except CandidateBusy:
+            raise
         except (ModelError,DataPending) as exc:
             if not has_scoring_artifacts(job):
                 raise
@@ -2064,6 +2271,8 @@ def process(db, row):
             assert_scored_book(job,submission,ledger,read_json(result_path))
         else:
             book,revision = select_scoring_book(job,protocol)
+            if book==job/managed_replay.BOOK:
+                managed_replay.published(job)
             if not (book/protocol['v1_preflight']['ledger_path']).is_file():
                 state('handoff_pending','回放交接尚无对应的逐日净值账本',candidate=identifier)
                 return
@@ -2365,6 +2574,10 @@ def process_candidate(row, source_only):
             summarize(db)
             emit(f'共用服务待恢复，候选保留 {row["title"]} {safe_text(exc)}')
             return 'backend_wait'
+        except CandidateBusy as exc:
+            update(db,row['sha'],status='fault',detail=safe_text(exc),retry_after=time.time()+30)
+            summarize(db)
+            emit(f'候选前次运行仍在收尾 {row["title"]} {safe_text(exc)}')
         except SourceUnavailable as exc:
             update(db,row['sha'],status='awaiting_source',detail=safe_text(exc))
             summarize(db)
@@ -2416,7 +2629,8 @@ def run(watch, source_only=False, workers=None, priority_sha=None):
         watcher = InboxWatcher() if watch else None
         try:
             emit(f'Windows 后台处理已启动，最多并行 {workers} 份，PID {os.getpid()}')
-            emit(f'模型配置：研究 {RESEARCH_MODEL}/{RESEARCH_EFFORT}，独立审计 {AUDIT_MODEL}/{AUDIT_EFFORT}')
+            emit(f'模型配置：规则设计 {RESEARCH_MODEL}/{RESEARCH_EFFORT}，同会话实现 {IMPLEMENTATION_EFFORT}，'
+                 f'独立审计 {AUDIT_MODEL}/{AUDIT_EFFORT}')
             if not source_only:
                 emit(f'独立审计上下文：{AUDIT_CONTEXT_WINDOW:,} tokens')
                 emit('已启用正式长回放前的小样本核验')

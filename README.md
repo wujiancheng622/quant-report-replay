@@ -5,7 +5,7 @@
 ## 工作流
 
 1. Windows 后台从本机收件目录读取已下载完成的 PDF，按内容指纹去重并入队。
-2. 每篇在独立 WSL 会话内判读策略、准备数据和复现。原文未披露的细节可在有依据时补齐，并标为本地重构。规则和回放输入在回测前冻结。
+2. 每篇新研究用 GPT‑6.2 Sol High 冻结规则，在同一个 WSL 研究会话中以 Medium 接续实现和小样本核对。封存的可独立执行入口由程序跑全期回测。有据补齐的方案登记为本地重构。
 3. 程序复核交易日历及扣费账本。统一对合格的冻结长账本做 V1 评分。证据缺口随 PASS 进入审计，可能影响 FAIL 的缺口保留待复核。
 4. 正式 V1 PASS 后开独立会话做 22 项检查。已确认的严重问题拦截准入，关键缺口留待核，一般观察项随报告保留。
 5. 程序把结果写入本机汇总和通知回执。邮箱已配置时可发通知。模拟账户的安排由用户决定。
@@ -32,6 +32,7 @@ python -m pytest -q strategy_benchmark_v1
 
 ```powershell
 python strategy_research_pipeline/smoke_workflow.py
+python strategy_research_pipeline/smoke_staged.py
 python strategy_research_pipeline/runner.py watch
 ```
 
@@ -45,3 +46,5 @@ python strategy_research_pipeline/runner.py watch
 - 停止后台时，在运行目录创建 `STOP` 文件，等在手任务完成；恢复前移走该标记。
 
 研究命令可通过 `research_tools.py` 分页列目录和记录完整日志。Tushare 请求回执支持由后台按接口退避重试，取得数据后接续原研究会话。
+
+[分阶段执行与恢复说明](strategy_research_pipeline/README.md#回测派发与中断恢复)

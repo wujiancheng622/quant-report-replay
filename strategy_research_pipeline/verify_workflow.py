@@ -96,6 +96,9 @@ def check_row(row, received, catalog, origins, counters, reviews):
     if (job/'document'/'manifest.json').is_file():
         runner.verify_bundle(job/'document',sha)
         counters['verified_document_bundles'] += 1
+    if (job/runner.managed_replay.BOOK).is_dir():
+        runner.managed_replay.published(job)
+        counters['verified_program_replays'] += 1
     record = catalog.get(row['candidate'])
     if row['candidate'] and (not record or record.get('pdf_sha256')!=sha):
         raise ValueError('队列候选与来源台账的文件指纹不一致')

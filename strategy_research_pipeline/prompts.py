@@ -1,7 +1,7 @@
 """Instructions for separate, non-interactive research and audit sessions."""
 
-RESEARCH = """
-你负责这份研报从读原文到含费回测的完整研究。当前会话内接续核对、补规则、取数、冻结、实现、核账和查证。
+RESEARCH_RULES = """
+原文核对、补规则、取数、冻结、实现和回测使用同一个研究会话。
 先读量化策略研究和工作流技能，按本研究任务的约定执行。用目录及页码整理原文结构，再按页段核对完整策略规则。
 source_extract.json 里的 first_line 和 last_line 对应 source.txt 的原文正文行。较旧任务可用 rg -n 定位 PDF 页分隔符。
 检查主方案和独立分支时要读对应原文页及必要的相邻页。若有 document/index.md，先从索引定位，
@@ -61,7 +61,7 @@ missing 写明具体无法定义的规则，source_pages 是对应原文页码�
 
 写 evidence.md，包含原文位置、重建假设、真实覆盖预热、代理、首单与成本、尝试过的补证和结论。
 冻结前允许计算规则与微样本核验，不读取本次主区间策略收益。准备好唯一 protocol.json 后，立刻在同一会话执行
-下方给出的冻结命令。命令报错时先按原因修正证据或合同，成功后继续实际运行；不写或改 freeze_receipt.json。
+下方给出的冻结命令。命令报错时先按原因修正证据或合同；不写或改 freeze_receipt.json。
 协议包含 strategy_id（下方原文 ID）、strategy_version、source_kind（original 或 reconstruction）、source_pages、
 信号与交易、成本、样本及证据。screening_scope 仅记录事前预期（official 或 diagnostic）。后台用账本长度、日历、
 冻结指纹和可证实的错账决定是否评分。v1_preflight 对象必须预先写 planned_start、planned_end（实际账本首末日 ISO 日期）、
@@ -81,13 +81,18 @@ basis（日期和验收依据）、files（真实核验文件的相对路径数�
 回测前把 universe、signal、rebalance、allocation、execution、data_availability 六项写入协议的 rule_contract。
 每项写 rule（可执行定义）、kind（paper 原文、assumption 本地补法或 mixed 两者都有）及 basis（页码与有据补法）。
 正式送检使用这个事前冻结的规则记录。不要为补交接资料补填或修改已冻结的规则。
+"""
 
+REPLAY_SETUP = """
 冻结成功后准备小样本、代码和原始数据。主回测前写 replay_inputs.json，含 entrypoint（运行脚本相对路径）
 和 files（回测入口、它使用的模块、样本依据及实际输入快照的相对路径数组）。锁定回放命令会先核对小样本，
-收到回执后再跑全长账本。
+收到回执才可以跑全长账本。
 发现实现错误要先保留原证据，按冻结规则重建兼容输入或由台账重开复验，不覆盖已有锁定文件或按收益改方案。
 修正版放在子目录并自行检查完整冻结、封存及核账。在原研究目录调用同一个 v1_handoff.py，
 带 --source-id <原文 ID> --select-correction <相对修正版账本路径> 参数登记唯一评分版本。
+"""
+
+REPLAY_EVIDENCE = """
 核查信号和成交时点、现金与实际持仓、成本及日历覆盖。定位账务问题时可调用下方的只读核账工具，
 优先复用核账结果并定点检查异常。保存结论、逐日净值与交易证据。replay.md 记录已执行区间、核验、可复核限制及未闭合的原因。
 只在长账本实际完成且证据仍有局限时返回 diagnostic。若后续实查证实有效历史不足，直接停止并返回 history_short。
@@ -135,8 +140,37 @@ quotes、fee_schedule 和权益原始依据要列入事前锁定的 replay_input
 原文、协议和主账本由调度器自动附带。大量日文件和大表留在研究目录，交接代表性原始样例、关键证据及原表的
 覆盖和指纹清单。单个文件不超过 800,000 字节，所有交接材料文本不超过 620,000 字符。相对路径不得包含
 复现评价、已有评分、报告或凭据。
+"""
+
+RESEARCH_FINISH = """
 最终仅返回 status 和 reason，status 为 official、diagnostic、history_short、evidence_missing、rules_missing
 、source_pending、data_pending、invalid_replay 或 scope_excluded。写完产物再结束本回合。
+"""
+
+RESEARCH = RESEARCH_RULES + REPLAY_SETUP + REPLAY_EVIDENCE + RESEARCH_FINISH
+
+STAGED_PLAN = """
+本回合核对原文、策略定义、数据覆盖及成本并冻结计划。取数和覆盖探测、小样本的原始依据可以准备好留给下一回合。
+一旦冻结命令成功，保留 evidence.md、数据回执、protocol.json 及冻结回执，返回 status=frozen 及简短 reason。
+完整回放的代码实现和回测由后续回合接力。本回合禁止运行全期策略或生成正式账本。
+无法冻结时按上文保存依据，返回 history_short、evidence_missing、rules_missing、source_pending、data_pending 或 scope_excluded。
+"""
+
+STAGED_IMPLEMENTATION = """
+同一个研究会话进入代码实现。先核对 evidence.md、不可变的 protocol.json 和有效冻结回执，按已披露规则执行。
+沿用已核实的取数和代码；准备缺失的数据、样本预期、实现和送检证据。已锁规则、区间、交易与成本只读。
+优先把程序整理为用项目 WSL Python 在工作目录直接运行、无需参数也无需取数的入口。
+管理式入口在独立的工作副本运行，所有研究输入、依赖和证据准备文件都用相对路径。
+入口在当前工作目录写出唯一主账本及所需的成交、持仓、权益事件和信号证据。
+在 replay_inputs.json 中写 execution="pipeline-python-v1"，连同完整 files 清单执行 --seal-replay。
+如有事前即可准备的核账清单 account_evidence.json、独审清单 audit_inputs.json 或回放说明 replay.md，也列入 files。
+如用 submission_evidence_draft.json，列入 files，按正式交接结构填写，v1_readiness 留 blockers 与 observations；
+ledger_sha256 由程序从实际生成的账本补写。也可在入口生成已绑定实际账本的 submission_evidence.json。
+封存成功后可以完成小样本和交接文件的验证。将全期运行留给程序，返回 status=replay_ready、reason 说明交接。
+此时账本和成交输出尚待程序生成，允许证据清单引用将生成的文件。复用脚本时也要支持独立核验的小样本接口。
+遇到确实需要非标准入口或无法在工作副本复算的任务，仍可按同一协议在本会话实际运行、核账和交接，
+沿用原研究的返回状态。复杂任务可以走此路径；使用这一路径时不要填写管理式 execution 标志，也无需等待下一回合。
+规则和数据已经核实，但当前回合无法可靠完成实现时，可返回 implementation_blocked，reason 写具体技术问题和已保存的产物。
 """
 
 RECONSTRUCTION_GUIDE = """

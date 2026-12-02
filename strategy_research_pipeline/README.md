@@ -37,7 +37,16 @@ Start-Process -FilePath 'D:\src\qmt_gate\.venv\Scripts\python.exe' `
 
 ## 现行处理规则
 
-Windows 保留收件、队列、V1 评估、独立初审和通知。完整模式 `watch` 为每份研报在 WSL 启动一个独立的 Sol High 研究会话，连续完成读原文、取数、冻结、回测、核账和补证。技术中断后按该篇的会话 ID 接续。同一 Windows 调度器直接接手 V1 数值评分，只有 V1 PASS 才另开 GPT‑6.2 Sol Max 独立审计会话。`--workers` 可覆盖并行数，只读原文模式 `watch-source` 默认同时处理一份。研究产物在共享目录，清单路径相对研究目录。WSL 使用本机隔离 Python 环境 `/home/wjc/.local/share/codex-research-venv`。
+Windows 处理收件、队列、V1 评估、独审派发和通知。完整模式 `watch` 对每篇新研究在 WSL 用 GPT‑6.2 Sol High 核对原文、数据时点和覆盖，冻结唯一复现方案。冻结回执通过核验后，在该篇的同一 Codex 会话内用 Medium 准备数据、代码、小样本和送检材料。已经开始的旧版研究沿原会话、原流程续办。V1 PASS 后使用另一独立的 GPT‑6.2 Sol Max 会话审计。
+
+`--workers` 设置同时处理的材料数。只读原文模式 `watch-source` 默认处理一份。每篇的全部阶段占用同一个工位。研究产物保存在共享目录，清单路径相对研究目录。WSL 使用本机的 `/home/wjc/.local/share/codex-research-venv`。
+
+### 回测派发与中断恢复
+
+1. 初始会话 ID 在 `research.jsonl`。派发回执绑定有效模型、推理等级、请求、冻结版本和实际会话输出。`research_plan_dispatch.json`、`research_implementation_dispatch.json` 记录两个正常阶段。调度器中断后先接续其尚在处理的阶段，已经完成的回执直接复用。每篇 WSL 会话有独立进程锁。
+2. 回放入口能用工作目录内的封存快照直接复算时，`replay_inputs.json` 登记 `execution="pipeline-python-v1"`。程序用同一 WSL Python 运行已封存的入口，只传入固定的 `-B` 和入口脚本。先校验原文、冻结方案、小样本、代码和数据指纹。在工作副本生成完整结果，退出成功并核对指纹、冻结日历及权益后，才发布 `managed_replay_book/`。`replay_execution.json` 绑定程序请求与实际账本。
+3. 回测过程和失败产物保存于 `.managed-replay/`。上一进程在运行时等待该任务接续。进程退出后有已校验的完成回执则直接发布或复用。残缺账本留在工作副本。自动回放最长四小时，收到确定的失败回执后可用原会话补一次实现或交接。需要特殊运行入口的任务可由同一会话直接执行。遇到 Medium 明确报告规则与数据齐备但实现卡住时，允许 High 在原会话接续一次。
+4. 程序发布后沿用正式交易日历、独立核账及 V1 核验。`submission_evidence_draft.json` 可记录事前证据路径和待核事项。程序只把实际账本指纹补至正式证据清单。账务争议、信号证据缺口和数值成绩按既有口径处置。
 
 新收件的 `source_extract.json` 记录每页在正文文本里的行号范围。研究会话可用 `research_tools.py table` 统计 CSV 和 Parquet 的行数、日期范围与指定字段的缺失数，需要时按字段和值筛选并查看带原表记录序号的样例。日期范围表示观测首末日，连续性仍由原有日历和核账程序检查。`account` 对沪深人民币账本运行现有核账程序并只回显核验摘要，正式回执由后台核验后写入。`run` 保留完整命令日志，`text` 按行和字符位置读取日志或证据。已成功返回的研究结论保存请求和输出指纹，调度中断后可接续写回。
 
@@ -102,7 +111,7 @@ python -B -X utf8 strategy_research_pipeline/document_extract.py crop "D:/report
 - 关键证据不足时保留候选待核。有实际持仓估值缺证时汇总全期受影响的持仓行和值占比，评估缺口覆盖的范围。账面敞口用于定位复核，实际净值差需要用可核估值和交易记录重算。
 - 日线撮合精度、收益集中度、扩展统计缺项等日常观察项随报告保留。开发期内选型后重拟合、测试时回看已知行情，按实际日期和标签检查。关键证据齐全且无已证实硬伤的候选可由人工安排模拟观察。
 
-用 `research.jsonl` 核对每篇的会话 ID。`freeze_receipt.json`、`replay.md`、`v1_diagnostic.json` 和 `v1_result.json` 分别保存冻结、回放、参考分和正式评分。软件回归入口为 `python -B smoke_workflow.py`。
+用 `research.jsonl` 核对每篇的会话 ID。`freeze_receipt.json`、`replay.md`、`v1_diagnostic.json` 和 `v1_result.json` 分别保存冻结、回放、参考分和正式评分。在已配置的 Windows/WSL 环境运行 `python -B smoke_workflow.py` 和 `python -B smoke_staged.py`。后者会在临时目录验证程序回放、执行者接续及 10 工位并发。
 
 单篇 WSL 实际验收入口为 `pilot_yuanda_growth.py`。它持有原有单任务锁，固定源达净利润增速的独立重建方案，再启动 WSL 实际取数与逐日扣费。Windows 验证来源、冻结协议和账本指纹后，由既有流程判断能否正式送 V1。单篇验收不自动解锁其余队列。
 

@@ -296,6 +296,7 @@ def smoke(run_live_model):
              patch.object(runner,'load_source',side_effect=source), patch.object(runner,'catalog_id',side_effect=record), \
              patch.object(runner,'catalog',side_effect=catalog), patch.object(runner,'start_research'), \
              patch.object(runner,'refresh_calendar',return_value=local_calendar), \
+             patch.object(runner,'staged_job',return_value=False), \
              patch.object(runner,'model_run',side_effect=model), patch.object(runner.smtplib,'SMTP_SSL',DummySMTP):
             runner.run(watch=False,workers=1)
             runner.run(watch=False,workers=1)
