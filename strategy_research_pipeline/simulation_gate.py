@@ -4,14 +4,13 @@ from datetime import date
 import re
 
 
-POLICY = 'paper-observation-v2'
-FIXED_HARD = frozenset({
+POLICY = 'paper-observation-v4'
+REVIEW_RULES = frozenset({
     'QG-01','QG-02','QG-03','QG-04','QG-05','QG-06','QG-07',
-    'QG-10','QG-11','QG-13','QG-17','QG-21',
+    'QG-08','QG-10','QG-11','QG-12','QG-13','QG-14','QG-15','QG-17','QG-21','QG-22',
 })
-MIXED = frozenset({'QG-08','QG-15','QG-22'})
 TIMELINE_RULES = frozenset({'QG-12','QG-14'})
-CRITICAL = (FIXED_HARD - {'QG-10'}) | MIXED | TIMELINE_RULES
+CRITICAL = REVIEW_RULES - {'QG-10'}
 ALWAYS_APPLIES = frozenset({
     'QG-01','QG-02','QG-07','QG-08','QG-15','QG-17','QG-18','QG-19','QG-20','QG-21','QG-22',
 })
@@ -86,16 +85,21 @@ def validation_boundary(timeline, artifacts):
             result['QG-14'] = ('pending','训练标签与首个测试信号同日，需核实盘中先后顺序')
         else:
             result['QG-14'] = ('clear','标签在测试前已观测；向后读取已知历史行情本身不等于标签穿越')
+    if timeline.get('last_selection_signal') is not None and last_select is None:
+        result['QG-12'] = ('pending','声明的选择日期无法解析')
+    if timeline.get('last_training_label_observation') is not None and last_label is None:
+        result['QG-14'] = ('pending','声明的标签观测日期无法解析')
     return result
 
 
 def decide(audit, artifacts):
-    hard = []
+    # Citations establish where a model looked. A severity label (including
+    # model-reported timestamps) is still a claim for independent verification.
     pending = []
     notes = []
     timeline = validation_boundary(audit.get('validation_timeline'),artifacts)
     for check in audit['checks']:
-        rule,status,severity = (check[key] for key in ('id','status','severity'))
+        rule,status = (check[key] for key in ('id','status'))
         fact = timeline.get(rule)
         if rule in TIMELINE_RULES and status!='not_applicable':
             claim = check.get('actual_violation')
@@ -106,15 +110,15 @@ def decide(audit, artifacts):
                 continue
             flag,reason = fact
             if flag=='hard':
-                hard.append((rule,reason))
+                pending.append((rule,f'独审时间线提示，需用原始记录核实。{reason}'))
             elif status=='hit':
                 notes.append((rule,reason))
             continue
-        if rule in TIMELINE_RULES and (check.get('actual_violation')=='yes' or fact and fact[0]!='clear'):
-            pending.append((rule,'不适用声明与验证时间线冲突'))
+        if rule in TIMELINE_RULES and (check.get('actual_violation')=='yes' or not fact or fact[0]!='clear'):
+            pending.append((rule,'不适用声明缺少可核对的时间线，或与时间线冲突'))
             continue
         if not check['evidence'].strip() or (status!='unverified' and not has_reference(check,artifacts)):
-            if rule in CRITICAL or status=='hit' and severity=='P0':
+            if rule in CRITICAL:
                 pending.append((rule,'缺可定位的事实依据'))
             else:
                 notes.append((rule,'检查项缺可定位依据'))
@@ -123,10 +127,9 @@ def decide(audit, artifacts):
             pending.append((rule,'适用于该账本的检查被标为不适用'))
         elif status=='unverified' and rule in CRITICAL:
             pending.append((rule,check['evidence']))
-        elif status=='hit' and (rule in FIXED_HARD or rule in MIXED and severity=='P0'):
-            hard.append((rule,check['evidence']))
+        elif status=='hit' and rule in REVIEW_RULES:
+            pending.append((rule,f'独审提示，需核实实际影响。{check["evidence"]}'))
         elif status in ('hit','unverified'):
             notes.append((rule,check['evidence']))
-    result = 'rejected' if hard else 'pending' if pending else 'approved'
-    return dict(policy=POLICY,outcome=result,hard=hard,pending=pending,notes=notes,
+    return dict(policy=POLICY,outcome='pending' if pending else 'approved',hard=[],pending=pending,notes=notes,
                 missing_numbers=[key for key,point in audit['numbers'].items() if point['value'] is None])

@@ -48,6 +48,83 @@ def test_above_35_percent_drawdown_still_fails():
     assert not out["numeric_v1_pass"]
 
 
+def crash_fixture(floor=128):
+    window = RULES["drawdown_policy"]["required_sessions"]
+    dates = ["2014-05-05", *window, "2021-09-13", "2022-10-31", "2026-11-24"]
+    equity = [100, *([190] * len(window)), 210, 170, 910]
+    equity[1] = 200
+    equity[20] = floor
+    return pd.Series(equity, index=dates, dtype=float)
+
+
+@pytest.mark.parametrize("scope", ["cn_stock_long_only", "cn_equity_etf_long_only"])
+def test_crash_adjustment_keeps_full_return_and_raw_drawdown(scope):
+    ledger = crash_fixture()
+    baseline = assess(ledger.index, ledger.values, 100)
+    adjusted = assess(ledger.index, ledger.values, 100, drawdown_scope=scope)
+    assert baseline["mdd"] == adjusted["mdd"] == pytest.approx(.36)
+    assert baseline["cagr"] == adjusted["cagr"]
+    assert adjusted["drawdown_review"]["adjusted"]
+    assert adjusted["scoring_mdd"] == pytest.approx(1 - 170/210)
+    required = .10 + ((1 - 170/210) - .18)*(.15 - .10)/(.25 - .18)
+    assert adjusted["required_cagr"] == pytest.approx(required)
+    assert adjusted["numeric_v1_pass"]
+
+
+def test_adjustment_does_not_treat_subpar_cagr_as_pass():
+    ledger = crash_fixture()
+    ledger.iloc[-1] = 320
+    result = assess(ledger.index, ledger.values, 100, drawdown_scope="cn_stock_long_only")
+    assert result["drawdown_review"]["adjusted"]
+    assert result["failure_reason"] == "cagr_below_required"
+
+
+@pytest.mark.parametrize("scope", [None, "other", "overseas", "hedged_equity", "multi_asset"])
+def test_crash_window_does_not_exempt_other_mandates(scope):
+    ledger = crash_fixture()
+    result = assess(ledger.index, ledger.values, 100, drawdown_scope=scope)
+    assert result["drawdown_review"]["reason"] == "scope_ineligible"
+    assert result["failure_reason"] == "drawdown_above_35"
+
+
+@pytest.mark.parametrize("floor, adjusted", [(120, True), (119.99, False)])
+def test_absolute_drawdown_ceiling_includes_exactly_40(floor, adjusted):
+    ledger = crash_fixture(floor)
+    result = assess(ledger.index, ledger.values, 100, drawdown_scope="cn_stock_long_only")
+    assert result["drawdown_review"]["adjusted"] is adjusted
+    assert result["failure_reason"] == (None if adjusted else "absolute_drawdown_limit")
+
+
+def test_window_requires_all_actual_market_sessions():
+    ledger = crash_fixture().drop("2015-07-06")
+    result = assess(ledger.index, ledger.values, 100, drawdown_scope="cn_stock_long_only")
+    assert result["drawdown_review"]["reason"] == "window_incomplete"
+    assert not result["numeric_v1_pass"]
+
+
+def test_a_peak_outside_window_or_equally_deep_later_event_cannot_be_exempted():
+    ledger = crash_fixture()
+    ledger.loc["2014-12-31"] = 205
+    ledger = ledger.sort_index()
+    result = assess(ledger.index, ledger.values, 100, drawdown_scope="cn_stock_long_only")
+    assert result["drawdown_review"]["reason"] == "drawdown_outside_window"
+    ledger = crash_fixture(124)
+    ledger.loc["2021-09-13"] = 200
+    ledger.loc["2022-10-31"] = 124
+    result = assess(ledger.index, ledger.values, 100, drawdown_scope="cn_stock_long_only")
+    assert result["drawdown_review"]["reason"] == "drawdown_outside_window"
+
+
+def test_post_crisis_drawdown_spanning_calendar_years_is_kept():
+    ledger = crash_fixture(124)
+    ledger.loc["2021-09-13"] = 200
+    ledger.loc["2022-10-31"] = 126
+    result = assess(ledger.index, ledger.values, 100, drawdown_scope="cn_stock_long_only")
+    assert result["drawdown_review"]["adjusted"]
+    assert result["scoring_mdd"] == pytest.approx(.37)
+    assert result["failure_reason"] == "drawdown_above_35"
+
+
 def test_proxy_flag_is_only_passive_metadata(tmp_path, monkeypatch, capsys):
     csv = tmp_path / "equity.csv"
     pd.DataFrame({

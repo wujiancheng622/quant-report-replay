@@ -17,10 +17,12 @@ TIMING_PAIRS = (
 )
 
 
-def timing_evidence(frame):
+def timing_evidence(frame, ledger_date=None):
     results = []
     exceptions = set()
-    for first, second in TIMING_PAIRS:
+    pairs = (TIMING_PAIRS if ledger_date in (None,'audit_session') else
+             (*TIMING_PAIRS,('daily_signal_cutoff',ledger_date)))
+    for first, second in pairs:
         if first not in frame or second not in frame:
             continue
         a,b = (frame[field].astype(str).str.strip() for field in (first,second))
@@ -39,19 +41,19 @@ def timing_evidence(frame):
     return results, exceptions
 
 
-def render_table(frame, body, source_hash):
+def render_table(frame, body, source_hash, ledger_date=None):
     scope = dict(fields=list(map(str,frame.columns)), rows=len(frame), sample_rows=None, statistics=[])
     if body is not None and len(body) <= TABLE_INLINE_CHARS:
         return body, 'full_table', scope
 
-    timing, exceptions = timing_evidence(frame)
+    timing, exceptions = timing_evidence(frame,ledger_date)
     numeric = frame.select_dtypes(include='number')
     finite = numeric.replace([float('-inf'), float('inf')], float('nan'))
     summary = dict(rows=len(frame), source_sha256=source_hash,
                    missing=frame.isna().sum().to_dict(),
                    nonfinite=(numeric.notna().sum()-finite.notna().sum()).to_dict(),
                    timing=timing)
-    for col in ('audit_session', 'date', 'trade_date'):
+    for col in (ledger_date,'audit_session','date','trade_date'):
         if col in frame:
             dates = pd.to_datetime(frame[col].astype(str), format='mixed', errors='coerce', utc=True)
             first, last = dates.min(), dates.max()

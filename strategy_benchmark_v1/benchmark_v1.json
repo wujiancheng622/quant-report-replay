@@ -1,8 +1,8 @@
 {
   "version": "V1",
-  "frozen_on": "2026-11-19",
-  "revision": "V1-R5-20261119",
-  "revision_note": "移除历史最高点恢复时间硬性上限；仅按扣费净年化与最大回撤连续标准判PASS/FAIL；恢复期只报告，PASS后人工复核。",
+  "frozen_on": "2026-11-25",
+  "revision": "V1-R6-20261125",
+  "revision_note": "全期真实回撤上限为40%；符合范围与2015股灾窗口条件时，以股灾前后两个连续区间较大的回撤评分。净年化仍用全期原账本。",
   "type": "independent_strategy",
   "anchors": [
     {"drawdown": 0.10, "min_cagr": 0.06, "label": "低风险"},
@@ -11,7 +11,31 @@
     {"drawdown": 0.35, "min_cagr": 0.20, "label": "进取"}
   ],
   "interpolation": "linear_between_anchors; flat_6_percent_below_10_percent_dd",
-  "over_35_percent_drawdown": "fail",
+  "drawdown_policy": {
+    "absolute_max": 0.40,
+    "crash_window": {"start": "2015-06-12", "end": "2015-09-15"},
+    "eligible_scopes": ["cn_stock_long_only", "cn_equity_etf_long_only"],
+    "session_source": "Tushare trade_cal SSE+SZSE; cross-checked against 000300.SH daily observations",
+    "required_sessions": [
+      "2015-06-12", "2015-06-15", "2015-06-16", "2015-06-17", "2015-06-18", "2015-06-19",
+      "2015-06-23", "2015-06-24", "2015-06-25", "2015-06-26", "2015-06-29", "2015-06-30",
+      "2015-07-01", "2015-07-02", "2015-07-03", "2015-07-06", "2015-07-07", "2015-07-08",
+      "2015-07-09", "2015-07-10", "2015-07-13", "2015-07-14", "2015-07-15", "2015-07-16",
+      "2015-07-17", "2015-07-20", "2015-07-21", "2015-07-22", "2015-07-23", "2015-07-24",
+      "2015-07-27", "2015-07-28", "2015-07-29", "2015-07-30", "2015-07-31", "2015-08-03",
+      "2015-08-04", "2015-08-05", "2015-08-06", "2015-08-07", "2015-08-10", "2015-08-11",
+      "2015-08-12", "2015-08-13", "2015-08-14", "2015-08-17", "2015-08-18", "2015-08-19",
+      "2015-08-20", "2015-08-21", "2015-08-24", "2015-08-25", "2015-08-26", "2015-08-27",
+      "2015-08-28", "2015-08-31", "2015-09-01", "2015-09-02", "2015-09-07", "2015-09-08",
+      "2015-09-09", "2015-09-10", "2015-09-11", "2015-09-14", "2015-09-15"
+    ]
+  },
+  "historical_scoring_fingerprints": {
+    "V1-R5-20261119": {
+      "rules_sha256": "2e9958457f477ca88ab04986fec076e189869f94fbc8be584cb6710dd8f81503",
+      "evaluator_sha256": "d6a9ace432791615ad50288b0e1be1c8cf334262f5cf248227cacc575d91877e"
+    }
+  },
   "recovery_duration": "report_only; neither an independent gate nor an input to PASS/FAIL; manually review after PASS",
   "post_pass_review": "HUMAN_REVIEW",
   "preferred_history_years": 10,

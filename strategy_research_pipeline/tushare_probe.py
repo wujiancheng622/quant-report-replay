@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from hashlib import sha256
 import importlib.util
 import json
 import math
@@ -33,7 +34,12 @@ def request_spec(api, params, fields):
     return dict(api=api,params=params,fields=fields)
 
 
-def pending_request(job):
+def retry_phase(request):
+    identity = json.dumps(request,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()
+    return 'data_retry_'+sha256(identity).hexdigest()[:24]
+
+
+def pending_request(job, skip_reviewed=False):
     """Read recorded request fields only. Older non-replayable evidence stays readable."""
     try:
         coverage = read_json(inside(job,'history_coverage.json'))
@@ -62,6 +68,8 @@ def pending_request(job):
                 fields = receipt.get('fields',receipt.get('requested_columns'))
                 request = request_spec(source[1],receipt['params'],fields)
         except (OSError,ValueError,TypeError,KeyError,AttributeError):
+            continue
+        if skip_reviewed and (job/f'{retry_phase(request)}_decision.json').is_file():
             continue
         return request,path.relative_to(job.resolve()).as_posix()
     return None
@@ -93,9 +101,14 @@ def retry_time(receipt, now, delay):
                 return max(timestamp,now+1)
             except (ValueError,OverflowError,TypeError):
                 pass
-        if re.search(r'每日|每天|每自然日|\bdaily\b',receipt.get('detail',''),re.I):
+        detail = receipt.get('detail','')
+        if re.search(r'每日|每天|每自然日|\d+\s*次\s*[/／]\s*(?:自然日|天|日)|\bdaily\b',detail,re.I):
             tomorrow = datetime.fromtimestamp(now,CHINA_TIME).date() + timedelta(days=1)
             return datetime.combine(tomorrow,datetime.min.time(),CHINA_TIME).timestamp() + 60
+        if re.search(r'\d+\s*次\s*[/／]\s*小时|每小时|\bhourly\b',detail,re.I):
+            return now + 3600
+        if re.search(r'\d+\s*次\s*[/／]\s*分钟|每分钟|\bper minute\b',detail,re.I):
+            return now + 60
     return now + delay
 
 
@@ -106,15 +119,33 @@ def fetch_request(request):
     return module.OfficialData().query(request['api'],request['params'],request['fields'],attempts=1)
 
 
-def run_probe(job, destination, request):
+def read_probe(job, relative, request):
+    receipt = read_json(inside(job, relative))
+    # A typed scalar such as true must not match an integer request parameter.
+    if (not isinstance(receipt, dict) or receipt.get('provider') != 'Tushare'
+            or json.dumps(receipt.get('request'), sort_keys=True) != json.dumps(request, sort_keys=True)
+            or receipt.get('receipt') != relative):
+        raise ValueError('取数回执与请求不一致')
+    if receipt.get('status') in ('ok', 'empty') and digest(inside(job, receipt['data'])) != receipt['sha256']:
+        raise ValueError('取数回执对应的数据指纹已变化')
+    return receipt
+
+
+def run_probe(job, destination, request, reuse=False):
     receipt_path = (job/destination).resolve()
     if not receipt_path.is_relative_to(job.resolve()):
         raise ValueError('取数回执须保存在当前研究目录')
     receipt_path.parent.mkdir(parents=True,exist_ok=True)
     data_path = receipt_path.with_suffix('.parquet')
+    relative = receipt_path.relative_to(job.resolve()).as_posix()
+    if reuse and receipt_path.is_file():
+        saved = read_probe(job, relative, request)
+        if saved.get('status') != 'ok' or type(saved.get('rows')) is not int or saved['rows'] < 1:
+            raise ValueError('只有成功且非空的回执可复用；需要重查时请使用新回执路径')
+        return dict(saved, reused=True)
     if receipt_path.exists() or data_path.exists():
         raise ValueError('此取数回执位置已有记录，请选择新路径')
-    result = dict(provider='Tushare',request=request,receipt=receipt_path.relative_to(job.resolve()).as_posix())
+    result = dict(provider='Tushare',request=request,receipt=relative)
     try:
         frame = fetch_request(request)
     except (OSError,RuntimeError) as exc:
@@ -138,14 +169,19 @@ def main():
     parser.add_argument('--params',required=True)
     parser.add_argument('--fields',required=True,help='未指定字段时显式传空字符串')
     parser.add_argument('--receipt',type=Path,required=True)
+    parser.add_argument('--reuse',action='store_true',help='核验并复用此路径下与同一请求完全匹配的成功回执')
+    parser.add_argument('--compact',action='store_true',help='只限制终端字段列表，落盘回执保留全部字段')
     args = parser.parse_args()
     try:
         request = request_spec(args.api,json.loads(args.params),args.fields)
-        result = run_probe(Path.cwd(),args.receipt,request)
-    except (OSError,ValueError,TypeError) as exc:
+        result = run_probe(Path.cwd(),args.receipt,request,reuse=args.reuse)
+    except (OSError,ValueError,TypeError,KeyError,AttributeError) as exc:
         parser.exit(1,f'{exc}\n')
-    print(json.dumps({key:value for key,value in result.items() if key not in ('provider','request')},
-                     ensure_ascii=False))
+    output = {key:value for key,value in result.items() if key not in ('provider','request')}
+    if args.compact and 'columns' in output:
+        output['column_count'] = len(output['columns'])
+        output['columns'] = output['columns'][:12]
+    print(json.dumps(output,ensure_ascii=False))
 
 
 if __name__ == '__main__':

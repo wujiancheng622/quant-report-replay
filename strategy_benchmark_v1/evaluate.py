@@ -7,6 +7,7 @@ import pandas as pd
 
 RULES = json.loads((Path(__file__).parent / "benchmark_v1.json").read_text(encoding="utf-8"))
 ANCHORS = RULES["anchors"]
+DRAWDOWN = RULES["drawdown_policy"]
 
 
 def years_between(a, b):
@@ -49,6 +50,8 @@ def read_submission(path):
             raise ValueError(f"{key} must be a non-empty string")
     if "proxy_used" in obj and not isinstance(obj["proxy_used"], bool):
         raise ValueError("proxy_used must be a boolean (passive metadata only)")
+    if "drawdown_scope" in obj and not isinstance(obj["drawdown_scope"], str):
+        raise ValueError("drawdown_scope must be a string")
     return obj, ledger
 
 
@@ -68,7 +71,56 @@ def load_equity(path, *, date_col="date", nav_col="nav", index_date=False):
     return frame.index if index_date else frame[date_col], frame[nav_col]
 
 
-def assess(dates, nav, capital, initial_date=None):
+def maximum_drawdown(nav):
+    return float(np.max(1 - nav / np.maximum.accumulate(nav)))
+
+
+def scoring_drawdown(observed, dates, nav, scope):
+    highs = np.maximum.accumulate(nav)
+    drawdowns = 1 - nav / highs
+    trough = int(np.argmax(drawdowns))
+    raw = float(drawdowns[trough])
+    peak = int(np.flatnonzero(nav[:trough + 1] == highs[trough])[-1])
+    details = {
+        "raw_peak": str(dates[peak].date()),
+        "raw_trough": str(dates[trough].date()),
+        "adjusted": False,
+        "reason": "standard",
+    }
+    gate = round(raw, 12)
+    if gate <= ANCHORS[-1]["drawdown"]:
+        return raw, raw, details
+    if gate > DRAWDOWN["absolute_max"]:
+        details["reason"] = "absolute_drawdown_limit"
+        return raw, raw, details
+    if scope not in DRAWDOWN["eligible_scopes"]:
+        details["reason"] = "scope_ineligible"
+        return raw, raw, details
+    window = DRAWDOWN["crash_window"]
+    details["window"] = window
+    start, end = window["start"], window["end"]
+    days = dates.strftime("%Y-%m-%d")
+    # Use the last matching high before the earliest worst trough. If a
+    # worst trough of equal depth lies outside the window, the exception
+    # cannot erase that independent breach.
+    ties = np.flatnonzero(np.round(drawdowns, 12) == gate)
+    first_trough = ties[0]
+    prior_peak = np.flatnonzero(nav[:first_trough + 1] == highs[first_trough])[-1]
+    if days[prior_peak] < start or days[ties[-1]] > end:
+        details["reason"] = "drawdown_outside_window"
+        return raw, raw, details
+    if not set(DRAWDOWN["required_sessions"]).issubset(observed.strftime("%Y-%m-%d")):
+        details["reason"] = "window_incomplete"
+        return raw, raw, details
+    # Both cutoff closes serve as anchors; the two segments never splice
+    # NAV across the shock or reset high watermarks at a year boundary.
+    before = maximum_drawdown(nav[days <= start])
+    after = maximum_drawdown(nav[days >= end])
+    details.update(adjusted=True, reason="crash_window_adjusted", before=before, after=after)
+    return raw, max(before, after), details
+
+
+def assess(dates, nav, capital, initial_date=None, drawdown_scope=None):
     dates = pd.DatetimeIndex(pd.to_datetime(dates))
     nav = np.asarray(nav, dtype=float)
     if len(dates) < 2 or len(dates) != len(nav) or dates.has_duplicates or not dates.is_monotonic_increasing:
@@ -86,10 +138,9 @@ def assess(dates, nav, capital, initial_date=None):
         d, v = dates.insert(0, first), np.r_[capital, nav]
     duration = years_between(d[0], d[-1])
     cagr = float((v[-1] / v[0]) ** (1 / duration) - 1)
-    mdd = float(np.max(1 - v / np.maximum.accumulate(v)))
-    # A mathematically exact 18%/25%/35% drawdown can be represented as
-    # 0.18000000000000005 etc.; don't move it to the next risk bucket.
-    mdd_gate = round(mdd, 12)
+    mdd, scoring_mdd, review = scoring_drawdown(dates, d, v, drawdown_scope)
+    # Mathematically exact thresholds can be rounded slightly upwards in float.
+    mdd_gate = round(scoring_mdd, 12)
     daily = np.diff(v) / v[:-1]
     vol = float(np.std(daily, ddof=1) * np.sqrt(252))
 
@@ -120,6 +171,12 @@ def assess(dates, nav, capital, initial_date=None):
                 bucket = right
                 break
     return_pass = required is not None and cagr + 1e-12 >= required
+    if review["reason"] == "absolute_drawdown_limit":
+        failure_reason = "absolute_drawdown_limit"
+    elif required is None:
+        failure_reason = "drawdown_above_35"
+    else:
+        failure_reason = None if return_pass else "cagr_below_required"
 
     roll = {}
     for term in (3, 5):
@@ -144,7 +201,8 @@ def assess(dates, nav, capital, initial_date=None):
         last = value
     return {
         "start": str(d[0].date()), "end": str(d[-1].date()), "years": duration,
-        "cagr": cagr, "mdd": mdd, "volatility": vol,
+        "cagr": cagr, "mdd": mdd, "scoring_mdd": scoring_mdd, "volatility": vol,
+        "drawdown_review": review, "failure_reason": failure_reason,
         "required_cagr": required, "bucket": bucket["label"],
         "recovery_is_gate": False,
         "longest_underwater": None if longest is None else {
@@ -172,6 +230,7 @@ def main():
     p.add_argument("--proxy-note", default="", help="Optional upstream-supplied provenance note; not assessed here.")
     p.add_argument("--output", type=Path)
     a = p.parse_args()
+    drawdown_scope = None
     if a.submission is not None:
         if a.capital is not None or a.name is not None or a.initial_date is not None or a.proxy_used or a.proxy_note:
             p.error("When --submission is used, all run-specific values must come from the official manifest")
@@ -184,6 +243,7 @@ def main():
         )
         capital, name = info["initial_capital"], info["strategy_id"]
         first = info.get("initial_date")
+        drawdown_scope = info.get("drawdown_scope")
         proxy_used, proxy_note = info.get("proxy_used", False), info.get("proxy_note", "")
         metadata = {
             "submission_path": str(a.submission.resolve()),
@@ -191,6 +251,7 @@ def main():
             "cost_scenario": "NORMAL",
             "cost_profile": info["cost_profile"],
             "strategy_type": info["strategy_type"],
+            "drawdown_scope": drawdown_scope,
             "strategy_version": info["strategy_version"],
             "source_run_id": info.get("source_run_id"),
         }
@@ -202,7 +263,7 @@ def main():
         capital, name, first = a.capital, a.name, a.initial_date
         proxy_used, proxy_note = a.proxy_used, a.proxy_note
         metadata = {"run_role": "DIAGNOSTIC_ONLY"}
-    metrics = assess(dates, nav, capital, first)
+    metrics = assess(dates, nav, capital, first, drawdown_scope)
     result = {"name": name, "source": str(path), "benchmark": RULES["version"],
               "benchmark_revision": RULES.get("revision", "V1-initial"),
               "proxy_used": bool(proxy_used),

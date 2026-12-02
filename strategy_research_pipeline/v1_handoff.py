@@ -6,7 +6,12 @@ from hashlib import file_digest
 import json
 from pathlib import Path
 import re
+import subprocess
+import sys
+import tempfile
 import pandas as pd
+
+import replay_sample
 
 
 HANDOFF_METADATA = {
@@ -50,6 +55,24 @@ def inside(directory, relative):
     if not path.is_relative_to(directory.resolve()) or not path.is_file():
         raise ValueError(f'证据文件缺失或超出研究目录：{Path(relative).name}')
     return path
+
+
+def ledger_rows(ledger, manifest):
+    if ledger.suffix.lower()=='.parquet':
+        frame = pd.read_parquet(ledger)
+    elif ledger.suffix.lower()=='.jsonl':
+        frame = pd.read_json(ledger,lines=True,dtype=False)
+    elif ledger.suffix.lower()=='.csv':
+        frame = pd.read_csv(ledger,dtype={manifest.get('date_column','date'):str},
+                            float_precision='round_trip')
+    else:
+        raise ValueError('正式账本格式不在 V1 合同内')
+    col = manifest.get('date_column','date')
+    values = frame.index if manifest.get('index_date') else frame[col]
+    dates = pd.DatetimeIndex(pd.to_datetime(pd.Index(values).astype(str),format='mixed'))
+    if len(dates)<2 or dates.hasnans or not dates.is_unique or not dates.is_monotonic_increasing:
+        raise ValueError('正式账本日期无效、重复或未递增')
+    return frame,dates
 
 
 def history_problem(first, last):
@@ -189,6 +212,12 @@ def research_protocol(job, source_id):
     for field in ('date_column', 'equity_column'):
         if not isinstance(plan.get(field), str) or not plan[field].strip():
             raise ValueError(f'冻结协议缺少账本列名 {field}')
+    if 'index_date' in plan and type(plan['index_date']) is not bool:
+        raise ValueError('账本日期是否取自索引须使用布尔值')
+    if plan.get('initial_date') is not None:
+        seed = pd.to_datetime(str(plan['initial_date']),errors='coerce')
+        if pd.isna(seed) or seed.date()>pd.Timestamp(plan['planned_start']).date():
+            raise ValueError('期初本金日期无效或晚于账本首日')
     capital = plan.get('initial_capital')
     if type(capital) not in (int, float) or not 0 < capital < float('inf') or not plan.get('cost_profile'):
         raise ValueError('冻结协议缺少有效本金或正常成本口径')
@@ -239,6 +268,7 @@ def seal_research(job, source_id, require_calendar=False):
             raise ValueError('已有冻结缺交易日历，请保留旧产物并重新登记研究')
         return read_json(receipt_path)
     protocol = research_protocol(job, source_id)
+    check_rule_contract(protocol)
     plan = protocol['v1_preflight']
     calendar = expected_sessions(job,plan)
     if require_calendar and calendar is None:
@@ -247,6 +277,7 @@ def seal_research(job, source_id, require_calendar=False):
     if any((job/name).exists() or (job/name).is_symlink() for name in outputs):
         raise ValueError('主账本或送检产物已存在，须在回测前冻结')
     receipt = dict(format='single-session-v1', sha256=digest(job/'protocol.json'),
+                   sample_check=replay_sample.POLICY,
                    source_sha256=digest(inside(job, 'source.pdf')),
                    at=datetime.now(timezone.utc).isoformat(timespec='seconds'))
     if (job/'source.txt').is_file():
@@ -272,7 +303,8 @@ def replay_fingerprints(job, protocol):
         if not isinstance(name,str) or not name.strip():
             raise ValueError('回放输入清单路径无效')
         path = inside(job,name)
-        if (path in (job/protocol['v1_preflight']['ledger_path'],job/'replay_seal.json')
+        if (path in (job/protocol['v1_preflight']['ledger_path'],job/'replay_seal.json',
+                     job/'replay_sample_result.json',job/'replay_sample_first_mismatch.json',job/'replay_sample.log')
                 or not path.stat().st_size):
             raise ValueError('回放输入只能包含已落盘的代码和原始输入')
         files[path.relative_to(job.resolve()).as_posix()] = digest(path)
@@ -283,7 +315,18 @@ def replay_fingerprints(job, protocol):
 
 def check_replay_seal(job, protocol):
     inputs = replay_fingerprints(job,protocol)
-    if read_json(inside(job,'replay_seal.json')) != inputs:
+    sealed = read_json(inside(job,'replay_seal.json'))
+    if requires_sample_check(job) or 'sample_check_sha256' in sealed:
+        result = inside(job,'replay_sample_result.json')
+        state = read_json(result)
+        plan = inside(job,'replay_sample_plan.json')
+        frozen = inside(job,'replay_sample_freeze.json')
+        if (state.get('status') not in ('verified','unverified')
+                or state.get('plan_sha256')!=digest(plan)
+                or state.get('expected_sha256')!=digest(frozen)):
+            raise ValueError('回放的小样本结论或封存预期已变更')
+        inputs['sample_check_sha256'] = digest(result)
+    if sealed != inputs:
         raise ValueError('回测代码或输入快照在锁定后发生变化')
     return inputs
 
@@ -318,14 +361,112 @@ def validate_rule_gap(job):
         raise ValueError('规则缺口须写明试过的补法、依据及其为何会改变原策略机制')
 
 
+def requires_sample_check(job):
+    freeze_path = job/'freeze_receipt.json'
+    return freeze_path.is_file() and read_json(freeze_path).get('sample_check')==replay_sample.POLICY
+
+
+def sample_plan_inputs(job, protocol):
+    path = inside(job,'replay_sample_plan.json')
+    if path.stat().st_size>replay_sample.MAX_BYTES:
+        raise ValueError('回放前样本计划超出小样本容量')
+    plan = read_json(path)
+    replay_sample.validate_plan(plan)
+    references = {}
+    extraction = job/'source_extract.json'
+    pages = read_json(extraction).get('pages',[]) if extraction.is_file() else []
+    for case in plan['cases']:
+        source = case['source']
+        if pages and source.get('page',1)>len(pages):
+            raise ValueError(f'{case["id"]} 的样本依据页码超出原文')
+        for name in source.get('files',[]):
+            item = inside(job,name)
+            relative = item.relative_to(job.resolve()).as_posix()
+            if relative in (path.name,protocol['v1_preflight']['ledger_path'],
+                            'replay_sample_result.json','replay_sample_freeze.json','replay_seal.json'):
+                raise ValueError('样本预期应引用原始输入或独立底稿')
+            references[relative] = digest(item)
+    return plan, dict(policy=replay_sample.POLICY, protocol_sha256=digest(job/'protocol.json'),
+                      plan_sha256=digest(path), references=references)
+
+
+def freeze_sample(job, source_id):
+    protocol = check_research_freeze(job,source_id)
+    _, snapshot = sample_plan_inputs(job,protocol)
+    receipt = job/'replay_sample_freeze.json'
+    if receipt.is_file():
+        if read_json(receipt)!=snapshot:
+            raise ValueError('样本预期或原始依据已冻结，须保留原回执')
+        return snapshot
+    if any((job/name).exists() for name in (protocol['v1_preflight']['ledger_path'],'replay_seal.json',
+                                            'replay_sample_result.json')):
+        raise ValueError('先冻结小样本预期，再运行回放入口')
+    save_json(receipt,snapshot)
+    return snapshot
+
+
+def run_replay_sample(job, protocol, sealed_inputs):
+    plan,snapshot = sample_plan_inputs(job,protocol)
+    expected = inside(job,'replay_sample_freeze.json')
+    if read_json(expected)!=snapshot:
+        raise ValueError('小样本预期或依据与封存时不一致')
+    for name,token in snapshot['references'].items():
+        if name not in ('source.pdf','source.txt') and sealed_inputs['files'].get(name)!=token:
+            raise ValueError(f'小样本依据未纳入回放输入清单：{name}')
+    entry = read_json(inside(job,'replay_inputs.json'))['entrypoint']
+    code = inside(job,entry)
+    actual = {}
+    if plan['cases']:
+        request = [dict(id=case['id'], signal_date=case['signal_date'], fields=list(case['expected']),
+                        signal_fields=list(case['expected'].get('signal',{})),
+                        execution_kind=case.get('execution_kind')) for case in plan['cases']]
+        with tempfile.TemporaryDirectory(prefix='research-micro-sample-') as folder:
+            input_path = Path(folder)/'request.json'
+            output_path = Path(folder)/'actual.json'
+            save_json(input_path,request)
+            try:
+                with (job/'replay_sample.log').open('wb') as log:
+                    subprocess.run([sys.executable,'-B',str(code),'--micro-sample',str(input_path),
+                                    '--sample-output',str(output_path)],cwd=job,stdout=log,stderr=subprocess.STDOUT,
+                                   check=True,timeout=60)
+            except (OSError,subprocess.SubprocessError) as exc:
+                raise ValueError('回放入口的小样本运行失败，见 replay_sample.log') from exc
+            if (job/protocol['v1_preflight']['ledger_path']).exists():
+                raise ValueError('样本模式生成了正式账本，须修正回放入口并保留产物待核')
+            output = inside(Path(folder),output_path.name)
+            if output.stat().st_size>replay_sample.MAX_BYTES:
+                raise ValueError('回放入口的小样本输出超出容量')
+            actual = read_json(output)
+        if replay_fingerprints(job,protocol)!=sealed_inputs:
+            raise ValueError('小样本运行期间回放代码或封存输入发生变化')
+        if digest(job/'replay_sample_plan.json')!=snapshot['plan_sha256'] or read_json(expected)!=snapshot:
+            raise ValueError('小样本运行期间封存预期发生变化')
+    result = replay_sample.compare(plan,actual)
+    result.update(policy=replay_sample.POLICY, entrypoint=entry, plan_sha256=snapshot['plan_sha256'],
+                  expected_sha256=digest(expected))
+    receipt = job/'replay_sample_result.json'
+    save_json(receipt,result)
+    if result['status']=='mismatch':
+        first = job/'replay_sample_first_mismatch.json'
+        if not first.is_file():
+            save_json(first,result)
+        affected = ', '.join(f"{case['id']} {','.join(case['differences'])}" for case in result['cases']
+                             if case['differences'] and not case['comparison_only'])
+        raise ValueError(f'小样本发现实际差异：{affected}。见 {receipt.name}，先按冻结规则修正实现')
+    return digest(receipt)
+
+
 def seal_replay(job, source_id):
     protocol = check_research_freeze(job,source_id)
     path = job/'replay_seal.json'
     if path.exists():
         return check_replay_seal(job,protocol)
+    check_rule_contract(protocol)
     if (job/protocol['v1_preflight']['ledger_path']).exists():
         raise ValueError('主账本已存在，请在运行主账本前锁定实现和输入')
     values = replay_fingerprints(job,protocol)
+    if requires_sample_check(job) or (job/'replay_sample_freeze.json').is_file():
+        values['sample_check_sha256'] = run_replay_sample(job,protocol,values)
     save_json(path,values)
     return values
 
@@ -346,6 +487,36 @@ def corrected_replay(job, protocol, relative_ledger, ledger_hash):
     return book
 
 
+def sealed_child_books(job, name):
+    for folder in sorted(job.iterdir()):
+        if (folder.is_dir() and not folder.is_symlink() and not (folder/'retest_receipt.json').is_file()
+                and all((folder/path).is_file() for path in (name,'freeze_receipt.json','replay_seal.json','protocol.json'))):
+            yield folder
+
+
+def incomplete_revision_handoff(job, protocol):
+    """Resume an unambiguous book. Keep competing sealed versions intact for review."""
+    name = protocol['v1_preflight']['ledger_path']
+    root_book = job/name
+    selected_hash = digest(root_book) if root_book.is_file() else None
+    candidate = job
+    for folder in sealed_child_books(job,name):
+        try:
+            if read_json(folder/'protocol.json')!=protocol:
+                continue
+            token = digest(folder/name)
+            if token == selected_hash:
+                continue
+            corrected_replay(job,protocol,(folder/name).relative_to(job).as_posix(),token)
+        except (OSError,ValueError,KeyError,TypeError):
+            continue
+        if selected_hash is not None:
+            label = candidate.name if candidate!=job else '原目录'
+            raise ValueError(f'{label}和 {folder.name} 都有同一协议的封存账本，但内容不同。请先登记要评分的版本')
+        candidate,selected_hash = folder,token
+    return candidate,None
+
+
 def select_scoring_book(job, protocol):
     selected = job/'v1_ledger_revision.json'
     if selected.is_file():
@@ -355,7 +526,39 @@ def select_scoring_book(job, protocol):
     if len(receipts)>1:
         raise ValueError('发现多份旧修正回执，请明确登记唯一评分账本')
     if not receipts:
-        return job,None
+        handoff = job/'submission_evidence.json'
+        if not handoff.is_file():
+            return incomplete_revision_handoff(job,protocol)
+        try:
+            data = read_json(handoff)
+            fingerprint = data.get('v1_readiness',{}).get('ledger_sha256')
+            if not isinstance(fingerprint,str) or not re.fullmatch(r'[0-9a-f]{64}',fingerprint):
+                raise ValueError('证据清单缺可核的账本指纹')
+            name = protocol['v1_preflight']['ledger_path']
+            directories = set()
+            for key in ('signal_timing','execution_and_cost','ledger_reconciliation'):
+                for reference in data.get(key,[]):
+                    if isinstance(reference,str):
+                        parts = Path(reference).parts
+                        if len(parts)>1:
+                            directories.add(parts[0])
+        except (OSError,ValueError,TypeError,AttributeError):
+            return incomplete_revision_handoff(job,protocol)
+        matching = []
+        for directory in sorted(directories):
+            ledger = (job/directory/name).resolve()
+            if ledger.parent!=job.resolve() and ledger.is_relative_to(job.resolve()) and ledger.is_file():
+                if digest(ledger)==fingerprint:
+                    matching.append(ledger)
+        if len(matching)>1:
+            raise ValueError('证据清单指向多套同指纹的修正版材料，请登记采用的目录')
+        if matching:
+            relative = matching[0].relative_to(job.resolve()).as_posix()
+            return corrected_replay(job,protocol,relative,fingerprint),handoff
+        original = job/name
+        if original.is_file() and digest(original)==fingerprint:
+            return job,None
+        return incomplete_revision_handoff(job,protocol)
     receipt = receipts[0]
     data = read_json(receipt)
     if 'compatible_directory' in data:
@@ -377,9 +580,9 @@ def register_correction(job, source_id, relative_ledger):
     receipt = dict(ledger_path=ledger.relative_to(job.resolve()).as_posix(),ledger_sha256=digest(ledger))
     corrected_replay(job,protocol,receipt['ledger_path'],receipt['ledger_sha256'])
     path = job/'v1_ledger_revision.json'
-    if (job/'v1_result.json').exists() or (job/'official_submission.json').exists():
+    if (job/'v1_result.json').exists() or (job/'v1_result_verified.json').exists():
         if not path.is_file() or read_json(path) != receipt:
-            raise ValueError('已经生成评分交接，须另开复验保留本轮记录')
+            raise ValueError('已经生成正式成绩，须另开复验保留本轮记录')
     else:
         save_json(path,receipt)
     return receipt
@@ -390,12 +593,15 @@ if __name__ == '__main__':
     parser.add_argument('--source-id', required=True)
     parser.add_argument('--require-calendar', action='store_true')
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--freeze-sample', action='store_true')
     modes.add_argument('--seal-replay', action='store_true')
     modes.add_argument('--select-correction', metavar='LEDGER')
     args = parser.parse_args()
     try:
         if args.select_correction:
             result = register_correction(Path.cwd(),args.source_id,args.select_correction)
+        elif args.freeze_sample:
+            result = freeze_sample(Path.cwd(),args.source_id)
         elif args.seal_replay:
             result = seal_replay(Path.cwd(),args.source_id)
         else:

@@ -13,6 +13,20 @@ class AccountMismatch(ValueError):
     """The available evidence contradicts the submitted replay."""
 
 
+class ValuationEvidenceGap(ValueError):
+    """The valuation evidence is incomplete for positions the replay held."""
+
+    def __init__(self, impact, cash_evidence_gap=None):
+        self.impact = impact
+        peak = impact['largest_day']
+        detail = (f"估值依据待核覆盖 {impact['position_days']} 条持仓、{impact['affected_days']} 日。"
+                  f"{peak['date']} 账面敞口占比最高，{peak['recorded_value']:,.2f} 元，"
+                  f"占当日净值 {peak['equity_fraction']:.2%}。实际净值差额待核")
+        if cash_evidence_gap:
+            detail += f'。权益核验另有缺口：{cash_evidence_gap}'
+        super().__init__(detail)
+
+
 def verify_distributions(job, spec, sealed, dates, holdings, events, supplement=None):
     """Match expected cash rights and payments to independently rebuilt shares."""
     if supplement is None:
@@ -127,7 +141,70 @@ def verify_distributions(job, spec, sealed, dates, holdings, events, supplement=
         raise AccountMismatch(f'{identity} 缺应有的现金权益流水 {kind}')
 
 
-def table(path, columns, numbers=()):
+def verify_liquidations(job, spec, sealed, holdings, events):
+    disposal = events[events['kind'].eq('liquidation')]
+    if disposal.empty:
+        return
+    first = disposal.iloc[0]
+    name = spec.get('liquidation_terms')
+    if not isinstance(name,str) or not name:
+        raise ValueError(f'{first.date} {first.symbol} 起有 {len(disposal)} 条清算或摘牌冲销，缺封存的回收条款')
+    path = inside(job,name)
+    if path.relative_to(job.resolve()).as_posix() not in sealed['files']:
+        raise ValueError('清算回收条款未在回放前封存')
+    terms = read_json(path)
+    if not isinstance(terms,list) or any(not isinstance(item,dict) for item in terms):
+        raise ValueError('清算回收条款须为逐标的事件数组')
+    by_key = {}
+    for item in terms:
+        source = item.get('source')
+        key = (item.get('date'),item.get('symbol'))
+        if (any(not isinstance(value,str) or not value.strip() for value in key)
+                or key in by_key or not isinstance(source,str) or not source):
+            raise ValueError('清算回收条款缺日期、标的或公告，或发生重复')
+        evidence = inside(job,source)
+        if evidence==path or evidence.relative_to(job.resolve()).as_posix() not in sealed['files']:
+            raise ValueError('清算回收条款的原始公告未封存')
+        by_key[key] = item
+    unresolved = []
+    deliveries = events[(events['kind']=='share_change') & (events['quantity']>0)]
+    for (day,symbol),posted in disposal.groupby(['date','symbol']):
+        term = by_key.get((day,symbol),{})
+        cash = term.get('cash_per_share')
+        successor = term.get('successor')
+        settlement = term.get('settlement')
+        identity = f'{day} {symbol}'
+        if (type(cash) not in (int,float) or not math.isfinite(cash) or cash<0
+                or settlement not in ('cash_only','no_recovery','stock_exchange')
+                or settlement=='no_recovery' and cash!=0 or settlement=='cash_only' and cash==0
+                or settlement!='stock_exchange' and successor is not None):
+            unresolved.append(f'{identity} 缺有效的现金回收条款')
+            continue
+        quantity = -posted['quantity'].sum()
+        if not agrees(posted['cash_delta'].sum()+posted['receivable_delta'].sum(),round(quantity*cash,2)):
+            raise AccountMismatch(f'{identity} 清算回收金额与封存条款不符')
+        if settlement!='stock_exchange':
+            continue
+        record,release,ratio = (term.get(k) for k in ('record_date','delivery_deadline','minimum_shares_per_share'))
+        if (not isinstance(successor,str) or not successor.strip()
+                or not isinstance(record,str) or not isinstance(release,str)
+                or record not in holdings or release not in holdings or not record<=day<=release
+                or type(ratio) not in (int,float) or not math.isfinite(ratio) or ratio<=0):
+            unresolved.append(f'{identity} 换股的后继证券、比例或入账日待核')
+            continue
+        eligible = min(quantity,holdings[record].get(symbol,0))
+        possible = deliveries['symbol'].eq(successor) & deliveries['date'].between(record,release)
+        if deliveries.loc[possible,'quantity'].sum()<math.floor(eligible*ratio+1e-8):
+            raise AccountMismatch(f'{identity} 换股冲销后，截至 {release} 未记足取得的 {successor} 股份')
+        # A same-day credit may belong to another entitlement. Matching the
+        # credit alone does not prove this event's entitlement and interim value.
+        unresolved.append(f'{identity} 换股权益需另核对应入账和过渡期估值')
+    if unresolved:
+        raise ValueError(f'共 {len(unresolved)} 项清算或换股待核。{"。".join(unresolved[:3])}')
+    return path
+
+
+def table(path, columns, numbers=(), nullable_numbers=()):
     if path.suffix.lower()=='.parquet':
         frame = pd.read_parquet(path)
     elif path.suffix.lower()=='.csv':
@@ -142,7 +219,8 @@ def table(path, columns, numbers=()):
         frame['symbol'] = frame['symbol'].fillna('').astype(str).str.strip()
     for name in numbers:
         frame[name] = pd.to_numeric(frame[name],errors='raise')
-        if not frame[name].map(math.isfinite).all():
+        values = frame[name].dropna() if name in nullable_numbers else frame[name]
+        if not values.map(math.isfinite).all():
             raise ValueError(f'{path.name} 含无效数值：{name}')
     return frame
 
@@ -203,7 +281,10 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
         if paths[key].relative_to(job.resolve()).as_posix() not in sealed['files']:
             raise ValueError('逐日行情或费率未在正式回放前锁定')
     quote_fields = ('open','high','low','close','volume','upper','lower','suspended','buy_min','buy_step','t_plus')
-    quotes = table(paths['quotes'],('date','symbol',*quote_fields),quote_fields)
+    # The full quote universe may contain suspended or unused rows. Enforce
+    # execution fields on fills and closing marks on the holdings below.
+    quotes = table(paths['quotes'],('date','symbol',*quote_fields),quote_fields,
+                   nullable_numbers=quote_fields)
     if quotes.duplicated(['date','symbol']).any() or quotes['symbol'].eq('').any():
         raise ValueError('估值行情的日期与标的有重复或缺失')
     money = ('commission','tax','other_fee','slippage')
@@ -218,9 +299,13 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
         raise ValueError('核账成交存在无标的、无有效信号或数据时点、价格、费用错误')
     check_charges(fills,paths['fee_schedule'],money)
     positions = table(paths['positions'],('date','symbol','quantity','mark'),('quantity','mark'))
-    if (positions.duplicated(['date','symbol']).any() or positions['symbol'].eq('').any()
-            or (positions[['quantity','mark']]<=0).any().any()):
-        raise ValueError('持仓明细存在重复、负持仓或无效价格')
+    if positions.duplicated(['date','symbol']).any() or positions['symbol'].eq('').any():
+        raise ValueError('持仓明细的日期与标的有重复或缺失')
+    invalid = positions[(positions[['quantity','mark']]<=0).any(axis=1)]
+    if not invalid.empty:
+        first = invalid.iloc[0]
+        raise ValueError(f'{first.date} {first.symbol} 持仓数量或估值非正，共 {len(invalid)} 条。'
+                         '须核对原持仓及估值或清算依据')
     event_numbers = ('seq','cash_delta','receivable_delta','quantity')
     events = table(paths['events'],('date','symbol','kind','source',*event_numbers),event_numbers)
     days = dates.strftime('%Y-%m-%d')
@@ -228,7 +313,7 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
         if not frame['date'].isin(days).all():
             raise ValueError('成交、持仓或账户事件跨出冻结交易日历')
     dq = quotes.set_index(['date','symbol'])
-    actual = fills.join(dq,on=['date','symbol'])
+    actual = fills.join(dq[list(quote_fields)],on=['date','symbol'])
     daily_volume_used = fills.assign(abs_quantity=fills['quantity'].abs()).groupby(['date','symbol'])['abs_quantity'].sum()
     volume = dq['volume'].reindex(daily_volume_used.index)
     if (actual[list(quote_fields)].isna().any().any() or volume.isna().any()
@@ -303,6 +388,9 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
     receivable = 0.0
     holdings = dict(on_date={},spans={})
     carried_marks = 0
+    gap_count = gap_days = 0
+    gap_symbols = set()
+    first_gap = largest_day = None
     for day,reported in zip(days,balances,strict=True):
         entries = posting[day]
         if (len({row[0] for row in entries})!=len(entries)
@@ -327,33 +415,75 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
                 raise AccountMismatch(f'{day} 成交流水或权益事件产生负可用现金或应收')
         day_quotes = marks_by_day.get(day)
         observed = {row.symbol:row for row in day_quotes.itertuples(index=False)} if day_quotes is not None else {}
-        marks.update({symbol:row.close for symbol,row in observed.items() if row.close>0})
+        marks.update({symbol:row.close for symbol,row in observed.items() if pd.notna(row.close) and row.close>0})
         held = by_day.get(day)
         recorded = {} if held is None else {row.symbol:(row.quantity,row.mark) for row in held.itertuples(index=False)}
         if shares.keys()!=recorded.keys():
             raise AccountMismatch(f'{day} 成交重算出的持仓名单与原账不同')
         market_value = 0.0
+        gap_value = 0.0
         holdings['on_date'][day] = dict(shares)
         for symbol,qty in shares.items():
             quantity,mark = recorded[symbol]
             quote = observed.get(symbol)
-            if quote is not None and quote.suspended==1 and (day,symbol) in stock_actions:
+            problem = None
+            halted = quote is not None and pd.notna(quote.suspended) and quote.suspended==1
+            if halted and (day,symbol) in stock_actions:
                 source = getattr(quote,'reference_source',None)
-                if (not isinstance(source,str) or not source or
-                        inside(job,source).relative_to(job.resolve()).as_posix() not in sealed['files']):
-                    raise ValueError(f'{day} {symbol} 停牌跨权益事件缺封存的参考估值')
-            if quote is None or quote.close<=0:
-                if quote is None or quote.suspended!=1 or symbol not in marks or (day,symbol) in stock_actions:
-                    raise ValueError(f'{day} {symbol} 持仓缺当日行情或可核实的停牌估值')
-                carried_marks += 1
+                try:
+                    reference = inside(job,source) if isinstance(source,str) and source else None
+                except (OSError,ValueError):
+                    reference = None
+                if reference is None or reference.relative_to(job.resolve()).as_posix() not in sealed['files']:
+                    problem = '停牌跨权益事件缺封存的参考估值'
+            if quote is None or pd.isna(quote.close) or quote.close<=0:
+                if not halted or symbol not in marks or (day,symbol) in stock_actions:
+                    problem = problem or '持仓缺当日行情或可核实的停牌估值'
+                else:
+                    carried_marks += 1
             first = holdings['spans'].get(symbol,(day,day))[0]
             holdings['spans'][symbol] = first,day
-            if not agrees(qty,quantity,1e-7) or not agrees(mark,marks[symbol],1e-7):
+            if not agrees(qty,quantity,1e-7) or (problem is None and not agrees(mark,marks[symbol],1e-7)):
                 raise AccountMismatch(f'{day} {symbol} 持仓数量或原始行情估值对不上')
             market_value += qty*mark
+            if problem:
+                # Carry the submitted value only for arithmetic checks. It cannot
+                # establish a verified mark for a subsequent suspended session.
+                marks.pop(symbol,None)
+                gap_count += 1
+                gap_symbols.add(symbol)
+                gap_value += qty*mark
+                if first_gap is None:
+                    first_gap = dict(date=day,symbol=symbol,reason=problem)
+        day_exposure = dict(date=day,recorded_value=gap_value,
+                            equity_fraction=float(gap_value/reported[2]) if gap_value else 0.0)
+        if gap_value:
+            gap_days += 1
+            if largest_day is None or day_exposure['equity_fraction']>largest_day['equity_fraction']:
+                largest_day = day_exposure
         if not all(agrees(left,right) for left,right in zip((cash,receivable,cash+receivable+market_value),reported)):
             raise AccountMismatch(f'{day} 独立重算的现金、应收或净值与主账不符')
-    verify_distributions(job,spec,sealed,list(days),holdings,events,cash_supplement)
+    rights_gaps = []
+    try:
+        liquidation_terms = verify_liquidations(job,spec,sealed,holdings['on_date'],events)
+        if liquidation_terms is not None:
+            paths['liquidation_terms'] = liquidation_terms
+    except AccountMismatch:
+        raise
+    except ValueError as exc:
+        rights_gaps.append(str(exc))
+    try:
+        verify_distributions(job,spec,sealed,list(days),holdings,events,cash_supplement)
+    except AccountMismatch:
+        raise
+    except ValueError as exc:
+        rights_gaps.append(str(exc))
+    if gap_count:
+        impact = dict(position_days=gap_count,affected_days=gap_days,symbols=len(gap_symbols),
+                      first_gap=first_gap,largest_day=largest_day,last_session=day_exposure)
+        raise ValuationEvidenceGap(impact,'。'.join(rights_gaps))
+    if rights_gaps:
+        raise ValueError('。'.join(rights_gaps))
     exposure = float((daily_volume_used/volume).max()) if len(daily_volume_used) else 0.0
     return dict(sessions=len(dates),fills=len(fills),events=len(events),max_daily_volume_fraction=exposure,
                 carried_suspended_marks=carried_marks, cash_actions_verified=True,
