@@ -674,8 +674,12 @@ def resolve_review(review, prior):
             blockers.append(issue)
         else:
             raise Pending('复现方案评审回执的阻断依据无效')
-    old = {(i['category'], i['field']): i['issue_id'] for i in prior}
-    if any(old.get((i['category'], i['field']), i['issue_id']) != i['issue_id'] for i in blockers):
+    # One field can have multiple distinct blocking issues. Catch a renamed
+    # repeat without rejecting new evidence about the same field.
+    def fingerprint(issue):
+        return tuple(' '.join(issue[key].split()) for key in ('basis','field','evidence','impact','acceptance'))
+    old = {fingerprint(issue):issue['issue_id'] for issue in prior}
+    if any(old.get(fingerprint(issue),issue['issue_id'])!=issue['issue_id'] for issue in blockers):
         raise Pending('返修复审没有保留原问题编号')
     return blockers, advisories
 

@@ -139,6 +139,9 @@ def test_review_derives_blocker_category_from_basis_and_preserves_raw_label():
     assert reported['category']=='data' and not advisories
     with pytest.raises(pilot.Pending,match='没有保留原问题编号'):
         pilot.resolve_review({'findings':[{**reported,'issue_id':'other'}]},prior)
+    new_issue = {**reported,'issue_id':'F17','evidence':'Different fact about the same field'}
+    blockers,_ = pilot.resolve_review({'findings':[new_issue]},prior)
+    assert blockers[0]['issue_id']=='F17'
     with pytest.raises(pilot.Pending,match='阻断依据无效'):
         pilot.resolve_review({'findings':[{**reported,'basis':'unsupported'}]},prior)
 
