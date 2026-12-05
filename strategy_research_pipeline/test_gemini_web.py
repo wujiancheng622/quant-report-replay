@@ -263,6 +263,7 @@ def test_browser_wait_is_rescheduled_without_consuming_an_attempt(tmp_path,monke
     monkeypatch.setattr(runner,'DUAL_PILOT',True)
     monkeypatch.setattr(runner,'dual_pilot',dual_pilot,raising=False)
     monkeypatch.setattr(runner,'STATE',tmp_path/'queue.sqlite3')
+    monkeypatch.setattr(runner,'JOBS',tmp_path/'jobs')
     monkeypatch.setattr(runner,'summarize',lambda db:None)
     monkeypatch.setattr(runner,'process',lambda db,row:wait_for_task())
     def wait_for_task():
@@ -474,7 +475,8 @@ def test_formal_reclaims_only_owned_or_excluded_terminal_slots(tmp_path, monkeyp
                               (sha,'web_wait' if name=='active' else 'handoff_pending'))
                 pool.execute('INSERT INTO lease(id,source_sha,slot,routes) VALUES (?,?,?,?)',
                              (name,sha,str(slot),json.dumps({'design':dict(lane=f'slot{slot}',task_url=web.BROWSER_FRESH)})))
-                pool.execute('INSERT INTO request(signature,lease_id) VALUES (?,?)',(sha,name))
+                pool.execute('INSERT INTO request(signature,lease_id,finished) VALUES (?,?,?)',
+                             (sha,name,int(name=='done')))
         reclaim(queue,{sources['done'],sources['active']},{sources['excluded']},sources['active'])
         assert web.assigned_sources(tmp_path) == {sources['active'],sources['unowned']}
         job = tmp_path/'runner'/'jobs'/sources['done']/'dual-design'

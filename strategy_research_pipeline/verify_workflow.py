@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import sqlite3
 
+import formal_publication
 import runner
 
 
@@ -94,6 +95,14 @@ def check_audit(job, row, score, counters, reviews):
 def check_row(row, received, catalog, origins, counters, reviews):
     sha = row['sha']
     job = runner.job_directory(row)
+    if not runner.DUAL_PILOT:
+        try:
+            job = formal_publication.current_job(runner.RUNTIME,row) or job
+        except formal_publication.PublicationConflict:
+            if row['status'] not in runner.END_STATES:
+                reviews.append('当前运行尚未发布；历史结果仍属于原运行')
+                return
+            raise
     source = job/'source.pdf'
     if source.is_file():
         if runner.digest(source)!=sha:
@@ -153,7 +162,7 @@ def check_row(row, received, catalog, origins, counters, reviews):
     if row['status'] not in runner.END_STATES:
         reviews.append('正式成绩已产生，任务仍在交接')
         return
-    if row['status'] in ('run_failed','handoff_pending'):
+    if row['status'] in ('run_failed','handoff_pending','recovery_hold','postprocess_hold'):
         reviews.append('成绩保留，后续流程停在执行或交接异常')
         return
     run_id = runner.research_run_id(row)

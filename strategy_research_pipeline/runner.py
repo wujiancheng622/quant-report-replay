@@ -31,6 +31,7 @@ from uuid import uuid4
 
 import pandas as pd
 
+import audit_coverage
 from audit_evidence import TABLE_INLINE_CHARS, render_table
 from account_checks import AccountMismatch, ValuationEvidenceGap, reconcile_account
 from document_extract import verify_bundle
@@ -91,6 +92,7 @@ DEFAULT_WORKERS = 5
 GIB = 1024**3
 DATA_RETRY_DELAY = 900
 BACKEND_RETRY_DELAY = 120
+HANDOFF_WAIT_SECONDS = 1800
 MODEL_SERVICE_LAST_OK = 0.0
 TUSHARE_RETRY_LOCK = Lock()
 DOCUMENT_EXTRACT_LOCK = Lock()
@@ -106,7 +108,7 @@ RESEARCH_STOPS = {'rules_missing': 'rules', 'rules_pending': 'rules',
 RESEARCH_REVIEW = {'scope_excluded': 'scope_pending', 'rules_missing': 'rules_pending',
                    'history_short': 'history_pending', 'invalid_replay': 'handoff_pending'}
 END_STATES = ('blocked', 'run_failed', 'awaiting_source', 'diagnostic', 'v1_diagnostic_fail', 'v1_pending_evidence','market_pending',
-              'v1_fail', 'v1_fail_review', 'audit_hold', 'audit_rejected', 'audit_uncertain', 'postprocess_hold', 'passed', 'previous',
+              'v1_fail', 'v1_fail_review', 'audit_hold', 'audit_rejected', 'audit_uncertain', 'postprocess_hold', 'recovery_hold', 'passed', 'previous',
               'scope_excluded', 'scope_pending', 'history_pending', 'handoff_pending', *RESEARCH_STOPS)
 DECIDED_STATES = frozenset({'v1_fail','passed','invalid_replay','audit_rejected','previous'})
 QUEUE_IDLE = (*END_STATES, 'awaiting_execution')
@@ -330,11 +332,12 @@ def enqueue_resume(db, sha):
                     and ((current_audit_directory(job_directory(row))/'dual-audit'/'r1_pending.json').is_file()
                           or (current_audit_directory(job_directory(row))/'model-retries.json').is_file()))
     if not audit_resume and (row is None or row['status'] not in
-                             ('run_failed','fault','backend_wait','handoff_pending','postprocess_hold')):
+                             ('run_failed','fault','backend_wait','handoff_pending','postprocess_hold','recovery_hold')):
         raise ValueError('同轮续办适用于执行异常或材料交接待核的任务')
     job = job_directory(row)
     work = job/'audits'/row['pending_audit'] if row['pending_audit'] else job
     (work/'model-retries.json').unlink(missing_ok=True)
+    (work/'recovery-wait.json').unlink(missing_ok=True)
     update(db,sha,status='queued',detail='接续原研究及已保留的产物',attempts=0,retry_after=0)
     return job_directory(row)
 
@@ -637,6 +640,7 @@ def write_summary(db):
         'awaiting_web_channel':'等待独立网页 Task 通道',
         'web_wait':'等待原 Neon Task 回执后自动续跑',
         'model_wait':'模型交接暂缓，已安排自动续跑','postprocess_hold':'体检交接待核',
+        'recovery_hold':'保留原请求待核与续接',
         'data_retry':'取数暂不可用，等待原会话重试',
         'market_pending':'保留原市场账本，等待适配',
         'invalid_replay':'已确认回放有错误','v1_diagnostic_fail':'V1 参考分不达标',
@@ -718,6 +722,10 @@ class BackendUnavailable(ModelError):
 
 class CandidateBusy(ModelError):
     """The previous controller's WSL turn or replay still owns this candidate."""
+
+
+class ResearchRecoveryHold(RuntimeError):
+    """A durable runner stopped waiting but retained the original request."""
 
 
 class ResearchHandoffError(ValueError):
@@ -835,13 +843,20 @@ def staged_response(job, phase, instruction, command, model, effort, schema, pro
     log,stderr,_,dispatch = research_turn.paths(job,phase)
     answer = research_turn.cached(job,phase,token)
     if answer is None:
-        request = dict(request_sha256=token,model=model,effort=effort,command=command,instruction=instruction)
+        request = dict(request_sha256=token,model=model,effort=effort,command=command,instruction=instruction,
+                       timeout_seconds=research_turn.TURN_SECONDS,no_progress_seconds=research_turn.NO_PROGRESS_SECONDS)
         launcher = wsl_command(job,WSL_PYTHON,'-B',wsl_path(HERE/'research_turn.py'),phase)
         transport = job/f'{phase}.transport.log'
         offset = transport.stat().st_size if transport.is_file() else 0
-        with transport.open('ab') as stream:
-            result = subprocess.run(launcher,input=json.dumps(request),encoding='utf-8',cwd=job,
-                                    stdout=stream,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            with transport.open('ab') as stream:
+                result = subprocess.run(launcher,input=json.dumps(request),encoding='utf-8',cwd=job,
+                                        stdout=stream,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW,
+                                        timeout=request['timeout_seconds']+75)
+        except subprocess.TimeoutExpired as exc:
+            raise ResearchRecoveryHold('WSL 传输超过总期限，保留原回执和 Linux 进程锁待单独确认') from exc
+        if result.returncode==research_turn.WAIT_EXPIRED:
+            raise ResearchRecoveryHold('WSL 原研究回合无进展或超过总期限，保留原回执和会话待续')
         if result.returncode==research_turn.BUSY:
             raise CandidateBusy('原 WSL 研究回合仍在运行，待接续同一会话')
         if result.returncode==research_turn.REQUEST_CHANGED:
@@ -1132,6 +1147,52 @@ def audit_code_dependencies(job, sealed, manifest):
     return sorted(selected)
 
 
+def audit_material_requirements(job, ledger, audit_dir):
+    book = ledger.parent if (job/'v1_quality.json').is_file() else job
+    seal = read_json(inside(book,'replay_seal.json'))
+    dependencies = audit_code_dependencies(book,seal['files'],read_json(inside(book,'replay_inputs.json')))
+    proof = audit_dir/'account_validation.json'
+    if not proof.is_file():
+        proof = book/'account_validation.json'
+    return audit_coverage.requirements(job,book,ledger,dependencies,proof)
+
+
+def audit_ledger_view(job, ledger):
+    formal = read_json(job/'official_submission.json')
+    table, dates = ledger_rows(ledger,formal)
+    uses_index = bool(formal.get('index_date'))
+    ledger_date = 'audit_session' if uses_index else formal.get('date_column','date')
+    keep = [formal.get('equity_column','nav'), 'cash', 'fee', 'cost', 'total_cost', 'commission',
+            'slippage','stamp_duty','notional','trade_count','stock_value','market_value',
+            'receivable','dividend_receivable','holdings','daily_signal_cutoff']
+    table = table[[key for key in dict.fromkeys(keep) if key in table and key!=ledger_date]].copy()
+    table.insert(0,ledger_date,dates.strftime('%Y-%m-%d'))
+    description = ('该表从原账本日期索引生成 audit_session 列。' if uses_index else
+                   f'该表沿用原账本日期字段 {ledger_date}，按 YYYY-MM-DD 展示。')
+    return table, ledger_date, uses_index, description
+
+
+def check_audit_coverage(job, ledger, audit_dir):
+    job, ledger, audit_dir = job.resolve(), ledger.resolve(), audit_dir.resolve()
+    requirements = audit_material_requirements(job,ledger,audit_dir)
+    packet_path = audit_dir/'audit_packet.txt'
+    receipt_path = audit_dir/'audit_packet_receipt.json'
+    manifest = audit_dir/'audit-coverage.json'
+    if manifest.is_file() and read_json(manifest)!=dict(version=1,requirements=requirements,
+            packet_sha256=digest(packet_path),receipt_sha256=digest(receipt_path)):
+        raise audit_coverage.MissingCoverage('已冻结的独审批次或必要证据清单变更')
+    table,date_col,_,description = audit_ledger_view(job,ledger)
+    # Legacy text-only dual audits use the compact table projection as well.
+    ledger_body, _, _ = render_table(table,None,digest(ledger),date_col)
+    ledger_full, _, _ = render_table(table,table.to_csv(index=False,float_format='%.10g'),digest(ledger),date_col)
+    packet, receipt = packet_path.read_bytes().decode('utf-8'),read_json(receipt_path)
+    ledger_entry = next((item for item in receipt if item['artifact']==ledger.relative_to(job).as_posix()),{})
+    expected = ledger_full if ledger_entry.get('view')=='full_table' else ledger_body
+    expected = f'{description} 本节仅展示所列字段，文件指纹对应封存原表。\n{expected}'
+    audit_coverage.verify(job,packet,receipt,requirements,expected)
+    return digest(manifest) if manifest.is_file() else None
+
+
 def extract_audit_packet(job, ledger, audit_dir=None, *, blind=False, compact=False):
     job = job.resolve()
     ledger = ledger.resolve()
@@ -1148,6 +1209,7 @@ def extract_audit_packet(job, ledger, audit_dir=None, *, blind=False, compact=Fa
         skipped.append(dict(name='audit_inputs.json',reason='无可用附加目录，尝试用已冻结证据审计'))
     allow = [(job/'source.txt','原文逐页文本',True),(book/'protocol.json','冻结协议',True),
              (ledger,'逐日净值账本',True)]
+    requirements = audit_material_requirements(job,ledger,audit_dir) if blind else {}
     audit_options = {}
     if DUAL_PILOT and blind and (job/'audit_evidence_options.json').is_file():
         audit_options = read_json(inside(job,'audit_evidence_options.json'))
@@ -1233,6 +1295,8 @@ def extract_audit_packet(job, ledger, audit_dir=None, *, blind=False, compact=Fa
             continue
         allow.append((path,name,False))
         extras += 1
+    already = {path.resolve() for path,_,_ in allow}
+    allow.extend((job/name,name,True) for name in requirements if (job/name).resolve() not in already)
     if not any(path.suffix.lower()=='.py' for path,_,_ in allow):
         raise ValueError('独立初审缺复现代码')
     parts = [AUDIT]
@@ -1240,8 +1304,15 @@ def extract_audit_packet(job, ledger, audit_dir=None, *, blind=False, compact=Fa
     total = 0
     wire_bytes = len(AUDIT.encode('utf-8'))
     seen = set()
-    for path, name, required in sorted(allow,key=lambda item: not item[2]):
+    def order(item):
+        return (not item[0].resolve().is_relative_to(job) or
+                item[0].resolve().relative_to(job).as_posix() not in requirements, not item[2])
+    for path, name, required in sorted(allow,key=order):
         path = path.resolve()
+        ref = path.relative_to(job).as_posix() if path.is_relative_to(job) else name
+        requirement = requirements.get(ref, {})
+        if not path.is_file() and requirement:
+            raise audit_coverage.MissingCoverage(f'独审必要证据缺文件：{ref}')
         if path in seen:
             continue
         seen.add(path)
@@ -1251,24 +1322,15 @@ def extract_audit_packet(job, ledger, audit_dir=None, *, blind=False, compact=Fa
             if not required:
                 skipped.append(dict(name=name,reason='超出单文件大小'))
                 continue
-            raise ValueError(f'独审证据超过当前只读材料包容量：{path.name}')
+            error = audit_coverage.MissingCoverage if blind else ValueError
+            raise error(f'独审必要证据超过单文件容量：{path.name}')
         artifact_hash = digest(path)
         table = None
         ledger_date = None
         date_axis = None
         if path==ledger:
-            formal = read_json(job/'official_submission.json')
-            table, dates = ledger_rows(ledger,formal)
-            uses_index = bool(formal.get('index_date'))
-            ledger_date = 'audit_session' if uses_index else formal.get('date_column','date')
-            keep = [formal.get('equity_column','nav'), 'cash', 'fee', 'cost', 'total_cost', 'commission',
-                    'slippage','stamp_duty','notional','trade_count','stock_value','market_value',
-                    'receivable','dividend_receivable','holdings','daily_signal_cutoff']
-            table = table[[k for k in dict.fromkeys(keep) if k in table and k!=ledger_date]].copy()
-            table.insert(0,ledger_date,dates.strftime('%Y-%m-%d'))
+            table, ledger_date, uses_index, date_axis = audit_ledger_view(job,ledger)
             body = table.to_csv(index=False,float_format='%.10g')
-            date_axis = ('该表从原账本日期索引生成 audit_session 列。' if uses_index else
-                         f'该表沿用原账本日期字段 {ledger_date}，按 YYYY-MM-DD 展示。')
             name = '净值账本的日期、权益及账务字段'
         elif path.suffix.lower()=='.parquet':
             table = pd.read_parquet(path)
@@ -1278,8 +1340,12 @@ def extract_audit_packet(job, ledger, audit_dir=None, *, blind=False, compact=Fa
             body = None
         else:
             body = path.read_text(encoding='utf-8-sig')
-        if compact and path == job/'source.txt' and len(body.encode('utf-8'))>30_000:
-            # Retain only whole, citable pages and advertise the resulting coverage.
+        if compact and requirement.get('mode')=='pages' and len(body.encode('utf-8'))>30_000:
+            indexed = audit_coverage.readable_pages(body)
+            body = ''.join(indexed[page] for page in requirement['pages'] if page in indexed)
+            skipped.append(dict(name='source.txt 其他页',reason='本轮保留冻结规则所需完整原页'))
+        elif compact and path == job/'source.txt' and len(body.encode('utf-8'))>30_000:
+            # No rule cites this original. Keep a bounded background excerpt.
             pages = re.split(r'(?m)(?=^--- PDF 第 \d+ 页 ---)',body)
             priority = audit_options.get('prioritize_pages',[])
             if priority:
@@ -1316,7 +1382,8 @@ def extract_audit_packet(job, ledger, audit_dir=None, *, blind=False, compact=Fa
                 coverage['ledger_date_axis'] = dict(source='index' if uses_index else 'column',field=ledger_date)
         else:
             is_main_replay = path == book/'replay.py'
-            preserve = (path == rules_core or (is_main_replay and len(body.encode('utf-8')) <= 35_000)
+            preserve = (requirement.get('mode')=='full' or path == rules_core
+                        or (is_main_replay and len(body.encode('utf-8')) <= 35_000)
                         or path.resolve().is_relative_to(job.resolve())
                         and path.relative_to(job).as_posix() in audit_options.get('files',{}))
             if compact and not preserve and path != job/'source.txt' and len(body.encode('utf-8'))>9000:
@@ -1340,16 +1407,16 @@ def extract_audit_packet(job, ledger, audit_dir=None, *, blind=False, compact=Fa
                     pass
         item_bytes = len(body.encode('utf-8'))+200
         if total+len(body)>620_000 or compact and wire_bytes+item_bytes>148_000:
-            if not required:
+            if not required and not requirement:
                 skipped.append(dict(name=name,reason='超出审计包文本容量'))
                 continue
-            raise ValueError('独审证据总量超过当前只读材料包容量')
+            error = audit_coverage.MissingCoverage if blind else ValueError
+            raise error(f'独审证据包容量不足，无法交付 {ref}')
         total += len(body)
         wire_bytes += item_bytes
-        resolved = path.resolve()
-        ref = resolved.relative_to(job.resolve()).as_posix() if resolved.is_relative_to(job.resolve()) else name
         parts.append(f'\n--- {name} （文件 {ref}） ---\n{body}\n--- 结束 ---\n')
-        receipt.append(dict(name=name,artifact=ref,sha256=artifact_hash,view=view,chars=len(body),coverage=coverage))
+        receipt.append(dict(name=name,artifact=ref,sha256=artifact_hash,view=view,chars=len(body),coverage=coverage,
+                            delivered_sha256=sha256(body.encode('utf-8')).hexdigest()))
     if skipped:
         parts.append('\n未交接的可选项目：\n'+json.dumps(skipped,ensure_ascii=False)+'\n')
     save_json(audit_dir/'audit_packet_receipt.json',receipt)
@@ -1360,6 +1427,10 @@ def extract_audit_packet(job, ledger, audit_dir=None, *, blind=False, compact=Fa
     pending_packet = audit_dir/'.audit_packet.txt.tmp'
     pending_packet.write_bytes(packet.encode('utf-8'))
     pending_packet.replace(audit_dir/'audit_packet.txt')
+    if blind:
+        save_json(audit_dir/'audit-coverage.json',dict(version=1,requirements=requirements,
+            packet_sha256=digest(audit_dir/'audit_packet.txt'),receipt_sha256=digest(audit_dir/'audit_packet_receipt.json')))
+        check_audit_coverage(job,ledger,audit_dir)
     return packet
 
 
@@ -1448,11 +1519,13 @@ def relay(record, result, protocol, job, verdict='初审通过'):
         if not (output/'facts.json').is_file():
             return 'PILOT_NO_LIVE_MAIL'
         facts = read_json(output/'facts.json')
-        if facts['status'] == 'audit_hold':
+        if facts['status'] == 'audit_hold' or (output/'coverage-hold.json').is_file():
             return 'PILOT_AUDIT_HOLD'
         health = output/'health-results.json'
         try:
             dual_pilot.compose_after_retry(output, facts, read_json(health) if health.is_file() else None)
+        except dual_pilot.RecoveryHold:
+            raise
         except (dual_pilot.BrowserWait, dual_pilot.Retryable) as exc:
             save_json(output/'notification_pending.json', dict(reason=str(exc)))
             if isinstance(exc, dual_pilot.BrowserWait):
@@ -2010,7 +2083,7 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
         try:
             design, design_sha, implementation_checks = dual_pilot.prepare_design(
                 job, (job/'source.txt').read_text(encoding='utf-8')+reference)
-        except dual_pilot.Retryable:
+        except (dual_pilot.Retryable,dual_pilot.RecoveryHold):
             raise
         except dual_pilot.Pending as exc:
             raise ResearchHandoffError(str(exc)) from exc
@@ -2644,19 +2717,31 @@ def run_independent_audit(job, submission, ledger, v1, audit_dir):
                 dual_pilot.verify_facts(job, ledger, v1, output, facts)
             else:
                 facts = dual_pilot.dual_audit(job, submission, ledger, v1, output, compact=True)
-        except dual_pilot.Retryable:
+        except audit_coverage.MissingCoverage as exc:
+            reason = safe_text(exc)
+            output.mkdir(parents=True,exist_ok=True)
+            save_json(output/'coverage-hold.json',dict(reason=reason))
+            path = audit_dir/'audit.md'
+            atomic_text(path,'# 独审必要证据待核\n\n'+reason)
+            return 'audit_hold',reason,path,None,'独审证据待核'
+        except (dual_pilot.Retryable,dual_pilot.RecoveryHold):
             raise
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise dual_pilot.RecoveryHold(f'原独审事实回执待核：{safe_text(exc)}') from exc
         except dual_pilot.Pending as exc:
             reason = safe_text(exc)
             save_json(audit_dir/'audit_uncertain.json', dict(status='audit_uncertain', reason=reason))
             path = audit_dir/'audit.md'
             atomic_text(path, '# 双模型试点独审待恢复\n\n' + reason)
             return 'audit_uncertain', reason, path, None, '双审待恢复'
+        (output/'coverage-hold.json').unlink(missing_ok=True)
         path = audit_dir/'audit.md'
         atomic_text(path, f'# 双模型试点结论\n\n{facts["status"]}\n\n{facts["codex_summary"]}')
         if facts['status'] == 'passed':
             try:
                 dual_pilot.healthcheck(job, ledger, v1, facts, output)
+            except (dual_pilot.RecoveryHold,audit_coverage.MissingCoverage):
+                raise
             except (dual_pilot.Pending, dual_pilot.BrowserWait, subprocess.SubprocessError) as exc:
                 save_json(output/'health_pending.json', dict(reason=str(exc)))
                 if isinstance(exc, dual_pilot.BrowserWait):
@@ -2860,6 +2945,45 @@ def retry_model_handoff(db, row, exc):
     update(db,row['sha'],status=status,detail=f'{exc.phase} 自动重试用尽：{safe_text(exc)}',retry_after=0)
 
 
+def hold_recovery(db, row, reason):
+    job = job_directory(row)
+    work = job/'audits'/row['pending_audit'] if row['pending_audit'] else job
+    work.mkdir(parents=True,exist_ok=True)
+    save_json(work/'recovery-hold.json',dict(reason=safe_text(reason),held_at=local_now().isoformat()))
+    update(db,row['sha'],status='recovery_hold',detail=safe_text(reason),retry_after=0)
+
+
+def bounded_wait(db, row, reason, status, delay, *, now=None):
+    if not DUAL_PILOT:
+        update(db,row['sha'],status=status,detail=safe_text(reason),retry_after=time.time()+delay)
+        return
+    now = time.time() if now is None else now
+    job = job_directory(row)
+    work = job/'audits'/row['pending_audit'] if row['pending_audit'] else job
+    work.mkdir(parents=True,exist_ok=True)
+    receipts = [*job.glob('dual-design/*/receipt.json'),*work.glob('dual-audit/*/receipt.json'),
+                *(job/name for name in ('freeze_receipt.json','v1_result.json')),
+                *(work/'dual-audit'/name for name in ('facts.json','health-results.json'))]
+    progress = {path.relative_to(job).as_posix():digest(path) for path in sorted(receipts) if path.is_file()}
+    for path in job.glob('*_dispatch.json'):
+        turn = read_json(path)
+        if turn.get('status')=='completed':
+            progress[path.name] = turn.get('answer_sha256')
+    state_path = work/'recovery-wait.json'
+    state = read_json(state_path) if state_path.is_file() else {}
+    # Polls, wait errors and transport heartbeats do not restart this clock.
+    old_progress = state.get('progress',{})
+    advanced = any(key not in old_progress for key in progress)
+    if 'deadline' not in state or advanced:
+        state = dict(first_wait=now,deadline=now+HANDOFF_WAIT_SECONDS,
+                     progress={**old_progress,**progress})
+    if now>=state['deadline']:
+        hold_recovery(db,row,f'自动等待达到阶段总期限，保留同一任务：{safe_text(reason)}')
+        return
+    save_json(state_path,state)
+    update(db,row['sha'],status=status,detail=safe_text(reason),retry_after=min(now+delay,state['deadline']))
+
+
 def process_candidate(row, source_only):
     with closing(open_queue()) as db:
         try:
@@ -2873,13 +2997,14 @@ def process_candidate(row, source_only):
             emit(f'停止完整模式：{safe_text(exc)}')
             return False
         except BackendUnavailable as exc:
-            update(db,row['sha'],status='backend_wait',detail=safe_text(exc),
-                   retry_after=time.time()+BACKEND_RETRY_DELAY)
+            current = db.execute('SELECT * FROM queue WHERE sha=?',(row['sha'],)).fetchone()
+            bounded_wait(db,current,exc,'backend_wait',BACKEND_RETRY_DELAY)
             summarize(db)
             emit(f'共用服务待恢复，候选保留 {row["title"]} {safe_text(exc)}')
             return 'backend_wait'
         except CandidateBusy as exc:
-            update(db,row['sha'],status='fault',detail=safe_text(exc),retry_after=time.time()+30)
+            current = db.execute('SELECT * FROM queue WHERE sha=?',(row['sha'],)).fetchone()
+            bounded_wait(db,current,exc,'fault',30)
             summarize(db)
             emit(f'候选前次运行仍在收尾 {row["title"]} {safe_text(exc)}')
         except SourceUnavailable as exc:
@@ -2890,7 +3015,8 @@ def process_candidate(row, source_only):
             summarize(db)
             emit(f'原文待读取 {row["title"]} {safe_text(exc)}')
         except DataPending as exc:
-            update(db,row['sha'],status='fault',detail=safe_text(exc),retry_after=time.time()+900)
+            current = db.execute('SELECT * FROM queue WHERE sha=?',(row['sha'],)).fetchone()
+            bounded_wait(db,current,exc,'fault',900)
             summarize(db)
             emit(f'日历取数待恢复 {row["title"]}')
         except MemoryError:
@@ -2902,10 +3028,12 @@ def process_candidate(row, source_only):
             emit(f'候选内存不足 {row["title"]}')
             return 'memory_pressure'
         except Exception as exc:
-            if DUAL_PILOT and isinstance(exc,dual_pilot.BrowserWait):
-                update(db,row['sha'],status='web_wait',detail=safe_text(exc),retry_after=time.time()+20)
+            current = db.execute('SELECT * FROM queue WHERE sha=?',(row['sha'],)).fetchone()
+            if isinstance(exc,ResearchRecoveryHold) or (DUAL_PILOT and isinstance(exc,dual_pilot.RecoveryHold)):
+                hold_recovery(db,current,exc)
+            elif DUAL_PILOT and isinstance(exc,dual_pilot.BrowserWait):
+                bounded_wait(db,current,exc,'web_wait',20)
             elif DUAL_PILOT and isinstance(exc,dual_pilot.Retryable):
-                current = db.execute('SELECT * FROM queue WHERE sha=?',(row['sha'],)).fetchone()
                 retry_model_handoff(db,current,exc)
             else:
                 record_worker_error(db,row['sha'],exc)

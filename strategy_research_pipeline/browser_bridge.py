@@ -30,7 +30,7 @@ def pilot_root():
     return root
 
 
-def request_path(root, request_id):
+def request_path(root, request_id, action="state"):
     if not isinstance(request_id,str) or not REQUEST.fullmatch(request_id):
         raise web.WebPending('非法浏览器任务号')
     index = read_json(root/'browser-requests'/f'{request_id}.json')
@@ -40,9 +40,6 @@ def request_path(root, request_id):
     jobs = (root/'runner'/'jobs').resolve()
     attempt = (jobs/index['attempt']).resolve(strict=True)
     relative = attempt.relative_to(jobs)
-    canary = root/'browser-canary-source.json'
-    if canary.is_file() and read_json(canary).get('source_sha256') != relative.parts[0]:
-        raise web.WebPending('当前网页工位仅放行指定灰度研报')
     record = read_json(attempt/'cloud.json')
     packet = read_json(attempt/'browser-request.json')
     if (len(relative.parts)<3 or attempt.name!=signature[:16]
@@ -62,6 +59,10 @@ def request_path(root, request_id):
              'armed' if (attempt/'browser-click-intent.json').is_file() else
              'expired' if time.time()>=index['expires_at'] else
              'claimed' if claim.is_file() else 'ready')
+    canary = root/'browser-canary-source.json'
+    if (canary.is_file() and read_json(canary).get('source_sha256') != relative.parts[0]
+            and not (action in ('state','bind') and state in ('closed','armed','bound'))):
+        raise web.WebPending('当前网页工位仅放行指定灰度研报')
     return attempt, packet, state, index['expires_at']
 
 
@@ -77,7 +78,7 @@ def available_requests(root):
     ready = []
     for (signature,) in signatures:
         try:
-            _,packet,state,_=request_path(root,'qrw-'+signature[:24])
+            _,packet,state,_=request_path(root,'qrw-'+signature[:24],action='claim')
         except (web.WebPending,OSError,TypeError,ValueError,KeyError):
             continue
         if state=='ready':
@@ -96,7 +97,7 @@ def command(root, msg):
     worker = msg.get('worker_id')
     if not isinstance(worker,str) or not WORKER.fullmatch(worker):
         raise web.WebPending('非法浏览器执行器身份')
-    attempt,packet,state,deadline = request_path(root,msg.get('request_id'))
+    attempt,packet,state,deadline = request_path(root,msg.get('request_id'),action)
     if action=='state':
         return state
     if action=='claim':
@@ -114,13 +115,19 @@ def command(root, msg):
         if (state!='claimed' or time.time()>=deadline or msg.get('initial_url')!=HOME
                 or msg.get('model_before_submit')!='Neon' or msg.get('task_mode_before_submit') is not True):
             raise web.WebPending('派发未确认处于空白 Neon Task 页面或已经提交')
-        try:
-            with intent.open('x',encoding='utf-8') as fp:
-                json.dump(claim,fp)
-                fp.flush()
-                os.fsync(fp.fileno())
-        except FileExistsError as exc:
-            raise web.WebPending('本轮只能发出一次提交许可') from exc
+        job = read_json(attempt/'cloud.json')
+        if 'input_snapshot' in job:
+            web.verify_live_input(attempt,job)
+        with web.rotation_db(root):
+            if request_path(root,packet['request_id'],action='arm')[2]!='claimed' or time.time()>=deadline:
+                raise web.WebPending('网页提交许可已变更或过期')
+            try:
+                with intent.open('x',encoding='utf-8') as fp:
+                    json.dump(claim,fp)
+                    fp.flush()
+                    os.fsync(fp.fileno())
+            except FileExistsError as exc:
+                raise web.WebPending('本轮只能发出一次提交许可') from exc
         return True
     if state not in ('armed','bound') or read_json(intent)!=claim:
         raise web.WebPending('缺少本轮已核实的提交许可')

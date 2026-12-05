@@ -1,7 +1,7 @@
 """Opt-in dual-model research trial. The production runner retains its existing path."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timezone
 from email.message import EmailMessage
 from hashlib import sha256
@@ -11,9 +11,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sqlite3
 import sys
 import uuid
 
+import audit_coverage
 import simulation_gate
 import gemini_web
 import source_grounding
@@ -72,6 +74,10 @@ class Retryable(Pending):
     def __init__(self, phase, reason):
         super().__init__(reason)
         self.phase = phase
+
+
+class RecoveryHold(Pending):
+    """An existing phase must be repaired or observed without being dispatched again."""
 
 
 class BrowserWait(RuntimeError):
@@ -272,6 +278,181 @@ def native_command(provider, effort, work, deadline, allow_write, extras=()):
     return r.wsl_command(work, *args)
 
 
+def cli_wire(provider, instruction):
+    text = (json.dumps(dict(event='user', message=dict(content=instruction)),ensure_ascii=False)+'\n'
+            if provider == 'gemini' else instruction)
+    return text.encode('utf-8')
+
+
+def r1_contract(provider, instruction, schema, binding):
+    if provider == 'gemini':
+        instruction = ('本回合不调用工具。规则正文和取材已完整投影在下文，任何文件或脚本名称只是证据标签。'
+                       '缺依据请标 unverified 并写明缺因，仍须按合同输出 22 项。\n' + instruction)
+    challenge = token(['evidence-tail', binding])[:20]
+    schema = obj(**schema['properties'], evidence_tail=STRING)
+    instruction = ('请在最终结果的 evidence_tail 字段抄写本文末尾的证据结束码。'
+                   '若末尾不可见，标明证据不全，勿自行编造。\n' + instruction
+                   + f'\n证据结束码：{challenge}\n')
+    return instruction, schema, challenge
+
+
+def verify_dispatch_receipt(path, phase, provider, binding, instruction, schema, *, signature=None):
+    """Reconstruct the accepted answer from the actual input and terminal output."""
+    try:
+        record = read_json(path)
+        recorded = record['request_sha256']
+        if (not re.fullmatch(r'[0-9a-f]{64}',recorded) or (signature and recorded!=signature)
+                or not re.fullmatch(r'[a-f0-9]{16}',record['attempt'])
+                or record['provider']!=provider or record['binding']!=binding):
+            raise ValueError('阶段回执身份不相符')
+        attempt = runner().inside(path.parent,f"{record['attempt']}/answer.json").parent
+        dispatch_record = read_json(attempt/'dispatch.json')
+        if any(dispatch_record.get(key)!=record.get(key) for key in ('request_sha256','model','effort','binding')):
+            raise ValueError('派发记录与回执不一致')
+        instruction_path, schema_path = attempt/'input.txt',attempt/'schema.json'
+        if (instruction_path.read_bytes()!=instruction.encode('utf-8') or read_json(schema_path)!=schema
+                or ('schema_sha256' in record and digest(schema_path)!=record['schema_sha256'])):
+            raise ValueError('冻结请求正文或合约不一致')
+        data = read_expected(attempt/'answer.json',record['answer_sha256'])
+        if not conforms(data,schema):
+            raise ValueError('回执与冻结合约不一致')
+        wire, raw, errors = ((attempt/name).read_bytes() for name in ('wire.bin','stdout.txt','stderr.txt'))
+        if (sha256(wire).hexdigest()!=record['wire_sha256'] or sha256(raw).hexdigest()!=record['output_sha256']
+                or ('stderr_sha256' in record and sha256(errors).hexdigest()!=record['stderr_sha256'])):
+            raise ValueError('输入或原始终态指纹不一致')
+        model = record['model']
+        allowed = {CODEX} if provider=='codex' else GEMINI_MODELS | {gemini_web.MODEL}
+        if model not in allowed:
+            raise ValueError('阶段模型与职责不符')
+        if model==gemini_web.MODEL:
+            cloud_path = attempt/'cloud.json'
+            cloud = read_json(cloud_path)
+            proof = record['cloud']
+            if 'cloud_sha256' in record and digest(cloud_path)!=record['cloud_sha256']:
+                raise ValueError('网页输入与输出的文档清单发生变化')
+            if (record['transport']!=gemini_web.TRANSPORT or cloud['phase']!=phase
+                    or cloud['request_sha256']!=recorded or cloud['request_id']!='qrw-'+recorded[:24]
+                    or cloud['request_id']!=proof['request_id'] or cloud['output_id']!=proof['document_id']
+                    or sha256(wire).hexdigest()!=cloud['wire_sha256']
+                    or wire!=gemini_web.input_wire(phase,schema,recorded,instruction)):
+                raise ValueError('网页回执与隔离文档或冻结输入不相符')
+            if 'input_snapshot' in cloud or proof.get('input_snapshot') is not None:
+                if cloud.get('input_snapshot')!=proof.get('input_snapshot'):
+                    raise ValueError('网页稿件与远端输入快照不符')
+                gemini_web.verify_frozen_input(attempt,cloud)
+            if cloud.get('task_url')==gemini_web.BROWSER_FRESH:
+                gemini_web.check_browser_receipt(attempt,proof)
+            else:
+                if proof['task_url']!=cloud['task_url']:
+                    raise ValueError('网页收件会话与派发不符')
+                expected = (attempt/'gmail.json') if proof.get('gmail_id') else (attempt/'gmail-attempt.json')
+                gmail = read_json(expected)
+                if (gmail.get('request_sha256')!=recorded or
+                        (proof.get('gmail_id') and gmail.get('id')!=proof['gmail_id'])):
+                    raise ValueError('网页邮件的发送依据与派发不符')
+            repair = proof.get('transport_repair')
+            if repair:
+                declared = read_json(attempt/'transport-repair.json')
+                if (not {'kind','raw_sha256'} <= declared.keys()
+                        or any(repair.get(key)!=value for key,value in declared.items())):
+                    raise ValueError('网页稿件的受控转换依据不符')
+            parsed, corrected = gemini_web.decode_document(raw,cloud,repair)
+            if corrected is not None and (attempt/'transport-repaired-output.txt').read_bytes()!=corrected:
+                raise ValueError('网页稿件的受控转换文件不符')
+            session = cloud['lane']+'/'+cloud['request_id']
+        else:
+            if record['transport']!=TRANSPORT or wire!=cli_wire(provider,instruction):
+                raise ValueError('本地阶段输入与冻结派发正文不符')
+            session, parsed = decode(provider, 0, raw.decode('utf-8',errors='replace'),
+                                     errors.decode('utf-8',errors='replace'))
+        if parsed!=data or session!=record['session_id']:
+            raise ValueError('不能从原始终态复核已接受答案')
+        return data, session
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, gemini_web.WebPending, Pending) as exc:
+        raise RecoveryHold(f'{provider}/{phase} 原始派发或回执待核：{exc}') from exc
+
+
+def stage_location(parent, phase, who):
+    configured = os.environ.get('QUANT_DUAL_ROOT')
+    if who!='gemini' or not configured:
+        return None, None
+    jobs = (Path(configured)/'runner'/'jobs').resolve()
+    target = parent.resolve()
+    if not target.is_relative_to(jobs):
+        return None, None
+    relative = target.relative_to(jobs)
+    if not relative.parts or not re.fullmatch(r'[0-9a-f]{64}',relative.parts[0]) or not re.fullmatch(r'[a-z0-9_-]+',phase):
+        raise RecoveryHold('Gemini 阶段缺少正式候选和运行身份')
+    return parent/f'.{phase}-gemini-current.json', dict(run_path=relative.as_posix(),stage=phase,role=who)
+
+
+def legacy_stage(parent, phase, fields, is_web, *, draining=False):
+    """Migrate original stage evidence without changing the old request hash."""
+    by_signature = {}
+    for directory in parent.glob(f'{phase}-gemini-*'):
+        receipt_path = directory/'receipt.json'
+        accepted = receipt_path.is_file()
+        for attempt in directory.iterdir():
+            if not attempt.is_dir() or not re.fullmatch(r'[0-9a-f]{16}',attempt.name):
+                continue
+            cloud_path, dispatch_path = attempt/'cloud.json', attempt/'dispatch.json'
+            if not cloud_path.is_file() and not dispatch_path.is_file():
+                continue
+            cloud = read_json(cloud_path) if cloud_path.is_file() else None
+            dispatch_record = read_json(dispatch_path) if dispatch_path.is_file() else cloud
+            signature = dispatch_record['request_sha256']
+            if not re.fullmatch(r'[0-9a-f]{64}',signature) or directory.name!=f'{phase}-gemini-{signature[:20]}':
+                raise RecoveryHold('旧 Gemini 阶段派发目录与请求指纹不符')
+            old_web = cloud is not None or dispatch_record.get('model')==gemini_web.MODEL
+            if cloud:
+                if (attempt.name!=signature[:16] or cloud.get('phase')!=phase
+                        or cloud.get('request_sha256')!=signature or cloud.get('request_id')!='qrw-'+signature[:24]):
+                    raise RecoveryHold('旧网页阶段与已绑定请求不符')
+                if cloud['task_url']==gemini_web.BROWSER_FRESH:
+                    gemini_web.browser_pointer(attempt,cloud)
+                route = (cloud['lane'],cloud['task_url'],*([cloud['lease_id']] if 'lease_id' in cloud else []))
+            elif old_web and is_web and not draining:
+                route = gemini_web.route(parent,phase)
+            else:
+                route = None
+            matches = old_web==is_web and (not old_web or route is not None) and signature==token(
+                [*fields,route] if old_web else fields)
+            record = (signature,route,accepted,matches)
+            if signature in by_signature and by_signature[signature]!=record:
+                raise RecoveryHold('旧 Gemini 阶段记录的派发身份冲突')
+            by_signature[signature] = record
+    pending = [item for item in by_signature.values() if not item[2]]
+    matched = [item for item in by_signature.values() if item[3]]
+    if len(pending)>1 or (pending and not pending[0][3]) or (by_signature and len(matched)!=1):
+        raise RecoveryHold('旧 Gemini 阶段存在未决请求或版本差异，保留原许可和会话待核')
+    return matched[0][:2] if matched else (None,None)
+
+
+def stage_request(parent, phase, fields, is_web, stage_file, identity, *, draining):
+    frozen_fields = token(fields)
+    if stage_file.is_file():
+        record = read_json(stage_file)
+        if record.get('identity')!=identity or record.get('fields_sha256')!=frozen_fields:
+            raise RecoveryHold('当前 Gemini 阶段请求已经冻结，输入或执行方式变更，保留原请求待核')
+        route = tuple(record['route']) if record['route'] is not None else None
+        seed = [*fields,route] if is_web else fields
+        signature = record['signature']
+        expected = token(['phase-request-v1',identity,seed]) if record['version']==1 else token(seed)
+        if signature!=expected or (route is not None)!=is_web:
+            raise RecoveryHold('当前 Gemini 阶段索引与冻结派发身份不符')
+        return signature,route
+    signature,route = legacy_stage(parent,phase,fields,is_web,draining=draining)
+    version = 0 if signature else 1
+    if not signature:
+        if is_web and draining:
+            raise Pending('暂停新网页派发，保留已存在任务')
+        route = gemini_web.route(parent,phase) if is_web else None
+        signature = token(['phase-request-v1',identity,[*fields,route] if is_web else fields])
+    save_json(stage_file,dict(version=version,identity=identity,fields_sha256=frozen_fields,
+                              signature=signature,route=route),durable=True)
+    return signature,route
+
+
 def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='high',
              skills=(), allow_write=False, deadline=900, check_files=(), expected_findings=(), validate=None):
     if provider == 'codex' and effort == 'max':
@@ -281,15 +462,8 @@ def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='h
                 raise Pending('Codex Max 超时配置应为 60–3600 秒')
             deadline = int(configured)
     challenge = None
-    if phase == 'r1' and provider == 'gemini':
-        instruction = ('本回合不调用工具。规则正文和取材已完整投影在下文，任何文件或脚本名称只是证据标签。'
-                       '缺依据请标 unverified 并写明缺因，仍须按合同输出 22 项。\n' + instruction)
     if phase == 'r1':
-        challenge = token(['evidence-tail', binding])[:20]
-        schema = obj(**schema['properties'], evidence_tail=STRING)
-        instruction = ('请在最终结果的 evidence_tail 字段抄写本文末尾的证据结束码。'
-                       '若末尾不可见，标明证据不全，勿自行编造。\n' + instruction
-                       + f'\n证据结束码：{challenge}\n')
+        instruction, schema, challenge = r1_contract(provider,instruction,schema,binding)
         if provider == 'gemini' and len(instruction.encode('utf-8'))>160_000:
             raise Pending('证据超过实测的无截断传输预算，需使用清单化分段或试点轻量投影')
     model = gemini_model() if provider == 'gemini' else CODEX
@@ -298,46 +472,39 @@ def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='h
     if is_web:
         effort = None
     sig_fields = [transport, phase, provider, model, effort, instruction, schema, binding, list(skills)]
-    retired = False
-    if is_web:
-        try:
-            for previous in gemini_web.retired_routes(parent, phase):
-                old_signature = token([*sig_fields, previous])
-                old = parent / f'{phase}-{provider}-{old_signature[:20]}'
-                if (old/'receipt.json').is_file():
-                    route, retired = previous, True
-                    break
-                if (old/old_signature[:16]/'cloud.json').is_file():
-                    raise Pending('原网页请求已随终态封存，保留原件和回执，禁止重复提交')
+    stage_file, identity = stage_location(parent,phase,provider)
+    draining = is_web and os.environ.get('QUANT_PILOT_NO_NEW_WEB_DISPATCH')=='1'
+    if stage_file and not draining:
+        parent.mkdir(parents=True,exist_ok=True)
+    stage_lock = lease(stage_file.with_suffix('.lock')) if stage_file else nullcontext()
+    try:
+        with stage_lock:
+            if stage_file:
+                signature,route = stage_request(parent,phase,sig_fields,is_web,stage_file,identity,draining=draining)
             else:
-                route = gemini_web.route(parent, phase)
-        except (gemini_web.WebPending, KeyError, OSError, ValueError) as exc:
-            raise Pending(f'网页工作通道未就绪：{exc}') from exc
-        sig_fields.append(route)
-    signature = token(sig_fields)
+                route = gemini_web.route(parent,phase) if is_web else None
+                signature = token([*sig_fields,route] if is_web else sig_fields)
+    except (gemini_web.WebPending, KeyError, OSError, ValueError, sqlite3.Error) as exc:
+        if isinstance(exc,gemini_web.WebUncertain):
+            raise RecoveryHold(str(exc)) from exc
+        raise Pending(f'模型阶段身份或网页通道未就绪：{exc}') from exc
+    retired = is_web and route in gemini_web.retired_routes(parent,phase)
     root = parent / f'{phase}-{provider}-{signature[:20]}'
-    if is_web and os.environ.get('QUANT_PILOT_NO_NEW_WEB_DISPATCH')=='1' and not (root/'receipt.json').is_file():
-        raise Pending('本次仅续接评审，缺少同版 Neon 回执，禁止新派发')
+    attempt = root / signature[:16]
+    if draining and not (root/'receipt.json').is_file() and not (
+            (attempt/'cloud.json').is_file() and any((attempt/name).is_file() for name in
+            ('browser-click-intent.json','browser-start.json','gmail-attempt.json','gmail.json'))):
+        raise Pending('本次仅观察原网页任务，禁止新派发')
     root.mkdir(parents=True, exist_ok=True)
     with lease(root / 'dispatch.lock'):
         receipt_path = root / 'receipt.json'
         if receipt_path.is_file():
-            receipt = read_json(receipt_path)
-            if receipt.get('request_sha256') != signature or not re.fullmatch(r'[a-f0-9]{16}', receipt.get('attempt', '')):
-                raise Pending('旧派发身份不匹配')
-            attempt = root / receipt['attempt']
-            result = read_expected(attempt / 'answer.json', receipt['answer_sha256'])
-            if (receipt.get('transport') != transport
-                    or digest(attempt/'wire.bin') != receipt.get('wire_sha256')
-                    or digest(attempt/'stdout.txt') != receipt.get('output_sha256') or not conforms(result, schema)):
-                raise Pending('已提交回执的原始终态或合同不匹配')
-            if is_web and route[1]==gemini_web.BROWSER_FRESH:
-                gemini_web.check_browser_receipt(attempt,receipt['cloud'])
+            result,_ = verify_dispatch_receipt(receipt_path,phase,provider,binding,instruction,schema,signature=signature)
             if is_web and len(route)==3 and not retired:
                 gemini_web.track_request(route[2], signature, finished=True)
             return result, receipt_path
         if retired:
-            raise Pending('已释放网页工位的回执不可重复派发')
+            raise RecoveryHold('已释放网页工位的请求不可重复派发')
         attempt = root / (signature[:16] if is_web else uuid.uuid4().hex[:16])
         attempt.mkdir(exist_ok=is_web)
         if allow_write and not is_web:
@@ -347,18 +514,21 @@ def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='h
         (attempt / 'input.txt').write_bytes(instruction.encode('utf-8'))
         save_json(attempt / 'dispatch.json', dict(
             request_sha256=signature, model=model, effort=effort, binding=binding, skills=skill_files))
-        wire = (json.dumps(dict(event='user', message=dict(content=instruction)),ensure_ascii=False)+'\n'
-                if provider == 'gemini' else instruction).encode('utf-8')
+        wire = cli_wire(provider,instruction)
         out_path, errors_path = attempt/'stdout.txt', attempt/'stderr.txt'
         cloud = None
         if is_web:
             try:
-                arguments = {'defer_browser':True} if (route[1]==gemini_web.BROWSER_FRESH
-                            and os.environ.get('QUANT_PILOT_DEFER_BROWSER')=='1') else {}
+                arguments = dict(defer_browser=route[1]==gemini_web.BROWSER_FRESH
+                                 and os.environ.get('QUANT_PILOT_DEFER_BROWSER')=='1')
+                if stage_file:
+                    arguments.update(freeze_input=True,require_input=True)
                 session, data, cloud = gemini_web.execute(attempt, phase, schema, signature, instruction,
                                                          max(1200, deadline), route, **arguments)
             except gemini_web.BrowserWaiting as exc:
                 raise BrowserWait(f'网页 Task/{phase}：{exc}，见 {attempt}') from exc
+            except gemini_web.WebUncertain as exc:
+                raise RecoveryHold(f'网页 Task/{phase}：{exc}，见 {attempt}') from exc
             except gemini_web.ApiIncomplete as exc:
                 raise Retryable(phase, f'网页 Task/{phase}：{exc}') from exc
             except (gemini_web.WebPending, OSError, ValueError, KeyError) as exc:
@@ -407,11 +577,14 @@ def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='h
         save_json(receipt_path, dict(request_sha256=signature, provider=provider, model=model, effort=effort,
                                     binding=binding, session_id=session, attempt=attempt.name, skills=skill_files,
                                     transport=transport, cloud=cloud, wire_sha256=digest(attempt/'wire.bin'),
-                                    output_sha256=digest(attempt / 'stdout.txt'),
-                                    answer_sha256=digest(attempt / 'answer.json')))
+                                    output_sha256=digest(out_path),stderr_sha256=digest(errors_path),
+                                    schema_sha256=digest(attempt/'schema.json'),
+                                    answer_sha256=digest(attempt/'answer.json'),
+                                    **({'cloud_sha256':digest(attempt/'cloud.json')} if is_web else {})),durable=True)
+        accepted,_ = verify_dispatch_receipt(receipt_path,phase,provider,binding,instruction,schema,signature=signature)
         if is_web and len(route)==3:
             gemini_web.track_request(route[2], signature, finished=True)
-        return data, receipt_path
+        return accepted, receipt_path
 
 
 RULE = obj(kind={'type': 'string', 'enum': ['paper', 'assumption', 'mixed']}, rule=STRING, basis=STRING)
@@ -684,6 +857,8 @@ def pair(parent, phase, prompt, schema, binding, *, skills=(), call=dispatch, va
                 results[who] = task.result()
             except BrowserWait as exc:
                 browser_wait = exc
+            except RecoveryHold:
+                raise
             except Pending as exc:
                 retry |= isinstance(exc, Retryable)
                 failures[who] = str(exc)
@@ -742,6 +917,13 @@ def cross_packet(packet, conflicts):
                      for i, match in enumerate(headers) if match.group(1) in files)
 
 
+def r2_instruction(packet, conflicts, gemini=None):
+    prompt = ('只质证以下分歧，不做新的完整审计。仅使用所附同版证据和对方分歧条目。'
+              '不要调用任何工具。逐项引用实际文件和位置，新的实证 P0 单列。\n'
+              + json.dumps(conflicts,ensure_ascii=False) + '\n' + cross_packet(packet,conflicts))
+    return prompt if gemini is None else prompt+'\nGemini R2：'+json.dumps(gemini,ensure_ascii=False)
+
+
 def verified_cross(result, conflicts, artifacts):
     expected = {item['finding_id'] for item in conflicts}
     items = {item['finding_id']: item for item in result['verdicts']}
@@ -797,46 +979,34 @@ def frozen_packet(output):
     return (output/'audit_packet.txt').read_bytes().decode('utf-8')
 
 
-def verify_facts(job, ledger, score, output, facts):
-    r = runner()
+def audit_binding(job, ledger, score, output):
+    try:
+        coverage = runner().check_audit_coverage(job,ledger,output)
+    except (OSError,ValueError,TypeError,KeyError) as exc:
+        raise audit_coverage.MissingCoverage(str(exc)) from exc
     packet = frozen_packet(output)
     binding = dict(ledger_sha256=digest(ledger), evidence_sha256=token(packet), score_sha256=token(score))
+    if coverage is not None:
+        binding['coverage_sha256'] = coverage
+    return packet,binding
+
+
+def verify_facts(job, ledger, score, output, facts):
+    r = runner()
+    packet,binding = audit_binding(job,ledger,score,output)
     if facts['binding'] != binding or set(facts['r1']) != {'codex','gemini'}:
         raise ValueError('双审快照或评审者不完整')
     artifacts = {item['artifact']: item['coverage'] for item in read_json(output/'audit_packet_receipt.json')}
     reports = {}
     sessions = []
-    for who, proof in facts['r1'].items():
-        receipt = r.inside(output, proof['file'])
-        record = read_expected(receipt, proof['sha256'])
-        models = {CODEX} if who == 'codex' else GEMINI_MODELS | {gemini_web.MODEL}
-        web = record['model'] == gemini_web.MODEL
-        transport = gemini_web.TRANSPORT if web else TRANSPORT
-        if (record.get('transport') != transport or record['binding'] != binding
-                or record['provider'] != who or record['model'] not in models):
-            raise ValueError('双审派发身份不符')
-        if not re.fullmatch(r'[0-9a-f]{16}', record['attempt']):
-            raise ValueError('审计尝试身份不符')
-        attempt = r.inside(receipt.parent, f"{record['attempt']}/answer.json").parent
-        if digest(attempt/'wire.bin') != record.get('wire_sha256'):
-            raise ValueError('独审标准输入传输指纹不符')
-        answer = read_expected(attempt/'answer.json', record['answer_sha256'])
-        raw = (attempt/'stdout.txt').read_bytes()
-        if web:
-            cloud = read_json(attempt/'cloud.json')
-            parsed = gemini_web.parse_receipt(raw, cloud)
-            session = cloud['lane']+'/'+cloud['request_id']
-            if (cloud['request_sha256']!=record['request_sha256']
-                    or cloud['output_id']!=record['cloud']['document_id']):
-                raise ValueError('网页双审稿件身份不符')
-            if cloud.get('task_url')==gemini_web.BROWSER_FRESH:
-                gemini_web.check_browser_receipt(attempt,record['cloud'])
-        else:
-            session, parsed = decode(who, 0, raw.decode('utf-8'), (attempt/'stderr.txt').read_text(encoding='utf-8'))
-        if (parsed != answer or answer.get('evidence_tail') != token(['evidence-tail', binding])[:20]
-                or session != record['session_id'] or record['output_sha256'] != digest(attempt/'stdout.txt')
-                or not r.complete_audit_record(answer)):
-            raise ValueError('原始独审事件无法复核')
+    for who in ('codex','gemini'):
+        proof = facts['r1'][who]
+        receipt = r.inside(output,proof['file'])
+        read_expected(receipt,proof['sha256'])
+        instruction,schema,challenge = r1_contract(who,packet,r.AUDIT_SCHEMA,binding)
+        answer,session = verify_dispatch_receipt(receipt,'r1',who,binding,instruction,schema)
+        if answer.get('evidence_tail')!=challenge or not r.complete_audit_record(answer):
+            raise RecoveryHold('原始独审缺该轮完整 22 项或证据结束码')
         reports[who] = answer
         sessions.append(session)
     if len(set(sessions)) != 2:
@@ -845,21 +1015,18 @@ def verify_facts(job, ledger, score, output, facts):
     if conflicts != facts['conflicts'] or set(facts['r2']) != ({'codex','gemini'} if conflicts else set()):
         raise ValueError('R2 触发或回执不匹配')
     cross = {}
-    for who, proof in facts['r2'].items():
-        receipt = r.inside(output, proof['file'])
-        record = read_expected(receipt, proof['sha256'])
-        if record['provider'] != who or record['binding'] != [binding, token(conflicts)]:
-            raise ValueError('质证回执绑定错误')
-        if not re.fullmatch(r'[0-9a-f]{16}', record['attempt']):
-            raise ValueError('质证尝试身份不符')
-        attempt = r.inside(receipt.parent, f"{record['attempt']}/answer.json").parent
-        cross[who] = read_expected(attempt/'answer.json', record['answer_sha256'])
-        if not conforms(cross[who], CROSS):
-            raise ValueError('质证回执不完整')
+    for who in ('gemini','codex') if conflicts else ():
+        proof = facts['r2'][who]
+        receipt = r.inside(output,proof['file'])
+        read_expected(receipt,proof['sha256'])
+        instruction = r2_instruction(packet,conflicts,cross.get('gemini'))
+        cross[who],_ = verify_dispatch_receipt(receipt,'r2',who,[binding,token(conflicts)],instruction,CROSS)
     computed = adjudicate(reports, {who: r.simulation_from_evidence(job,ledger,score,output,answer,artifacts)
                                     for who, answer in reports.items()}, conflicts, cross, artifacts)
-    if any(json.loads(json.dumps(value)) != facts[key] for key, value in computed.items()):
-        raise ValueError('双审裁决与原始证据不相符')
+    if (any(json.loads(json.dumps(value)) != facts[key] for key,value in computed.items())
+            or facts['score']!={'cagr':score['cagr'],'mdd':score['mdd']}
+            or facts['codex_summary']!=reports['codex']['summary']):
+        raise RecoveryHold('双审裁决或展示指标与原始证据不相符')
     return computed
 
 
@@ -869,12 +1036,16 @@ def dual_audit(job, submission, ledger, score, output, *, call=dispatch, compact
         raise Pending('数值未 PASS，禁止独审和体检')
     r.assert_scored_book(job, submission, ledger, score)
     output.mkdir(parents=True, exist_ok=True)
-    r.extract_audit_packet(job, ledger, output, blind=True, compact=compact)
-    packet = frozen_packet(output)
+    issued = any(output.glob('r1-*-*')) or any(output.glob('r2-*-*'))
+    if not issued and not (output/'audit-coverage.json').is_file():
+        try:
+            r.extract_audit_packet(job,ledger,output,blind=True,compact=compact)
+        except (OSError,ValueError,TypeError,KeyError) as exc:
+            raise audit_coverage.MissingCoverage(str(exc)) from exc
+    packet,binding = audit_binding(job,ledger,score,output)
     if len(packet.encode('utf-8')) > 158_000:
-        raise Pending('共享证据超过无截断预算，先分段或使用试点轻量投影，未派发模型')
+        raise audit_coverage.MissingCoverage('共享证据超过无截断预算，需明确分段补证')
     artifacts = {item['artifact']: item['coverage'] for item in read_json(output / 'audit_packet_receipt.json')}
-    binding = dict(ledger_sha256=digest(ledger), evidence_sha256=token(packet), score_sha256=token(score))
     pair_result = pair(output, 'r1', packet, r.AUDIT_SCHEMA, binding,
                        skills=('quant-overfit-gate',), call=call)
     audits = {who: value[0] for who, value in pair_result.items()}
@@ -885,13 +1056,10 @@ def dual_audit(job, submission, ledger, score, output, *, call=dispatch, compact
     conflicts = disputes(audits)
     cross, cross_receipts = {}, {}
     if conflicts:
-        prompt = ('只质证以下分歧，不做新的完整审计。仅使用所附同版证据和对方分歧条目。'
-                  '不要调用任何工具。逐项引用实际文件和位置，新的实证 P0 单列。\n'
-                  + json.dumps(conflicts,ensure_ascii=False) + '\n' + cross_packet(packet,conflicts))
         for who in ('gemini','codex'):
-            extra = '' if who == 'gemini' else '\nGemini R2：' + json.dumps(cross['gemini'], ensure_ascii=False)
+            instruction = r2_instruction(packet,conflicts,cross.get('gemini'))
             cross[who], cross_receipts[who] = call(
-                output, 'r2', who, prompt+extra, CROSS, [binding, token(conflicts)],
+                output, 'r2', who, instruction, CROSS, [binding, token(conflicts)],
                 effort='max' if who == 'codex' else 'high', skills=('quant-overfit-gate',),
                 expected_findings=tuple(item['finding_id'] for item in conflicts))
     r.assert_scored_book(job, submission, ledger, score)

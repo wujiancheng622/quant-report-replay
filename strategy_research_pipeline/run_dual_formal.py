@@ -4,8 +4,7 @@ from datetime import datetime
 import errno
 import os
 from pathlib import Path
-import shutil
-import sys
+import sqlite3
 import time
 
 
@@ -20,29 +19,63 @@ if PILOT == PROJECT or PILOT.is_relative_to(FORMAL):
     raise SystemExit('The provider workspace must be separate from formal queue storage.')
 os.environ['QUANT_DUAL_PILOT'] = '1'
 
+import formal_publication
 import runner
-from v1_handoff import digest, read_json, save_json
+from v1_handoff import inside, read_json, save_json
 
 PROVIDER = runner.dual_pilot.gemini_provider()
 if PROVIDER == 'web':
     os.environ['QUANT_PILOT_DEFER_BROWSER'] = '1'
 
 
-def publish(job, sha):
-    if not (job/'source.pdf').is_file():
-        return
-    if digest(job/'source.pdf')!=sha:
-        raise ValueError('拒绝发布与正式任务不符的原件')
-    destination = FORMAL/'jobs'/sha
-    if destination.exists() and digest(destination/'source.pdf')!=sha:
-        raise ValueError('正式工作目录原件指纹不符')
-    prefix = '\\\\?\\' if os.name=='nt' else ''
-    staging = destination.with_name('.'+sha+'.neon-publish')
-    if destination.exists():
-        shutil.copytree(prefix+str(job),prefix+str(destination),dirs_exist_ok=True,symlinks=True)
-    else:
-        shutil.copytree(prefix+str(job),prefix+str(staging),symlinks=True)
-        staging.rename(destination)
+def verify_publication(job, row):
+    if (job/'freeze_receipt.json').is_file():
+        frozen = read_json(inside(job,'protocol.json'))
+        runner.check_research_freeze(job,frozen['strategy_id'])
+        spec = job/'dual-design/design_spec.json'
+        if spec.is_file():
+            try:
+                runner.dual_pilot.match_protocol(job,read_json(spec))
+            except runner.dual_pilot.Pending as exc:
+                raise formal_publication.PublicationConflict(str(exc)) from exc
+    if row['v1']:
+        submission = inside(job,'official_submission.json')
+        ledger = inside(job,read_json(submission)['ledger_path'])
+        score = read_json(runner.official_score_path(job))
+        try:
+            runner.assert_scored_book(job,submission,ledger,score)
+            if row['status']=='passed':
+                audit = runner.current_audit_directory(job)/'dual-audit'
+                runner.dual_pilot.verify_facts(job,ledger,score,audit,read_json(audit/'facts.json'))
+        except (runner.ScoreIntegrityError,runner.dual_pilot.Pending) as exc:
+            raise formal_publication.PublicationConflict(str(exc)) from exc
+
+
+def publish_terminal(db, rows):
+    results = {}
+    for row in rows:
+        if row['status'] not in runner.END_STATES or row['status']=='recovery_hold' or row['pending_audit']:
+            continue
+        try:
+            result = formal_publication.reconcile(FORMAL,db,row,runner.job_directory(row),verify=verify_publication)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+            result = dict(status='publication_hold',reason=runner.safe_text(exc))
+        if result:
+            results[row['sha']] = result
+    return results
+
+
+def register_owner(db, row):
+    run = row['retest'] or 'original'
+    query = 'SELECT provider,workspace FROM formal_owner WHERE sha=? AND run=?'
+    owner = db.execute(query,(row['sha'],run)).fetchone()
+    if owner is not None:
+        return tuple(owner)==(PROVIDER,str(PILOT))
+    with db:
+        db.execute('INSERT OR IGNORE INTO formal_owner VALUES (?,?,?,?)',
+                   (row['sha'],run,PROVIDER,str(PILOT)))
+        owner = db.execute(query,(row['sha'],run)).fetchone()
+    return tuple(owner)==(PROVIDER,str(PILOT))
 
 
 def enroll(db, owned, roster, excluded):
@@ -69,9 +102,9 @@ def reclaim_web_slots(db, owned, excluded, active):
             continue
         row = db.execute('SELECT status FROM queue WHERE sha=?',(sha,)).fetchone()
         if row and row['status'] in runner.END_STATES:
-            # A released lease fences late browser operations. Keep all request
-            # and receipt rows so an explicit resume can still verify old work.
-            web.release_source(PILOT, sha, terminal=True)
+            # An explicitly excluded historical row is sealed. Unresolved work
+            # owned by this scheduler keeps its lease and original send permit.
+            web.release_source(PILOT,sha,terminal=sha in excluded and row['status']!='recovery_hold')
 
 
 def work():
@@ -95,19 +128,20 @@ def work():
     active = None
     with closing(runner.open_queue()) as db:
         save_json(roster,{'provider':PROVIDER,'sha256':sorted(owned)})
-        for sha in owned:
-            row = db.execute('SELECT * FROM queue WHERE sha=?',(sha,)).fetchone()
-            if row and row['status'] in runner.END_STATES and not (FORMAL/'jobs'/sha).exists():
-                publish(runner.job_directory(row),sha)
+        db.execute("""CREATE TABLE IF NOT EXISTS formal_owner (
+            sha TEXT NOT NULL, run TEXT NOT NULL, provider TEXT NOT NULL, workspace TEXT NOT NULL,
+            PRIMARY KEY (sha,run))""")
         runner.emit(f'正式 Gemini {PROVIDER} 已启动，PID {os.getpid()}，实现 {runner.IMPLEMENTATION_EFFORT}，离线邮件')
         while not (FORMAL/'STOP').exists():
             enroll(db,owned,roster,excluded)
             rows = {row['sha']:row for row in db.execute('SELECT * FROM queue') if row['sha'] in owned}
-            if active and rows[active]['status'] in runner.END_STATES:
-                publish(runner.job_directory(rows[active]),active)
+            foreign = {sha for sha,row in rows.items() if not register_owner(db,row)}
+            rows = {sha:row for sha,row in rows.items() if sha not in foreign}
+            publications = publish_terminal(db,rows.values())
+            if active and (active not in rows or rows[active]['status'] in runner.END_STATES):
                 active = None
             if PROVIDER == 'web':
-                reclaim_web_slots(db, owned, excluded, active)
+                reclaim_web_slots(db, owned-foreign, excluded, active)
             if active is None:
                 available = [row for row in rows.values() if row['status'] not in runner.END_STATES]
                 recorded = read_json(marker).get('source_sha256') if PROVIDER=='web' and marker.is_file() else None
@@ -117,7 +151,8 @@ def work():
                         save_json(marker,{'source_sha256':active})
             save_json(state,{'pid':os.getpid(),'updated':datetime.now().astimezone().isoformat(),
                              'active':active,'provider':PROVIDER,'offline_email':True,'implementation_effort':runner.IMPLEMENTATION_EFFORT,
-                             'queue':{sha:row['status'] for sha,row in rows.items()}})
+                             'queue':{sha:row['status'] for sha,row in rows.items()},
+                             'publication':publications,'workspace_conflicts':sorted(foreign)})
             if active and rows[active]['retry_after']<=time.time():
                 if runner.process_candidate(rows[active],False) is False:
                     return
@@ -134,6 +169,9 @@ def main():
     runner.ARCHIVE = runner.INBOX.parent/'archive'
     runner.BENCHMARK = PROJECT/'strategy_benchmark_v1'/'evaluate.py'
     runner.summarize = lambda db: None
+    if PROVIDER=='web' and os.environ.get('QUANT_WEB_GOOGLE_CLIENT_ROOT'):
+        # The native host runs independently and needs the same authorized adapter for arm.
+        save_json(PILOT/'web-client-root.json',dict(root=str(Path(os.environ['QUANT_WEB_GOOGLE_CLIENT_ROOT']).resolve())))
     runner.emit(f'正式 Gemini {PROVIDER} 入口就绪，等待正式队列独占锁')
     while not (FORMAL/'STOP').exists():
         runner.RUNTIME = FORMAL

@@ -40,8 +40,12 @@ class ApiIncomplete(WebPending):
     """The server response was not received."""
 
 
-class MailUnconfirmed(WebPending):
-    """A protected dispatch cannot safely be resent."""
+class WebUncertain(WebPending):
+    """An existing request must keep its identity while evidence is unresolved."""
+
+
+class MailUnconfirmed(WebUncertain):
+    """Gmail send outcome is unknown; never retry a possible successful POST."""
 
 
 class BrowserWaiting(WebPending):
@@ -57,7 +61,10 @@ def google():
 @lru_cache(maxsize=1)
 def _google_client():
     # Reuse the verified offline OAuth pilot. DPAPI secrets remain in its own store.
-    client_root = Path(os.environ['QUANT_WEB_GOOGLE_CLIENT_ROOT']).resolve(strict=True)
+    configured = os.environ.get('QUANT_WEB_GOOGLE_CLIENT_ROOT')
+    if not configured:
+        configured = read_json(Path(os.environ['QUANT_DUAL_ROOT'])/'web-client-root.json')['root']
+    client_root = Path(configured).resolve(strict=True)
     sys.path.insert(0, str(client_root))
     from refresh_trial import RefreshingGoogle
     from cli_handoff import NoRedirect, ACCOUNT
@@ -118,13 +125,11 @@ def upload_input(name, content):
                + content + ('\r\n--' + boundary + '--\r\n').encode())
     result = json.loads(api('POST', 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
                             payload, 'multipart/related; boundary=' + boundary))
-    document(result['id'], name)
     return result['id']
 
 
 def new_output(name):
     result = json.loads(api('POST', DRIVE + '?fields=id', {'name': name, 'mimeType': DOC_MIME}))
-    document(result['id'], name)
     return result['id']
 
 
@@ -439,6 +444,17 @@ def browser_pickup_packet(job):
                       f'输入 {DOCS}{job["input_id"]}/edit 。输出 {DOCS}{job["output_id"]}/edit 。'))
 
 
+def browser_pointer(attempt, job):
+    pilot = Path(os.environ['QUANT_DUAL_ROOT']).resolve(strict=True)
+    relative = attempt.resolve().relative_to((pilot/'runner'/'jobs').resolve())
+    path = pilot/'browser-requests'/(job['request_id']+'.json')
+    if path.is_file():
+        record = read_json(path)
+        if record.get('attempt')!=relative.as_posix() or record.get('signature')!=job['request_sha256']:
+            raise WebUncertain('原网页派发索引指向另一运行，禁止重复提交')
+    return path,relative
+
+
 def prepare_browser_pickup(root, job, wait_error=WebPending, *, deadline=None):
     packet = browser_pickup_packet(job)
     request = root/'browser-request.json'
@@ -448,14 +464,11 @@ def prepare_browser_pickup(root, job, wait_error=WebPending, *, deadline=None):
     else:
         save_json(request,packet)
     if deadline is not None:
-        pilot = Path(os.environ['QUANT_DUAL_ROOT']).resolve(strict=True)
-        relative = root.resolve().relative_to((pilot/'runner'/'jobs').resolve())
-        index = pilot/'browser-requests'
-        index.mkdir(exist_ok=True)
-        pointer = index/(job['request_id']+'.json')
+        pointer, relative = browser_pointer(root,job)
+        pointer.parent.mkdir(exist_ok=True)
         if not pointer.is_file():
             save_json(pointer, dict(attempt=relative.as_posix(), signature=job['request_sha256'],
-                                    expires_at=request.stat().st_mtime + deadline))
+                                    expires_at=request.stat().st_mtime + deadline),durable=True)
     start = root/'browser-start.json'
     if not start.is_file():
         if (root/'browser-click-intent.json').is_file():
@@ -479,6 +492,8 @@ def send(root, job):
         if read_json(marker).get('request_sha256')!=job['request_sha256']:
             raise WebPending('旧发信尝试指纹与当前请求不符')
         raise MailUnconfirmed('先前 Gmail 发送状态不明，禁止自动重发')
+    if 'input_snapshot' in job:
+        verify_live_input(root,job)
     _, _, account = google()
     message = EmailMessage()
     message['From'] = message['To'] = account
@@ -534,7 +549,108 @@ def browser_output_pending(attempt, deadline):
     return start.is_file() and time.time() - start.stat().st_mtime < deadline
 
 
-def execute(root, phase, schema, binding_hash, instruction, deadline, routing, *, defer_browser=False):
+def input_wire(phase, schema, binding_hash, instruction):
+    request_id = 'qrw-' + binding_hash[:24]
+    preface = (
+        f'任务号 {request_id}。请求指纹 {binding_hash}。阶段 {phase}。\n'
+        '最终输出是四部分：一个标准 JSON 对象，其字段 task、request_sha256、answer，'
+        '以及 JSON 后单独一行完成标记。task 是上面任务号，request_sha256 是上面指纹，'
+        'answer 是严格符合下列 schema 的对象。不要代码围栏、弯引号或 Markdown 标题。\n'
+        f'完成标记：QRWEB_DONE={request_id}\n'
+        'JSON schema:\n' + json.dumps(schema, ensure_ascii=False) + '\n\n'
+    )
+    return (preface + instruction + f'\n[INPUT_END {request_id}]\n').encode()
+
+
+def input_export(job):
+    version = document(job['input_id'], job['input_name'])
+    raw = api('GET', f'{DRIVE}/{job["input_id"]}/export?mimeType=text%2Fplain')
+    if version != document(job['input_id'], job['input_name']):
+        raise WebUncertain('远端输入在读取期间变动，保留原任务')
+    return version, raw
+
+
+def same_input(wire, exported):
+    # Docs text export may normalize newlines and append a terminal newline.
+    expected = wire.replace(b'\r\n', b'\n')
+    text = exported.decode('utf-8-sig').encode('utf-8').replace(b'\r\n', b'\n')
+    return text == expected or text == expected+b'\n' or text+b'\n' == expected
+
+
+def verify_frozen_input(root, job):
+    snapshot = job['input_snapshot']
+    wire, exported = ((root/name).read_bytes() for name in ('wire.bin','input-export.bin'))
+    if (set(snapshot) != {'document_id','version','export_sha256','normalization'} or not snapshot['version']
+            or snapshot['document_id']!=job['input_id'] or snapshot['normalization']!='docs-plain-v1'
+            or sha256(wire).hexdigest()!=job['wire_sha256']
+            or sha256(exported).hexdigest()!=snapshot['export_sha256'] or not same_input(wire,exported)):
+        raise WebUncertain('远端输入冻结凭据与实际派发文本不符')
+
+
+def verify_live_input(root, job):
+    verify_frozen_input(root,job)
+    version, raw = input_export(job)
+    if version != job['input_snapshot']['version'] or sha256(raw).hexdigest()!=job['input_snapshot']['export_sha256']:
+        raise WebUncertain('远端输入文档已改版，保留原结果和许可待核')
+
+
+def decode_document(raw, job, repair=None):
+    if repair is None:
+        return parse_receipt(raw,job), None
+    raw_hash = sha256(raw).hexdigest()
+    if (repair.get('kind')!='append_outer_closing_brace' or repair.get('raw_sha256')!=raw_hash
+            or set(repair)-{'kind','raw_sha256','corrected_sha256'}):
+        raise WebUncertain('网页原稿与已登记的有限转换不符')
+    try:
+        parse_receipt(raw,job)
+    except WebPending as exc:
+        lines = raw.decode('utf-8-sig').strip().splitlines()
+        body = '\n'.join(lines[:-1])
+        if not isinstance(exc.__cause__,json.JSONDecodeError) or exc.__cause__.pos!=len(body):
+            raise WebUncertain('网页原稿不是可补唯一外层括号的结果') from exc
+        corrected = (body+'}\n'+lines[-1]+'\n').encode()
+        if repair.get('corrected_sha256',sha256(corrected).hexdigest())!=sha256(corrected).hexdigest():
+            raise WebUncertain('网页转换后的稿件指纹不符')
+        return parse_receipt(corrected,job), corrected
+    raise WebUncertain('合规网页原稿不可应用旧稿转换')
+
+
+def create_documents(root, phase, binding_hash, lane, task_url, lease, wire, freeze_input):
+    request_id = 'qrw-' + binding_hash[:24]
+    job = dict(request_id=request_id, request_sha256=binding_hash, phase=phase, lane=lane, task_url=task_url,
+               input_name=request_id+'-input', output_name=request_id+'-output', wire_sha256=sha256(wire).hexdigest())
+    if lease:
+        job['lease_id'] = lease[0]
+    (root/'wire.bin').write_bytes(wire)
+    intent = root/'cloud-create.json'
+    if freeze_input:
+        created = read_json(intent) if intent.is_file() else {'request_sha256':binding_hash}
+        if created.get('request_sha256')!=binding_hash or created.get('creating'):
+            raise WebUncertain('远端文档创建状态不明，保留原请求待核')
+        for key, name, create in (
+                ('input_id','input_name',lambda label: upload_input(label, wire)),
+                ('output_id','output_name',new_output)):
+            if key not in created:
+                save_json(intent,{**created,'creating':key},durable=True)
+                created[key] = create(job[name])
+                save_json(intent,created,durable=True)
+            job[key] = created[key]
+        version, exported = input_export(job)
+        if not same_input(wire,exported):
+            raise WebUncertain('Google Docs 输入读回与本机派发原文不一致')
+        (root/'input-export.bin').write_bytes(exported)
+        job['input_snapshot'] = dict(document_id=job['input_id'],version=version,export_sha256=sha256(exported).hexdigest(),
+                                     normalization='docs-plain-v1')
+        document(job['output_id'],job['output_name'])
+    else:
+        job['input_id'] = upload_input(job['input_name'],wire)
+        job['output_id'] = new_output(job['output_name'])
+    save_json(root/'cloud.json',job,durable=True)
+    return job
+
+
+def execute(root, phase, schema, binding_hash, instruction, deadline, routing, *, defer_browser=False,
+            freeze_input=False, require_input=False):
     lane, task_url, *lease = routing
     root.mkdir(exist_ok=True)
     request_id = 'qrw-' + binding_hash[:24]
@@ -543,29 +659,15 @@ def execute(root, phase, schema, binding_hash, instruction, deadline, routing, *
         job = read_json(manifest)
         if (job['request_sha256'], job['phase'], job['lane'], job['task_url']) != (
                 binding_hash, phase, lane, task_url):
-            raise WebPending('云端派发身份与当前输入不符')
+            raise WebUncertain('云端派发身份与当前输入不符')
     else:
-        input_name, output_name = request_id+'-input', request_id+'-output'
-        preface = (
-            f'任务号 {request_id}。请求指纹 {binding_hash}。阶段 {phase}。\n'
-            '最终输出是四部分：一个标准 JSON 对象，其字段 task、request_sha256、answer，'
-            '以及 JSON 后单独一行完成标记。task 是上面任务号，request_sha256 是上面指纹，'
-            'answer 是严格符合下列 schema 的对象。不要代码围栏、弯引号或 Markdown 标题。\n'
-            f'完成标记：QRWEB_DONE={request_id}\n'
-            'JSON schema:\n' + json.dumps(schema, ensure_ascii=False) + '\n\n'
-        )
-        content = (preface + instruction + f'\n[INPUT_END {request_id}]\n').encode()
-        if len(content)>230_000:
+        if any((root/name).is_file() for name in ('browser-request.json','browser-click-intent.json',
+                                                  'browser-start.json','gmail.json','gmail-attempt.json')):
+            raise WebUncertain('已有网页提交证据但缺失原云端文档清单，禁止重新创建派发')
+        wire = input_wire(phase,schema,binding_hash,instruction)
+        if len(wire)>230_000:
             raise WebPending('网页 Task 输入超过试点证据预算')
-        (root/'wire.bin').write_bytes(content)
-        input_id = upload_input(input_name, content)
-        output_id = new_output(output_name)
-        job = dict(request_id=request_id, request_sha256=binding_hash, phase=phase, lane=lane, task_url=task_url,
-                   input_name=input_name, output_name=output_name, input_id=input_id, output_id=output_id,
-                   wire_sha256=sha256(content).hexdigest())
-        if lease:
-            job['lease_id'] = lease[0]
-        save_json(manifest, job)
+        job = create_documents(root,phase,binding_hash,lane,task_url,lease,wire,freeze_input)
     if job.get('lease_id') != (lease[0] if lease else None):
         raise WebPending('云端文档属于其他工位批次')
     if sha256((root/'wire.bin').read_bytes()).hexdigest() != job['wire_sha256']:
@@ -578,7 +680,12 @@ def execute(root, phase, schema, binding_hash, instruction, deadline, routing, *
         marker = root/'browser-request.json'
         expired = marker.is_file() and time.time()-marker.stat().st_mtime >= deadline
         wait_error = BrowserWaiting if defer_browser and not expired else WebPending
-        task_url = prepare_browser_pickup(root,job,wait_error,deadline=deadline if defer_browser else None)
+        try:
+            task_url = prepare_browser_pickup(root,job,wait_error,deadline=deadline if defer_browser else None)
+        except WebPending as exc:
+            if expired and (root/'browser-click-intent.json').is_file():
+                raise WebUncertain('原网页发送状态不明，保留原许可，禁止重发') from exc
+            raise
         if defer_browser:
             # Start the document wait when the original browser task is bound.
             # A late bind cannot renew the one-time submission permit.
@@ -611,41 +718,49 @@ def execute(root, phase, schema, binding_hash, instruction, deadline, routing, *
             exported = time.monotonic()
             if version == document(job['output_id'], job['output_name']):
                 previous = version
+                repair_path = root/'transport-repair.json'
+                repair = read_json(repair_path) if repair_path.is_file() else None
                 try:
-                    answer = parse_receipt(raw, job)
-                except WebPending as exc:
-                    repair_path = root/'transport-repair.json'
-                    if (browser and isinstance(exc.__cause__,json.JSONDecodeError) and not repair_path.is_file()
-                            and wait_error is BrowserWaiting):
-                        raise BrowserWaiting('输出已出现完成标记，正文尚未写成完整 JSON；继续读取同一份文档') from exc
-                    if not isinstance(exc.__cause__,json.JSONDecodeError) or not repair_path.is_file():
-                        raise
-                    repair = read_json(repair_path)
-                    if repair != dict(kind='append_outer_closing_brace', raw_sha256=sha256(raw).hexdigest()):
-                        raise
-                    lines = raw.decode('utf-8-sig').strip().splitlines()
-                    body = '\n'.join(lines[:-1])
-                    if exc.__cause__.pos != len(body):
-                        raise
-                    corrected = (body+'}\n'+lines[-1]+'\n').encode()
-                    answer = parse_receipt(corrected,job)
-                    (root/'transport-repaired-output.txt').write_bytes(corrected)
-                else:
+                    answer, corrected = decode_document(raw,job)
                     repair = None
+                except WebPending as exc:
+                    if repair is not None and isinstance(exc.__cause__,json.JSONDecodeError):
+                        answer, corrected = decode_document(raw,job,repair)
+                    elif browser and isinstance(exc.__cause__,json.JSONDecodeError) and wait_error is BrowserWaiting:
+                        raise BrowserWaiting('输出已出现完成标记，正文尚未写成完整 JSON；继续读取同一份文档') from exc
+                    else:
+                        (root/'stdout-unverified.txt').write_bytes(raw)
+                        if browser and wait_error is WebPending:
+                            raise WebUncertain('原网页结果未达到验收要求，保留原稿待核') from exc
+                        raise
                 if answer is not None:
+                    try:
+                        if 'input_snapshot' in job:
+                            verify_live_input(root,job)
+                        elif require_input:
+                            raise WebUncertain('旧在途请求没有派发时的远端输入版本，原回复保存待核')
+                    except WebPending:
+                        (root/'stdout-unverified.txt').write_bytes(raw)
+                        raise
+                    if corrected is not None:
+                        (root/'transport-repaired-output.txt').write_bytes(corrected)
+                        repair = {**repair,'corrected_sha256':sha256(corrected).hexdigest()}
                     (root/'stdout.txt').write_bytes(raw)
-                    return lane+'/'+request_id, answer, dict(
-                        document_id=job['output_id'], drive_version=version, gmail_id=gmail['id'] if gmail else None,
-                        gmail_confirmation=None if browser else
-                        'api-receipt' if gmail else 'bound-result-after-unconfirmed-mail',
-                        task_url=task_url, request_id=request_id, transport_repair=repair,
-                        browser_start_sha256=sha256((root/'browser-start.json').read_bytes()).hexdigest() if browser else None)
+                    cloud = dict(document_id=job['output_id'],drive_version=version,
+                                 gmail_id=gmail['id'] if gmail else None,gmail_confirmation=None if browser else
+                                 'api-receipt' if gmail else 'bound-result-after-unconfirmed-mail',
+                                 task_url=task_url,request_id=request_id,transport_repair=repair,
+                                 browser_start_sha256=sha256((root/'browser-start.json').read_bytes()).hexdigest() if browser else None)
+                    if 'input_snapshot' in job:
+                        cloud['input_snapshot'] = job['input_snapshot']
+                    return lane+'/'+request_id, answer, cloud
                 if poll_marker is not None:
                     save_json(poll_marker,dict(request_sha256=binding_hash,drive_version=version,exported_at=time.time()))
         remaining = stop - time.monotonic()
         if remaining <= 0:
             if browser:
-                raise wait_error('网页 Task 尚无合规交稿，保留同一任务号等待续接')
+                error = WebUncertain if defer_browser and wait_error is WebPending else wait_error
+                raise error('网页 Task 尚无合规交稿，保留同一任务号等待续接')
             if gmail is None and not browser:
                 raise MailUnconfirmed('Gmail 状态不明且未收到合规稿件，保留原任务并禁止自动重发')
             raise WebPending('网页 Task 尚无合规交稿，保留同一任务号等待续接')

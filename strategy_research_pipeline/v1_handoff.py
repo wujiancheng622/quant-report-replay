@@ -4,6 +4,7 @@ import argparse
 from datetime import datetime, timezone
 from hashlib import file_digest
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -41,8 +42,23 @@ def atomic_text(path, content):
     tmp.replace(path)
 
 
-def save_json(path, value):
-    atomic_text(path, json.dumps(value, indent=2, ensure_ascii=False) + '\n')
+def save_json(path, value, *, durable=False):
+    content = json.dumps(value, indent=2, ensure_ascii=False) + '\n'
+    if not durable:
+        atomic_text(path,content)
+        return
+    tmp = path.with_name(f'.{path.name}.tmp')
+    with tmp.open('w',encoding='utf-8') as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    tmp.replace(path)
+    if os.name!='nt':
+        directory = os.open(path.parent,os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 def digest(path):
