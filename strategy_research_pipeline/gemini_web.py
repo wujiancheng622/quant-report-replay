@@ -86,7 +86,8 @@ def api(method, url, payload=None, content_type='application/json'):
             retry = (exc.headers.get('Retry-After') or '').strip()
             delay = int(retry) if retry.isdigit() else 2 ** attempt
             if method != 'GET' or attempt == 2 or exc.code not in (429, 500, 502, 503, 504) or delay > 30:
-                raise WebPending(f'Google API 返回 HTTP {exc.code}') from None
+                error = ApiIncomplete if method == 'GET' and exc.code in (429,500,502,503,504) else WebPending
+                raise error(f'Google API 返回 HTTP {exc.code}') from None
             time.sleep(max(1, delay))
         except (OSError, URLError):
             if method != 'GET' or attempt == 2:
@@ -193,10 +194,11 @@ def reserve_rotating(root, source, available):
         raise WebPending('网页 Task 通道池已用尽，保留队列等待回池')
 
 
-def release_source(root, source):
+def release_source(root, source, *, terminal=False):
     with rotation_db(root) as db:
         row = db.execute('SELECT id FROM lease WHERE source_sha=? AND released=0',(source,)).fetchone()
-        if row is None or db.execute('SELECT 1 FROM request WHERE lease_id=? AND finished=0',row).fetchone():
+        if row is None or (not terminal and db.execute(
+                'SELECT 1 FROM request WHERE lease_id=? AND finished=0',row).fetchone()):
             return False
         db.execute('UPDATE lease SET released=1 WHERE id=?',row)
         return True
@@ -292,6 +294,23 @@ def reserve_for_source(source_sha):
     config = route_config(pilot_root)
     if source_sha not in config and (rotation_enabled(pilot_root) or (pilot_root/'gemini-web-pool.json').is_file()):
         reserve_channels(pilot_root,source_sha,config)
+
+
+def retired_routes(parent, phase):
+    configured = os.environ.get('QUANT_DUAL_ROOT')
+    if not configured:
+        return []
+    pilot = Path(configured).resolve(strict=True)
+    database = pilot/'gemini-web-rotation.sqlite3'
+    if not database.is_file():
+        return []
+    source = parent.resolve().relative_to((pilot/'runner'/'jobs').resolve()).parts[0]
+    kind = 'design' if phase.startswith('design-') else 'audit'
+    with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=15)) as db:
+        rows = db.execute('SELECT id,routes FROM lease WHERE source_sha=? AND released=1 ORDER BY rowid DESC',
+                          (source,))
+        return [(route['lane'], route['task_url'], lease)
+                for lease, raw in rows if (route := json.loads(raw).get(kind))]
 
 
 def route(parent, phase):
@@ -510,6 +529,11 @@ def parse_receipt(raw, job):
     return envelope['answer']
 
 
+def browser_output_pending(attempt, deadline):
+    start = attempt / 'browser-start.json'
+    return start.is_file() and time.time() - start.stat().st_mtime < deadline
+
+
 def execute(root, phase, schema, binding_hash, instruction, deadline, routing, *, defer_browser=False):
     lane, task_url, *lease = routing
     root.mkdir(exist_ok=True)
@@ -558,8 +582,7 @@ def execute(root, phase, schema, binding_hash, instruction, deadline, routing, *
         if defer_browser:
             # Start the document wait when the original browser task is bound.
             # A late bind cannot renew the one-time submission permit.
-            bound_at = (root/'browser-start.json').stat().st_mtime
-            wait_error = BrowserWaiting if time.time()-bound_at < deadline else WebPending
+            wait_error = BrowserWaiting if browser_output_pending(root, deadline) else WebPending
     else:
         try:
             gmail = send(root, job)

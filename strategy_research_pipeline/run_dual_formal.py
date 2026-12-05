@@ -62,6 +62,18 @@ def enroll(db, owned, roster, excluded):
         db.commit()
 
 
+def reclaim_web_slots(db, owned, excluded, active):
+    web = runner.dual_pilot.gemini_web
+    for sha in web.assigned_sources(PILOT) & (owned | excluded):
+        if sha == active:
+            continue
+        row = db.execute('SELECT status FROM queue WHERE sha=?',(sha,)).fetchone()
+        if row and row['status'] in runner.END_STATES:
+            # A released lease fences late browser operations. Keep all request
+            # and receipt rows so an explicit resume can still verify old work.
+            web.release_source(PILOT, sha, terminal=True)
+
+
 def work():
     provider_file = PILOT/'formal-provider.json'
     previous_provider = read_json(provider_file)['provider'] if provider_file.is_file() else None
@@ -94,6 +106,8 @@ def work():
             if active and rows[active]['status'] in runner.END_STATES:
                 publish(runner.job_directory(rows[active]),active)
                 active = None
+            if PROVIDER == 'web':
+                reclaim_web_slots(db, owned, excluded, active)
             if active is None:
                 available = [row for row in rows.values() if row['status'] not in runner.END_STATES]
                 recorded = read_json(marker).get('source_sha256') if PROVIDER=='web' and marker.is_file() else None

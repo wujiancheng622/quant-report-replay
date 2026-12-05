@@ -106,7 +106,7 @@ RESEARCH_STOPS = {'rules_missing': 'rules', 'rules_pending': 'rules',
 RESEARCH_REVIEW = {'scope_excluded': 'scope_pending', 'rules_missing': 'rules_pending',
                    'history_short': 'history_pending', 'invalid_replay': 'handoff_pending'}
 END_STATES = ('blocked', 'run_failed', 'awaiting_source', 'diagnostic', 'v1_diagnostic_fail', 'v1_pending_evidence','market_pending',
-              'v1_fail', 'v1_fail_review', 'audit_hold', 'audit_rejected', 'audit_uncertain', 'passed', 'previous',
+              'v1_fail', 'v1_fail_review', 'audit_hold', 'audit_rejected', 'audit_uncertain', 'postprocess_hold', 'passed', 'previous',
               'scope_excluded', 'scope_pending', 'history_pending', 'handoff_pending', *RESEARCH_STOPS)
 DECIDED_STATES = frozenset({'v1_fail','passed','invalid_replay','audit_rejected','previous'})
 QUEUE_IDLE = (*END_STATES, 'awaiting_execution')
@@ -317,7 +317,7 @@ def current_audit_directory(job):
 
 def enqueue_retest(db, sha, reason, brief):
     row = db.execute('select * from queue where sha=?', (sha,)).fetchone()
-    if row is None or row['status'] not in ('blocked', 'run_failed', 'diagnostic', 'audit_uncertain','audit_rejected',
+    if row is None or row['status'] not in ('blocked', 'run_failed', 'diagnostic', 'audit_uncertain','audit_rejected','postprocess_hold',
                                           'previous', 'v1_fail', 'v1_fail_review', 'v1_diagnostic_fail', 'v1_pending_evidence','market_pending',
                                           'scope_pending','history_pending','handoff_pending',*RESEARCH_STOPS):
         raise ValueError('重开所选任务需要已有结案记录')
@@ -327,9 +327,14 @@ def enqueue_retest(db, sha, reason, brief):
 def enqueue_resume(db, sha):
     row = db.execute('select * from queue where sha=?',(sha,)).fetchone()
     audit_resume = (DUAL_PILOT and row is not None and row['status']=='audit_uncertain' and row['v1']=='PASS'
-                    and (job_directory(row)/'dual-audit'/'r1_pending.json').is_file())
-    if not audit_resume and (row is None or row['status'] not in ('run_failed','fault','backend_wait','handoff_pending')):
+                    and ((current_audit_directory(job_directory(row))/'dual-audit'/'r1_pending.json').is_file()
+                          or (current_audit_directory(job_directory(row))/'model-retries.json').is_file()))
+    if not audit_resume and (row is None or row['status'] not in
+                             ('run_failed','fault','backend_wait','handoff_pending','postprocess_hold')):
         raise ValueError('同轮续办适用于执行异常或材料交接待核的任务')
+    job = job_directory(row)
+    work = job/'audits'/row['pending_audit'] if row['pending_audit'] else job
+    (work/'model-retries.json').unlink(missing_ok=True)
     update(db,sha,status='queued',detail='接续原研究及已保留的产物',attempts=0,retry_after=0)
     return job_directory(row)
 
@@ -630,7 +635,8 @@ def write_summary(db):
         'history_short':'历史区间受限（原记录）','data_pending':'取数待恢复或补权限','evidence_missing':'回测证据待补',
         'history_pending':'历史覆盖待确认','scope_pending':'适用范围待核','handoff_pending':'账本或证据交接待核',
         'awaiting_web_channel':'等待独立网页 Task 通道',
-        'web_wait':'等待新 Neon Task 回执后自动续跑',
+        'web_wait':'等待原 Neon Task 回执后自动续跑',
+        'model_wait':'模型交接暂缓，已安排自动续跑','postprocess_hold':'体检交接待核',
         'data_retry':'取数暂不可用，等待原会话重试',
         'market_pending':'保留原市场账本，等待适配',
         'invalid_replay':'已确认回放有错误','v1_diagnostic_fail':'V1 参考分不达标',
@@ -1447,9 +1453,18 @@ def relay(record, result, protocol, job, verdict='初审通过'):
         health = output/'health-results.json'
         try:
             dual_pilot.compose_after_retry(output, facts, read_json(health) if health.is_file() else None)
+        except (dual_pilot.BrowserWait, dual_pilot.Retryable) as exc:
+            save_json(output/'notification_pending.json', dict(reason=str(exc)))
+            if isinstance(exc, dual_pilot.BrowserWait):
+                raise
+            raise dual_pilot.Retryable('summary', str(exc)) from exc
         except dual_pilot.Pending as exc:
             save_json(output/'notification_pending.json', dict(reason=str(exc)))
-            return 'PILOT_NOTIFICATION_PENDING'
+            if facts['status'] == 'passed' and not health.is_file():
+                raise dual_pilot.Retryable('health', str(exc)) from exc
+            # A permanently unusable prose receipt must not block the verified report.
+            dual_pilot.compose(output, facts, read_json(health) if health.is_file() else None, fallback=True)
+        (output/'notification_pending.json').unlink(missing_ok=True)
         return 'PILOT_OFFLINE_OUTBOX'
     report = (job/'audit.md').read_text(encoding='utf-8')
     key = sha256(f"{record['id']}\0{protocol['strategy_version']}".encode('utf-8')).hexdigest()
@@ -1995,11 +2010,17 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
         try:
             design, design_sha, implementation_checks = dual_pilot.prepare_design(
                 job, (job/'source.txt').read_text(encoding='utf-8')+reference)
+        except dual_pilot.Retryable:
+            raise
         except dual_pilot.Pending as exc:
             raise ResearchHandoffError(str(exc)) from exc
         approval = ('\n已批准的 Gemini 方案指纹 ' + design_sha +
                     '。将下面 rule_contract、source_kind 和两个 planned 日期原样写入 protocol.json。'
                     '缺支撑数据时如实停下。完成冻结前不得施工。\n' + json.dumps(design, ensure_ascii=False)+reference)
+        if 'handoff' in design:
+            handoff = ('\n冻结方案绑定的执行交接。原文页、数据字段、时点、代理和最小验算按这份同版材料核查。'
+                       '对标注未知的项目保留本机核验回执。\n' + json.dumps(design['handoff'],ensure_ascii=False))
+            replay_context += handoff
         if implementation_checks:
             replay_context += ('\n方案评审留下的实施验证项。按已冻结规则，在现有小样本、数据覆盖或核账环节核实。'
                                '保留所用证据。如果发现正式回放缺必要输入，按既有数据门禁处理。\n'
@@ -2500,7 +2521,7 @@ def process(db, row):
             ledger = inside(job,manifest['ledger_path'])
             existing_score = read_json(result_path)
             assert_scored_book(job,submission,ledger,existing_score)
-            if DUAL_PILOT and row['status']=='web_wait':
+            if DUAL_PILOT and row['status'] in ('web_wait','model_wait'):
                 verified_resume_score = existing_score
         else:
             book,revision = select_scoring_book(job,protocol)
@@ -2617,7 +2638,14 @@ def run_independent_audit(job, submission, ledger, v1, audit_dir):
     if DUAL_PILOT:
         output = audit_dir/'dual-audit'
         try:
-            facts = dual_pilot.dual_audit(job, submission, ledger, v1, output, compact=True)
+            facts_path = output/'facts.json'
+            if facts_path.is_file():
+                facts = read_json(facts_path)
+                dual_pilot.verify_facts(job, ledger, v1, output, facts)
+            else:
+                facts = dual_pilot.dual_audit(job, submission, ledger, v1, output, compact=True)
+        except dual_pilot.Retryable:
+            raise
         except dual_pilot.Pending as exc:
             reason = safe_text(exc)
             save_json(audit_dir/'audit_uncertain.json', dict(status='audit_uncertain', reason=reason))
@@ -2629,8 +2657,12 @@ def run_independent_audit(job, submission, ledger, v1, audit_dir):
         if facts['status'] == 'passed':
             try:
                 dual_pilot.healthcheck(job, ledger, v1, facts, output)
-            except dual_pilot.Pending as exc:
+            except (dual_pilot.Pending, dual_pilot.BrowserWait, subprocess.SubprocessError) as exc:
                 save_json(output/'health_pending.json', dict(reason=str(exc)))
+                if isinstance(exc, dual_pilot.BrowserWait):
+                    raise
+                raise dual_pilot.Retryable('health', str(exc)) from exc
+            (output/'health_pending.json').unlink(missing_ok=True)
         return facts['status'], facts['status'], path, output/'facts.json', facts['status']
     grade = v1['screening_status']
     try:
@@ -2810,6 +2842,24 @@ def record_worker_error(db, sha, exc):
     emit(f'候选执行异常 {sha[:12]} {reason}')
 
 
+def retry_model_handoff(db, row, exc):
+    job = job_directory(row)
+    audit = job / 'audits' / row['pending_audit'] if row['pending_audit'] else job
+    path = audit / 'model-retries.json'
+    retries = read_json(path) if path.is_file() else {}
+    attempts = retries.get(exc.phase, 0) + 1
+    retries[exc.phase] = attempts
+    save_json(path, retries)
+    # A summary has a separate time window and a deterministic fallback.
+    if attempts <= 3 or exc.phase == 'summary':
+        update(db,row['sha'],status='model_wait',detail=safe_text(exc),
+               retry_after=time.time()+min(60*attempts,300))
+        return
+    status = ('postprocess_hold' if exc.phase == 'health' else
+              'audit_uncertain' if exc.phase in ('r1','r2') else 'handoff_pending')
+    update(db,row['sha'],status=status,detail=f'{exc.phase} 自动重试用尽：{safe_text(exc)}',retry_after=0)
+
+
 def process_candidate(row, source_only):
     with closing(open_queue()) as db:
         try:
@@ -2854,6 +2904,9 @@ def process_candidate(row, source_only):
         except Exception as exc:
             if DUAL_PILOT and isinstance(exc,dual_pilot.BrowserWait):
                 update(db,row['sha'],status='web_wait',detail=safe_text(exc),retry_after=time.time()+20)
+            elif DUAL_PILOT and isinstance(exc,dual_pilot.Retryable):
+                current = db.execute('SELECT * FROM queue WHERE sha=?',(row['sha'],)).fetchone()
+                retry_model_handoff(db,current,exc)
             else:
                 record_worker_error(db,row['sha'],exc)
             summarize(db)

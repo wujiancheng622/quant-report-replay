@@ -1,6 +1,8 @@
 import json
 import io
 import os
+import runpy
+import sqlite3
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -452,3 +454,32 @@ def test_result_can_recover_unconfirmed_post_without_resending(tmp_path,monkeypa
     assert answer=={'valid':True}
     assert proof['gmail_id'] is None and proof['gmail_confirmation']=='bound-result-after-unconfirmed-mail'
     assert len(posted)==1
+
+
+def test_formal_reclaims_only_owned_or_excluded_terminal_slots(tmp_path, monkeypatch):
+    import runner
+    monkeypatch.setenv('QUANT_DUAL_ROOT',str(tmp_path))
+    monkeypatch.setenv('QUANT_DUAL_PILOT','1')
+    monkeypatch.setenv('QUANT_PILOT_GEMINI_PROVIDER','local')
+    monkeypatch.setattr(runner,'dual_pilot',dual_pilot,raising=False)
+    formal = runpy.run_path(str(web.__file__).replace('gemini_web.py','run_dual_formal.py'))
+    reclaim = formal['reclaim_web_slots']
+    sources = dict(done='1'*64,active='2'*64,excluded='3'*64,unowned='4'*64)
+    with closing(sqlite3.connect(':memory:')) as queue:
+        queue.row_factory = sqlite3.Row
+        queue.execute('CREATE TABLE queue(sha TEXT PRIMARY KEY,status TEXT)')
+        with web.rotation_db(tmp_path) as pool:
+            for slot, (name, sha) in enumerate(sources.items(),1):
+                queue.execute('INSERT INTO queue VALUES (?,?)',
+                              (sha,'web_wait' if name=='active' else 'handoff_pending'))
+                pool.execute('INSERT INTO lease(id,source_sha,slot,routes) VALUES (?,?,?,?)',
+                             (name,sha,str(slot),json.dumps({'design':dict(lane=f'slot{slot}',task_url=web.BROWSER_FRESH)})))
+                pool.execute('INSERT INTO request(signature,lease_id) VALUES (?,?)',(sha,name))
+        reclaim(queue,{sources['done'],sources['active']},{sources['excluded']},sources['active'])
+        assert web.assigned_sources(tmp_path) == {sources['active'],sources['unowned']}
+        job = tmp_path/'runner'/'jobs'/sources['done']/'dual-design'
+        assert web.retired_routes(job,'design-1') == [('slot1',web.BROWSER_FRESH,'done')]
+        with web.rotation_db(tmp_path) as pool:
+            assert pool.execute('SELECT count(*) FROM request').fetchone() == (4,)
+        with pytest.raises(web.WebPending,match='已回池'):
+            web.track_request('done',sources['done'],finished=True)

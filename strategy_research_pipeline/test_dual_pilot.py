@@ -168,7 +168,13 @@ def draft_design(tmp_path):
     (tmp_path/'source.pdf').write_bytes(b'synthetic PDF identity')
     return dict(title='fixture',source_kind='reconstruction',planned_start='2020-01-02',planned_end='2026-01-06',
                 rule_contract={key:dict(kind='assumption',rule='次日成交',basis='fixture')
-                               for key in pilot.RULE_FIELDS},caveats=[])
+                               for key in pilot.RULE_FIELDS},caveats=[],handoff=dict(
+                    original_pages={key:[] for key in pilot.RULE_FIELDS},
+                    data_inputs=[dict(field='open',source='QMT',known_at='当日开盘',
+                                      status='unverified',coverage_start=None,coverage_end=None,
+                                      evidence='待本机核对数据覆盖',proxy=None)],
+                    sample=dict(rule='execution',inputs='前一日信号及次日开盘价',
+                                calculation='信号后次日撮合',expected_check='成交价等于次日开盘价',basis='独立验算')))
 
 
 def test_timing_fault_revision_and_delayed_approval(tmp_path, draft_design):
@@ -191,7 +197,7 @@ def test_timing_fault_revision_and_delayed_approval(tmp_path, draft_design):
         if phase == 'review-0':
             assert '同一收盘价成交' in prompt
             return dict(findings=[timing,caveat]),receipt
-        assert 'TIMING-01' in prompt and '次日成交' in prompt
+        assert 'TIMING-01' in prompt and '次日成交' in prompt and 'expected_check' in prompt
         return dict(findings=[]),receipt
     assert pilot.prepare_design(tmp_path,'fixture evidence',call=fake)[0] == draft_design
     assert calls == ['design-0','review-0','design-1','review-1']
@@ -334,7 +340,8 @@ def test_synthetic_pass_to_two_healthchecks_and_outbox(tmp_path, monkeypatch):
     book = tmp_path/'book'
     book.mkdir()
     ledger = book/'ledger.csv'
-    ledger.write_text('date,equity\n2020-01-02,100\n2020-01-03,120\n2020-01-06,96\n',encoding='utf-8')
+    ledger.write_text('session,nav\n2020-01-02,100\n2020-01-03,120\n2020-01-06,96\n',encoding='utf-8')
+    pilot.save_json(book/'official_submission.json',dict(date_column='session',equity_column='nav'))
     pilot.save_json(book/'protocol.json',dict(strategy_id='synthetic',strategy_version='fixture'))
     out = tmp_path/'new-audit'
     out.mkdir()
@@ -362,3 +369,74 @@ def test_synthetic_pass_to_two_healthchecks_and_outbox(tmp_path, monkeypatch):
     assert {tuple(side['results']['possible_points']) for side in results.values()} == {(10,90)}
     event = pilot.compose(out,facts,results,fallback=True)
     assert pilot.read_json(event)['health'].keys() == {'codex','gemini'}
+
+
+def test_design_evidence_checks_invalid_date_pages_and_unverified_fields(draft_design):
+    pilot.validate_design(draft_design, {2})
+    for change, message in (
+        (lambda d: d.update(planned_start='?'), '计划日期'),
+        (lambda d: d['handoff']['original_pages'].update(execution=[99]), '原文页码'),
+        (lambda d: d['handoff']['data_inputs'][0].update(status='verified'), '覆盖依据'),
+        (lambda d: d['handoff']['sample'].update(expected_check='  '), '最小验算'),
+    ):
+        draft = deepcopy(draft_design)
+        change(draft)
+        with pytest.raises(pilot.Pending, match=message):
+            pilot.validate_design(draft, {2})
+
+
+def test_inflight_design_keeps_legacy_request_schema(tmp_path, draft_design):
+    work = tmp_path/'dual-design'
+    (work/'design-0-gemini-old').mkdir(parents=True)
+    legacy = {key:value for key,value in draft_design.items() if key!='handoff'}
+    def fake(parent, phase, model, prompt, schema, binding, **kwargs):
+        assert 'validate' not in kwargs
+        receipt = parent/f'{phase}.json'
+        pilot.save_json(receipt,dict(binding=binding))
+        if model == 'gemini':
+            assert schema == pilot.DESIGN
+            return legacy, receipt
+        return dict(findings=[]),receipt
+    assert pilot.prepare_design(tmp_path,'fixture evidence',call=fake)[0] == legacy
+    assert pilot.read_json(work/'design-contract-version.json') == {'version':1}
+
+
+def test_failed_codex_waits_for_the_same_browser_reply(tmp_path):
+    calls = []
+    def fake(parent, phase, who, prompt, schema, binding, **kwargs):
+        calls.append(who)
+        if who == 'codex' and calls.count(who) == 1:
+            raise pilot.Retryable(phase,'CLI timeout')
+        if who == 'gemini' and calls.count(who) < 3:
+            raise pilot.BrowserWait('same browser task')
+        return {'model':who},parent/f'{who}.json'
+    for _ in range(2):
+        with pytest.raises(pilot.BrowserWait,match='same browser task'):
+            pilot.pair(tmp_path,'r1','',{},[],call=fake)
+    assert calls.count('codex') == 1
+    assert set(pilot.pair(tmp_path,'r1','',{},[],call=fake)) == {'codex','gemini'}
+    assert calls.count('codex') == 2
+
+
+def test_health_retry_preserves_dual_audit_facts(tmp_path, monkeypatch):
+    output = tmp_path/'dual-audit'
+    output.mkdir()
+    facts = dict(status='passed',codex_summary='both auditors passed')
+    pilot.save_json(output/'facts.json',facts)
+    monkeypatch.setattr(runner,'DUAL_PILOT',True)
+    monkeypatch.setattr(runner,'dual_pilot',pilot,raising=False)
+    monkeypatch.setattr(pilot,'verify_facts',lambda *args: facts)
+    def no_audit(*args, **kwargs):
+        pytest.fail('completed audit may not be dispatched again')
+    def unavailable(*args, **kwargs):
+        raise pilot.Pending('health measurement unavailable')
+    monkeypatch.setattr(pilot,'dual_audit',no_audit)
+    monkeypatch.setattr(pilot,'healthcheck',unavailable)
+    with pytest.raises(pilot.Retryable) as held:
+        runner.run_independent_audit(tmp_path,None,None,None,tmp_path)
+    assert held.value.phase == 'health'
+    assert (output/'health_pending.json').is_file()
+    assert pilot.read_json(output/'facts.json') == facts
+    monkeypatch.setattr(pilot,'healthcheck',lambda *args: {'codex':{}, 'gemini':{}})
+    assert runner.run_independent_audit(tmp_path,None,None,None,tmp_path)[0] == 'passed'
+    assert not (output/'health_pending.json').exists()
