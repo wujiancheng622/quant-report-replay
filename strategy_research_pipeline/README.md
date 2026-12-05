@@ -1,5 +1,25 @@
 # Windows 量化研究流水线操作说明
 
+## 用 Gemini 跑正式队列
+
+正式双模型入口使用 `run_dual_formal.py`。每次选择一条 Gemini 路径，Codex 负责方案评审及实现，代码实现和修复使用 GPT-6.2 Sol Medium。两条路径使用同一个正式队列和候选台账，并通过同一把独占锁交接。结案邮件存入本地离线发件箱。
+
+| `QUANT_PILOT_GEMINI_PROVIDER` | 方案和 Gemini 独审 | 运行依赖 |
+| --- | --- | --- |
+| `local` | WSL 中的 Antigravity `agy` CLI | 已登录的本地 `agy`，可设 `QUANT_AGY_WSL_PATH` |
+| `web` | 专用 Chrome 窗口里的 Gemini Task Neon | Chrome 扩展、Native Messaging 宿主，以及已授权的 Google Drive 本机客户端 |
+
+在运行前停止旧进程并等待它释放正式队列锁。每条路径使用自己独立的 `QUANT_DUAL_ROOT`，目录内的 `isolation.json` 必须绑定当前代码目录。已有候选留在原执行路径，选择新方式时只把新收件交给新入口。若正式数据目录与代码分开放置，可用 `QUANT_FORMAL_ROOT` 指向包含 `strategy_research_pipeline`、`strategy_catalog`、`strategy_benchmark_v1` 的项目根。
+
+```powershell
+# 选择 local 或 web，并使用该方式已初始化的工作区。
+$env:QUANT_PILOT_GEMINI_PROVIDER = 'local'
+$env:QUANT_DUAL_ROOT = 'D:\research-workspaces\antigravity-local'
+python -B -X utf8 .\strategy_research_pipeline\run_dual_formal.py
+```
+
+使用 `web` 时另设 `QUANT_WEB_GOOGLE_CLIENT_ROOT`，并保持专用 Chrome 窗口打开、Gemini 登录有效。网页提交不确定时，续接只确认已登记的会话和输出文档。配置格式和网页宿主安装见 [双模型配置说明](./DUAL_PILOT.md)。
+
 收件目录是 `D:/src/new_policy_test/strategy_catalog/research_materials/inbox`。原始 PDF 下载完成后放入即可。台账按 PDF 指纹关联原文，默认最多并行处理 5 份。可用物理内存和提交余量取较小值，低于 2 GiB 时最多并行 2 份，低于 1 GiB 时暂缓派发，回到 4 GiB 时恢复上限。在跑的任务继续处理。
 
 当前结果见[实时汇总](../strategy_catalog/workflow_batches/windows_research_latest.md)。正式 V1 通过后的独立审计结果通过专用的 163 邮箱通知，附审计报告供人工复查。当天的模拟观察清单记录正式 V1 和模拟准入都通过的候选，由人工安排模拟。

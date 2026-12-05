@@ -58,12 +58,20 @@ from v1_handoff import (
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-CATALOG = ROOT / 'strategy_catalog'
+DUAL_PILOT = os.environ.get('QUANT_DUAL_PILOT') == '1'
+if os.environ.get('QUANT_PILOT_GEMINI_PROVIDER') == 'web' and not DUAL_PILOT:
+    raise ValueError('网页 Gemini 当前需要独立双模型试点数据根')
+if DUAL_PILOT:
+    import dual_pilot
+    PILOT_DATA = dual_pilot.pilot_path()
+else:
+    PILOT_DATA = None
+CATALOG = (PILOT_DATA or ROOT) / 'strategy_catalog'
 MATERIALS = CATALOG / 'research_materials'
 INBOX = MATERIALS / 'inbox'
 ARCHIVE = MATERIALS / 'archive'
 DB_PATH = CATALOG / 'strategies.sqlite3'
-RUNTIME = HERE / 'runtime'
+RUNTIME = (PILOT_DATA / 'runner') if PILOT_DATA else HERE / 'runtime'
 JOBS = RUNTIME / 'jobs'
 STATE = RUNTIME / 'queue.sqlite3'
 SUMMARY = CATALOG / 'workflow_batches'
@@ -318,7 +326,9 @@ def enqueue_retest(db, sha, reason, brief):
 
 def enqueue_resume(db, sha):
     row = db.execute('select * from queue where sha=?',(sha,)).fetchone()
-    if row is None or row['status'] not in ('run_failed','fault','backend_wait','handoff_pending'):
+    audit_resume = (DUAL_PILOT and row is not None and row['status']=='audit_uncertain' and row['v1']=='PASS'
+                    and (job_directory(row)/'dual-audit'/'r1_pending.json').is_file())
+    if not audit_resume and (row is None or row['status'] not in ('run_failed','fault','backend_wait','handoff_pending')):
         raise ValueError('同轮续办适用于执行异常或材料交接待核的任务')
     update(db,sha,status='queued',detail='接续原研究及已保留的产物',attempts=0,retry_after=0)
     return job_directory(row)
@@ -371,7 +381,7 @@ def received_pdf(original):
     return None
 
 
-def scan(db):
+def scan(db, allocate_web=True, active=()):
     previous = records()
     received = []
     for original in INBOX.glob('*.pdf'):
@@ -398,6 +408,57 @@ def scan(db):
     received.sort(key=lambda item:(item[3],item[1]))
     db.executemany('insert or ignore into queue(sha,original,title,arrived,status,detail,candidate,updated) '
                    'values(?,?,?,?,?,?,?,?)',received)
+    if allocate_web and DUAL_PILOT and dual_pilot.gemini_provider() == 'web':
+        excluded = scope_exclusions()
+        if dual_pilot.gemini_web.rotation_enabled(PILOT_DATA):
+            for sha in dual_pilot.gemini_web.assigned_sources(PILOT_DATA):
+                row = db.execute('SELECT * FROM queue WHERE sha=?',(sha,)).fetchone()
+                if row is None or sha in active:
+                    continue
+                if sha in excluded:
+                    dual_pilot.gemini_web.release_source(PILOT_DATA, sha)
+                    continue
+                if row['status']=='audit_hold':
+                    try:
+                        job = job_directory(row)
+                        output = current_audit_directory(job)/'dual-audit'
+                        facts = read_json(inside(output,'facts.json'))
+                        submission = inside(job,'official_submission.json')
+                        ledger = inside(job,read_json(submission)['ledger_path'])
+                        score = read_json(official_score_path(job))
+                        assert_scored_book(job,submission,ledger,score)
+                        verified = dual_pilot.verify_facts(job,ledger,score,output,facts)
+                        if verified['status']!='audit_hold':
+                            continue
+                    except (ScoreIntegrityError, OSError, ValueError, KeyError, TypeError) as exc:
+                        emit(f'网页工位保留，双审待核记录不完整 {sha[:12]} {safe_text(exc)}')
+                        continue
+                elif row['status'] not in DECIDED_STATES:
+                    continue
+                if row['status'] in ('passed','audit_rejected'):
+                    try:
+                        output = current_audit_directory(job_directory(row))/'dual-audit'/'test_outbox'
+                    except (OSError, ValueError, KeyError) as exc:
+                        emit(f'网页工位保留，结案回执待核 {row["sha"][:12]} {safe_text(exc)}')
+                        continue
+                    if not any(output.glob('*.eml')):
+                        continue
+                dual_pilot.gemini_web.release_source(PILOT_DATA, sha)
+        for sha, *_ in received:
+            if sha in excluded:
+                continue
+            current = db.execute('SELECT status FROM queue WHERE sha=?',(sha,)).fetchone()
+            if current['status'] not in ('queued','awaiting_web_channel'):
+                continue
+            try:
+                dual_pilot.gemini_web.reserve_for_source(sha)
+            except (dual_pilot.gemini_web.WebPending, OSError, ValueError, sqlite3.Error) as exc:
+                db.execute("UPDATE queue SET status='awaiting_web_channel',detail=? WHERE sha=?",
+                           (safe_text(exc),sha))
+            else:
+                if current['status']=='awaiting_web_channel':
+                    db.execute("UPDATE queue SET status='queued',detail=?,retry_after=0 WHERE sha=?",
+                               ('已领取独立网页 Task 通道',sha))
     present = {}
     for sha,original,*_ in received:
         present.setdefault(sha,[]).append(original)
@@ -568,6 +629,8 @@ def write_summary(db):
         'awaiting_source':'等待相同指纹的原件归位',
         'history_short':'历史区间受限（原记录）','data_pending':'取数待恢复或补权限','evidence_missing':'回测证据待补',
         'history_pending':'历史覆盖待确认','scope_pending':'适用范围待核','handoff_pending':'账本或证据交接待核',
+        'awaiting_web_channel':'等待独立网页 Task 通道',
+        'web_wait':'等待新 Neon Task 回执后自动续跑',
         'data_retry':'取数暂不可用，等待原会话重试',
         'market_pending':'保留原市场账本，等待适配',
         'invalid_replay':'已确认回放有错误','v1_diagnostic_fail':'V1 参考分不达标',
@@ -1063,7 +1126,7 @@ def audit_code_dependencies(job, sealed, manifest):
     return sorted(selected)
 
 
-def extract_audit_packet(job, ledger, audit_dir=None):
+def extract_audit_packet(job, ledger, audit_dir=None, *, blind=False, compact=False):
     job = job.resolve()
     ledger = ledger.resolve()
     audit_dir = (audit_dir or job).resolve()
@@ -1079,9 +1142,29 @@ def extract_audit_packet(job, ledger, audit_dir=None):
         skipped.append(dict(name='audit_inputs.json',reason='无可用附加目录，尝试用已冻结证据审计'))
     allow = [(job/'source.txt','原文逐页文本',True),(book/'protocol.json','冻结协议',True),
              (ledger,'逐日净值账本',True)]
+    audit_options = {}
+    if DUAL_PILOT and blind and (job/'audit_evidence_options.json').is_file():
+        audit_options = read_json(inside(job,'audit_evidence_options.json'))
+        if (audit_options['source_text_sha256'] != digest(inside(job,'source.txt'))
+                or audit_options['ledger_sha256'] != digest(ledger)):
+            raise ValueError('补充审计证据与当前原文或账本不符')
+        for name, expected in audit_options['files'].items():
+            path = inside(job,name)
+            if (path.suffix != '.json' or digest(path) != expected
+                    or path.stat().st_size > 12_000):
+                raise ValueError('补充审计材料缺少可验证的结构化指纹')
+            allow.append((path,'本机可复算事实及原始输入引用',True))
     if quality_path.is_file():
-        allow.append((quality_path,'评分时的程序核验结果和研究待核线索',True))
+        if blind:
+            quality = read_json(quality_path)
+            projection = audit_dir/'program_quality.json'
+            save_json(projection, {'key_gaps': quality['key_gaps']})
+            allow.append((projection,'程序核验缺口',True))
+        else:
+            allow.append((quality_path,'评分时的程序核验结果和研究待核线索',True))
     proof = book/'account_validation.json' if audit_dir==job else audit_dir/'account_validation.json'
+    if blind and not proof.is_file():
+        proof = book/'account_validation.json'
     if proof.is_file():
         allow.append((proof,'独立核账回执',True))
     if (job/'source_extract.json').is_file():
@@ -1113,7 +1196,8 @@ def extract_audit_packet(job, ledger, audit_dir=None):
                         allow.append((path,f'核账使用的 {key}',proof.is_file()))
         except (OSError,ValueError) as exc:
             skipped.append(dict(name='account_evidence.json',reason=safe_text(exc)))
-    for path in (SKILLS/'quant-overfit-gate/SKILL.md', SKILLS/'quant-overfit-audit/references/rules-core.md',
+    rules_core = (SKILLS/'quant-overfit-audit/references/rules-core.md').resolve()
+    for path in (SKILLS/'quant-overfit-gate/SKILL.md', rules_core,
                  SKILLS/'bayesian-quant-thinking/SKILL.md'):
         allow.append((path,path.parent.name+'/'+path.name,True))
     extras = 0
@@ -1125,6 +1209,12 @@ def extract_audit_packet(job, ledger, audit_dir=None):
             path = inside(book,name)
         except ValueError:
             skipped.append(dict(name=name,reason='文件缺失或超出目录'))
+            continue
+        if compact and path.stat().st_size>20_000:
+            skipped.append(dict(name=name,reason='试点轻量投影，保留关键输入与证据缺项'))
+            continue
+        if blind and any(part.lower() in ('design', 'dual-design', 'dual-audit', 'audits')
+                         for part in path.relative_to(book.resolve()).parts):
             continue
         if any(s in path.name.lower() for s in
                ('decision','replay.md','v1_result','v1_diagnostic','report','secret','token','credential')):
@@ -1142,6 +1232,7 @@ def extract_audit_packet(job, ledger, audit_dir=None):
     parts = [AUDIT]
     receipt = []
     total = 0
+    wire_bytes = len(AUDIT.encode('utf-8'))
     seen = set()
     for path, name, required in sorted(allow,key=lambda item: not item[2]):
         path = path.resolve()
@@ -1181,6 +1272,26 @@ def extract_audit_packet(job, ledger, audit_dir=None):
             body = None
         else:
             body = path.read_text(encoding='utf-8-sig')
+        if compact and path == job/'source.txt' and len(body.encode('utf-8'))>30_000:
+            # Retain only whole, citable pages and advertise the resulting coverage.
+            pages = re.split(r'(?m)(?=^--- PDF 第 \d+ 页 ---)',body)
+            priority = audit_options.get('prioritize_pages',[])
+            if priority:
+                indexed = {int(match[1]):page for page in pages
+                           if (match := re.match(r'^--- PDF 第 (\d+) 页 ---',page))}
+                if any(type(number) is not int or number not in indexed for number in priority):
+                    raise ValueError('补充原文证据页码越界')
+                pages = [indexed[number] for number in dict.fromkeys(priority)]
+            excerpt = []
+            size_bytes = 0
+            for page in pages:
+                page_bytes = len(page.encode('utf-8'))
+                if size_bytes + page_bytes > 30_000:
+                    break
+                excerpt.append(page)
+                size_bytes += page_bytes
+            body = ''.join(excerpt)
+            skipped.append(dict(name='source.txt 后续页',reason='轻量试点只纳入所列原文页'))
         if table is None and path.suffix.lower()=='.csv':
             table = pd.read_csv(path,dtype={'asset':str,'code':str,'symbol':str,'ts_code':str})
         if body and re.search(r'(?im)^\s*(TUSHARE_TOKEN|SMTP_PASSWORD|OPENAI_API_KEY)\s*=', body):
@@ -1188,14 +1299,28 @@ def extract_audit_packet(job, ledger, audit_dir=None):
         if table is not None and any(re.search(r'(?i)(token|password|secret|credential|api_key)',str(col))
                                      for col in table.columns):
             raise ValueError('审计表含需移除的敏感字段')
-        view = 'verbatim'
+        view = 'page_excerpt' if compact and path == job/'source.txt' else 'verbatim'
         coverage = {}
         if table is not None:
+            if compact:
+                body = None
             body, view, coverage = render_table(table,body,artifact_hash,ledger_date)
             if date_axis:
                 body = f'{date_axis} 本节仅展示所列字段，文件指纹对应封存原表。\n{body}'
                 coverage['ledger_date_axis'] = dict(source='index' if uses_index else 'column',field=ledger_date)
         else:
+            is_main_replay = path == book/'replay.py'
+            preserve = (path == rules_core or (is_main_replay and len(body.encode('utf-8')) <= 35_000)
+                        or path.resolve().is_relative_to(job.resolve())
+                        and path.relative_to(job).as_posix() in audit_options.get('files',{}))
+            if compact and not preserve and path != job/'source.txt' and len(body.encode('utf-8'))>9000:
+                prefix, last_newline, _ = body.encode('utf-8')[:9000].decode('utf-8',errors='ignore').rpartition('\n')
+                if last_newline:
+                    body = prefix + '\n'
+                else:
+                    body = ''
+                view = 'head_excerpt'
+                skipped.append(dict(name=name,reason='轻量试点仅包含证据首段，引用范围见清单'))
             coverage['lines'] = len(body.splitlines())
             if path==job/'source.txt':
                 coverage['pages'] = [int(page) for page,content in re.findall(
@@ -1207,12 +1332,14 @@ def extract_audit_packet(job, ledger, audit_dir=None):
                     coverage['fields'] = list(obj) if isinstance(obj,dict) else []
                 except ValueError:
                     pass
-        if total+len(body)>620_000:
+        item_bytes = len(body.encode('utf-8'))+200
+        if total+len(body)>620_000 or compact and wire_bytes+item_bytes>148_000:
             if not required:
                 skipped.append(dict(name=name,reason='超出审计包文本容量'))
                 continue
             raise ValueError('独审证据总量超过当前只读材料包容量')
         total += len(body)
+        wire_bytes += item_bytes
         resolved = path.resolve()
         ref = resolved.relative_to(job.resolve()).as_posix() if resolved.is_relative_to(job.resolve()) else name
         parts.append(f'\n--- {name} （文件 {ref}） ---\n{body}\n--- 结束 ---\n')
@@ -1310,6 +1437,20 @@ def notification_status(row):
 
 
 def relay(record, result, protocol, job, verdict='初审通过'):
+    if DUAL_PILOT:
+        output = job/'dual-audit'
+        if not (output/'facts.json').is_file():
+            return 'PILOT_NO_LIVE_MAIL'
+        facts = read_json(output/'facts.json')
+        if facts['status'] == 'audit_hold':
+            return 'PILOT_AUDIT_HOLD'
+        health = output/'health-results.json'
+        try:
+            dual_pilot.compose_after_retry(output, facts, read_json(health) if health.is_file() else None)
+        except dual_pilot.Pending as exc:
+            save_json(output/'notification_pending.json', dict(reason=str(exc)))
+            return 'PILOT_NOTIFICATION_PENDING'
+        return 'PILOT_OFFLINE_OUTBOX'
     report = (job/'audit.md').read_text(encoding='utf-8')
     key = sha256(f"{record['id']}\0{protocol['strategy_version']}".encode('utf-8')).hexdigest()
     identity = sha256(json.dumps([key,job.resolve().as_posix(),verdict,digest(job/'audit.md')]).encode()).hexdigest()
@@ -1373,6 +1514,8 @@ def send_notification(path):
 
 
 def recover_notifications(db):
+    if DUAL_PILOT:
+        return
     with MAIL_LOCK:
         for path in (RUNTIME/'mail_outbox').glob('*.json'):
             try:
@@ -1832,14 +1975,48 @@ def staged_freeze(job, source_id, expected=None):
 
 def staged_research(db, row, job, source_id, phase, context, replay_context, feedback):
     freeze = job/'freeze_receipt.json'
+    approval = ''
+    if DUAL_PILOT:
+        market_requirements = ('\n因关键行情字段缺口返回 data_pending 或 history_short 时，先在当前候选保存 '
+                               'market_data_requirement.json，字段为 field、date（YYYYMMDD）、symbols（证券代码数组）。'
+                               '开盘集合竞价成交价使用 opening_auction_price。已有 market_data_sources.json 时读取并跟进可用回执。'
+                               '按 QMT 8002、Tushare、FtShare 顺序确认所需字段、时点与覆盖，单源失败不能判定不可用。')
+        context += market_requirements
+        replay_context += market_requirements
+        reference_path = job/'reproduction_reference.json'
+        reference = ''
+        if reference_path.is_file():
+            data = read_json(reference_path)
+            if data['source_sha256'] != row['sha']:
+                raise ResearchHandoffError('复现实测的已有证据与原件指纹不一致')
+            reference = ('\n本次是指定同版本重放试点，不重新选择参数或分支。下文是原页核对后固定的复现口径、'
+                         '同版市场文件和独立小样本输入。请以此范围完成。不得推断之前的评分。\n'
+                         + json.dumps(data,ensure_ascii=False))
+        try:
+            design, design_sha, implementation_checks = dual_pilot.prepare_design(
+                job, (job/'source.txt').read_text(encoding='utf-8')+reference)
+        except dual_pilot.Pending as exc:
+            raise ResearchHandoffError(str(exc)) from exc
+        approval = ('\n已批准的 Gemini 方案指纹 ' + design_sha +
+                    '。将下面 rule_contract、source_kind 和两个 planned 日期原样写入 protocol.json。'
+                    '缺支撑数据时如实停下。完成冻结前不得施工。\n' + json.dumps(design, ensure_ascii=False)+reference)
+        if implementation_checks:
+            replay_context += ('\n方案评审留下的实施验证项。按已冻结规则，在现有小样本、数据覆盖或核账环节核实。'
+                               '保留所用证据。如果发现正式回放缺必要输入，按既有数据门禁处理。\n'
+                               + json.dumps(implementation_checks, ensure_ascii=False))
     if not freeze.is_file():
-        plan = model_run(job,f'{phase}_plan',RESEARCH_RULES+context+feedback+STAGED_PLAN,
+        plan = model_run(job,f'{phase}_plan',RESEARCH_RULES+context+feedback+STAGED_PLAN+approval,
                          RESEARCH_MODEL,stage='plan',proof=row['sha'])
         if has_scoring_artifacts(job,require_handoff=False):
             raise ResearchHandoffError('规则设计阶段意外生成了主账本，需复核事前冻结及执行记录')
         if plan['status']!='frozen':
             return plan
     binding = staged_freeze(job,source_id)
+    if DUAL_PILOT:
+        try:
+            dual_pilot.match_protocol(job, design)
+        except dual_pilot.Pending as exc:
+            raise ResearchHandoffError(str(exc)) from exc
     # The initial implementation phase has a stable name even when a scope
     # or coverage review made the first valid freeze.
     name = 'research_implementation'
@@ -1847,10 +2024,13 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
                                           and (job/f'{name}_decision.json').is_file()):
         name = f'{phase}_implementation'
     advance = feedback if name!='research_implementation' else ''
-    update(db,row['sha'],status='replay',detail='已冻结，同一会话用 Medium 实现及核对小样本',candidate=source_id)
+    update(db,row['sha'],status='replay',detail=f'已冻结，同一会话用 {IMPLEMENTATION_EFFORT} 实现及核对小样本',candidate=source_id)
     summarize(db)
     emit(f'replay {row["title"]} 冻结方案已交给同会话实现')
-    result = model_run(job,name,REPLAY_SETUP+REPLAY_EVIDENCE+replay_context+advance+STAGED_IMPLEMENTATION,
+    reuse = ('\n本试点可直接使用 reproduction_reference.json 列明的已核市场输入与独立小样本。'
+             '保留其原有指纹。重新编写回放入口，不复制历史回放代码或账本。'
+             '同版复用仅适用于所列数据与小样本，不是既有成绩接续。') if DUAL_PILOT and reference else ''
+    result = model_run(job,name,REPLAY_SETUP+REPLAY_EVIDENCE+replay_context+advance+STAGED_IMPLEMENTATION+reuse,
                        RESEARCH_MODEL,stage='implement',proof=binding)
     staged_freeze(job,source_id,binding)
     if result['status']=='replay_ready':
@@ -1914,9 +2094,16 @@ def research_result(db, row, job, origin):
     if alternative_path.is_file() and row['status']=='forecast_alternative':
         return read_json(alternative_path),False
     retry = job/'data_retry_request.json'
-    forecast, probe = ({},None) if route else forecast_start(job)
+    multi_source = DUAL_PILOT and (job/'market_data_requirement.json').is_file()
+    market_receipt = job/'market_data_sources.json'
+    market_recovery = read_json(market_receipt) if multi_source and market_receipt.is_file() else {}
+    if (market_recovery.get('status') != 'covered' or not multi_source
+            or market_recovery.get('request') != read_json(job/'market_data_requirement.json')):
+        market_recovery = {}
+    forecast, probe = ({},None) if route or multi_source else forecast_start(job)
     alternative = forecast.get('action')=='alternative'
-    if route is None and probe is None and not alternative and retry.is_file() and not has_scoring_artifacts(job):
+    if (route is None and probe is None and not multi_source and not alternative
+            and retry.is_file() and not has_scoring_artifacts(job)):
         probe = replay_data_request(job)
     if probe is not None and probe['status']!='recovered':
         return probe,False
@@ -1964,6 +2151,11 @@ def research_result(db, row, job, origin):
         out = turn(route['phase'],route['feedback'])
         if route['phase']=='research' and not has_scoring_artifacts(job):
             out = reconstruct_before_stop(job,out,turn)
+    elif market_recovery:
+        request_id = dual_pilot.token(market_recovery['request'])[:20]
+        out = turn(f'data_retry_market_{request_id}',
+                   '\n三源程序已找到所需数据。读取 market_data_sources.json 的来源、回执及覆盖证明，'
+                   '在同一研究会话下继续核对并冻结。')
     elif alternative:
         branch_ids = ', '.join(forecast['branch_ids'])
         feedback = (f'\n券商预测接口仍缺该主方案所需的数据。先按原页检查独立候选 {branch_ids}，'
@@ -1991,6 +2183,18 @@ def research_result(db, row, job, origin):
             out = reconstruct_before_stop(job,out,turn)
     if has_scoring_artifacts(job):
         return out,False
+    if DUAL_PILOT and out['status'] in ('data_pending','history_short','evidence_missing'):
+        import source_grounding
+        market_request = job/'market_data_requirement.json'
+        if market_request.is_file() and read_json(market_request).get('field') == 'opening_auction_price':
+            policy = source_grounding.execution_policy(job,PILOT_DATA)['opening_auction_price']
+            if not policy['blocking_allowed'] and not (job/'grounded_execution_review_decision.json').is_file():
+                out = turn('grounded_execution_review',
+                           '\n程序已经核对原文。没有可核证的组合竞价成交价要求或用户授权。'
+                           '撤掉自行增加的竞价门槛，按已批准的成交口径继续。'
+                           '若仍缺其他真实必要字段，更新 market_data_requirement.json 及证据。')
+                if has_scoring_artifacts(job):
+                    return out,False
     remaining = remaining_branch_review(job,out['status'])
     if remaining:
         feedback = ('\n'+remaining+' 核对独立分支对应的原页、机制和日线数据。优先采用原主方案。'
@@ -2216,6 +2420,31 @@ def process(db, row):
     outcome, reason = out['status'], out['reason']
     freeze_receipt = job/'freeze_receipt.json'
     has_book = has_scoring_artifacts(job)
+    if DUAL_PILOT and outcome in ('data_pending','history_short') and not has_book:
+        import market_data_sources
+        if (job/market_data_sources.REQUEST).is_file():
+            old_path = job/market_data_sources.RECEIPT
+            try:
+                old_check = read_json(old_path) if old_path.is_file() else {}
+                checked = market_data_sources.check(job,sys.modules[__name__],enforce_source=True)
+            except (OSError,ValueError,TypeError,KeyError) as exc:
+                reason = f'三源请求待核（{type(exc).__name__}）。{reason}'
+                checked = old_check = {}
+            if checked.get('status') == 'covered' and (
+                    old_check.get('status') != 'covered' or old_check.get('request') != checked['request']):
+                state('data_retry','三源查得必需数据，待研究会话核对回执并续跑',candidate=origin['id'],retry_after=time.time())
+                return
+            if checked.get('status') == 'not_applicable':
+                state('handoff_pending','执行约定需修正：目前的竞价要求没有原文执行证据或独立批准，不能列为缺数',candidate=origin['id'])
+                return
+            if checked.get('status') == 'unavailable':
+                reason = f'QMT、Tushare、FtShare 当前接入均未能提供所需字段，见 {market_data_sources.RECEIPT}。{reason}'
+            else:
+                reason = f'三源取数待核，见 {market_data_sources.RECEIPT}。{reason}'
+                outcome = 'data_pending'
+        else:
+            outcome = 'data_pending'
+            reason = f'三源未完成核验，等候字段、日期和标的清单。{reason}'
     if outcome=='scope_excluded' and not has_book:
         state('scope_pending',reason,candidate=origin['id'])
         return
@@ -2263,12 +2492,16 @@ def process(db, row):
     replay_report = report if report.is_file() else proof
     submission = job/'official_submission.json'
     revision = None
+    verified_resume_score = None
     blocking_stage = 'screen' if result_path.is_file() else 'data'
     try:
         if result_path.is_file():
             manifest = read_json(inside(job,submission.name))
             ledger = inside(job,manifest['ledger_path'])
-            assert_scored_book(job,submission,ledger,read_json(result_path))
+            existing_score = read_json(result_path)
+            assert_scored_book(job,submission,ledger,existing_score)
+            if DUAL_PILOT and row['status']=='web_wait':
+                verified_resume_score = existing_score
         else:
             book,revision = select_scoring_book(job,protocol)
             if book==job/managed_replay.BOOK:
@@ -2302,8 +2535,11 @@ def process(db, row):
             state('handoff_pending',detail,candidate=identifier)
         return
     checkpoint(identifier,run_id,'data','pass','逐日账本与冻结范围已核对',ledger)
-    state('benchmark','核验正式账本并运行 V1',candidate=identifier)
-    v1 = evaluate_verified(job,submission,result_path)
+    if verified_resume_score is None:
+        state('benchmark','核验正式账本并运行 V1',candidate=identifier)
+        v1 = evaluate_verified(job,submission,result_path)
+    else:
+        v1 = verified_resume_score
     grade = v1['screening_status']
     scores = dict(v1=grade, net_cagr=v1['cagr'],mdd=v1['mdd'])
     if grade=='FAIL':
@@ -2378,6 +2614,24 @@ def simulation_from_evidence(job,ledger,v1,audit_dir,audit,artifacts):
 
 
 def run_independent_audit(job, submission, ledger, v1, audit_dir):
+    if DUAL_PILOT:
+        output = audit_dir/'dual-audit'
+        try:
+            facts = dual_pilot.dual_audit(job, submission, ledger, v1, output, compact=True)
+        except dual_pilot.Pending as exc:
+            reason = safe_text(exc)
+            save_json(audit_dir/'audit_uncertain.json', dict(status='audit_uncertain', reason=reason))
+            path = audit_dir/'audit.md'
+            atomic_text(path, '# 双模型试点独审待恢复\n\n' + reason)
+            return 'audit_uncertain', reason, path, None, '双审待恢复'
+        path = audit_dir/'audit.md'
+        atomic_text(path, f'# 双模型试点结论\n\n{facts["status"]}\n\n{facts["codex_summary"]}')
+        if facts['status'] == 'passed':
+            try:
+                dual_pilot.healthcheck(job, ledger, v1, facts, output)
+            except dual_pilot.Pending as exc:
+                save_json(output/'health_pending.json', dict(reason=str(exc)))
+        return facts['status'], facts['status'], path, output/'facts.json', facts['status']
     grade = v1['screening_status']
     try:
         assert_scored_book(job,submission,ledger,v1)
@@ -2598,7 +2852,10 @@ def process_candidate(row, source_only):
             emit(f'候选内存不足 {row["title"]}')
             return 'memory_pressure'
         except Exception as exc:
-            record_worker_error(db,row['sha'],exc)
+            if DUAL_PILOT and isinstance(exc,dual_pilot.BrowserWait):
+                update(db,row['sha'],status='web_wait',detail=safe_text(exc),retry_after=time.time()+20)
+            else:
+                record_worker_error(db,row['sha'],exc)
             summarize(db)
     return True
 
@@ -2624,13 +2881,18 @@ def memory_worker_limit(workers, current, available):
 
 def run(watch, source_only=False, workers=None, priority_sha=None):
     workers = workers if workers is not None else (1 if source_only else DEFAULT_WORKERS)
+    if DUAL_PILOT and not source_only and dual_pilot.gemini_provider()=='web':
+        os.environ['QUANT_PILOT_DEFER_BROWSER'] = '1'
     stop = RUNTIME/'STOP'
     with exclusive(), closing(open_queue()) as db, ThreadPoolExecutor(max_workers=workers) as pool:
         watcher = InboxWatcher() if watch else None
         try:
             emit(f'Windows 后台处理已启动，最多并行 {workers} 份，PID {os.getpid()}')
-            emit(f'模型配置：规则设计 {RESEARCH_MODEL}/{RESEARCH_EFFORT}，同会话实现 {IMPLEMENTATION_EFFORT}，'
-                 f'独立审计 {AUDIT_MODEL}/{AUDIT_EFFORT}')
+            plan_model = dual_pilot.gemini_model() if DUAL_PILOT else f'{RESEARCH_MODEL}/{RESEARCH_EFFORT}'
+            audit_models = f'{AUDIT_MODEL}/{AUDIT_EFFORT}'
+            if DUAL_PILOT:
+                audit_models += f' + {dual_pilot.gemini_model()}'
+            emit(f'模型配置：规则设计 {plan_model}，同会话实现 {IMPLEMENTATION_EFFORT}，独立审计 {audit_models}')
             if not source_only:
                 emit(f'独立审计上下文：{AUDIT_CONTEXT_WINDOW:,} tokens')
                 emit('已启用正式长回放前的小样本核验')
@@ -2646,7 +2908,7 @@ def run(watch, source_only=False, workers=None, priority_sha=None):
             probe_started = 0.0
             next_scan = 0.0
             next_mail_scan = 0.0
-            target_states = QUEUE_IDLE if source_only else END_STATES
+            target_states = QUEUE_IDLE if source_only else (*END_STATES,'awaiting_web_channel')
             placeholders = ','.join('?' for _ in target_states)
             while not stop.exists():
                 if not source_only and time.monotonic()>=next_mail_scan:
@@ -2655,6 +2917,7 @@ def run(watch, source_only=False, workers=None, priority_sha=None):
                 for sha, future in list(active.items()):
                     if future.done():
                         del active[sha]
+                        next_scan = 0.0
                         try:
                             result = future.result()
                         except Exception as exc:
@@ -2683,12 +2946,12 @@ def run(watch, source_only=False, workers=None, priority_sha=None):
                     last_limit = limit
                 if len(active)<limit:
                     if time.monotonic()>=next_scan:
-                        scan(db)
+                        scan(db,allocate_web=not source_only,active=active)
                         summarize(db)
                         next_scan = time.monotonic()+20
                     excluded = tuple(scope_exclusions())
                     scope_clause = f'and sha not in ({",".join("?" for _ in excluded)}) ' if excluded else ''
-                    source_clause = "and status in ('queued','prepare') and v1 is null " if source_only else ''
+                    source_clause = "and status in ('queued','prepare','awaiting_web_channel') and v1 is null " if source_only else ''
                     rows = db.execute(f'select * from queue where status not in ({placeholders}) {scope_clause}{source_clause}'
                                       'and retry_after <= ? order by case when sha=? then 0 else 1 end, arrived,sha limit ?',
                                       (*target_states,*excluded,time.time(),priority_sha,workers)).fetchall()
@@ -2705,6 +2968,9 @@ def run(watch, source_only=False, workers=None, priority_sha=None):
                 elif watcher is not None:
                     watcher.wait()
                     next_scan = 0.0
+                elif not source_only and db.execute(
+                        "SELECT 1 FROM queue WHERE status='web_wait'").fetchone() is not None:
+                    time.sleep(2)
                 else:
                     return
         finally:
@@ -2733,8 +2999,10 @@ def main():
         parser.error('resume 需要完整的 --sha')
     if args.cash_evidence and args.mode!='reaudit':
         parser.error('--cash-evidence 只用于 reaudit')
-    for folder in (RUNTIME,JOBS,INBOX,ARCHIVE):
+    for folder in (RUNTIME,JOBS,INBOX,ARCHIVE,SUMMARY):
         folder.mkdir(parents=True,exist_ok=True)
+    if DUAL_PILOT and not DB_PATH.is_file():
+        catalog('init')
     if args.mode.startswith(('watch','drain')):
         run(args.mode.startswith('watch'),args.mode.endswith('-source'),args.workers,args.priority_sha)
     elif args.mode in ('resume','retest'):

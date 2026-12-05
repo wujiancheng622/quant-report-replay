@@ -17,6 +17,15 @@ FAIL_STATES = {'v1_fail','v1_fail_review'}
 
 def check_audit(job, row, score, counters, reviews):
     work = runner.current_audit_directory(job)
+    output = work / 'dual-audit'
+    if (output/'facts.json').is_file():
+        import dual_pilot
+        facts = runner.read_json(output/'facts.json')
+        _, ledger, _ = dual_pilot.historical_inputs(job)
+        if dual_pilot.verify_facts(job,ledger,score,output,facts)['status'] != row['status']:
+            raise ValueError('双审准入与队列状态不符')
+        counters['dual_audits_rechecked'] += 1
+        return
     report = runner.inside(work,'audit.md')
     if not report.stat().st_size:
         raise ValueError('独审报告为空')

@@ -7,13 +7,15 @@ from hashlib import sha256
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import re
 
 from v1_handoff import TEMPORARY_DATA, digest, inside, read_json, save_json
 
 
-CLIENT = Path(__file__).resolve().parents[1] / 'ah_premium_20261106' / 'data_access.py'
+CLIENT = Path(os.environ.get('QUANT_TUSHARE_CLIENT') or
+              Path(__file__).resolve().parents[1] / 'ah_premium_20261106' / 'data_access.py')
 CHINA_TIME = timezone(timedelta(hours=8))
 
 

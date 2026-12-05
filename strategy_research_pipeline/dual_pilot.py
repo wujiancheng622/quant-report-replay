@@ -1,0 +1,985 @@
+"""Opt-in dual-model research trial. The production runner retains its existing path."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import uuid
+
+import simulation_gate
+import gemini_web
+import source_grounding
+from v1_handoff import RULE_FIELDS, atomic_text, digest, read_json, save_json
+
+
+CODEX = 'gpt-6.2-sol'
+NEON = 'gemini-4-neon-high'
+GEMINI_MODELS = {NEON, 'gemini-4-hydrogen-high'}
+
+
+def gemini_model():
+    if gemini_provider() == 'web':
+        return gemini_web.MODEL
+    configured = os.environ.get('QUANT_PILOT_GEMINI_MODEL', NEON)
+    if configured not in GEMINI_MODELS:
+        raise Pending('指定 Gemini 试点模型不在允许列表，未派发')
+    return configured
+
+
+def gemini_provider():
+    provider = os.environ.get('QUANT_PILOT_GEMINI_PROVIDER', 'local')
+    if provider not in {'local', 'web'}:
+        raise Pending('Gemini 执行方式必须为 local 或 web')
+    return provider
+AGY = os.environ.get('QUANT_AGY_WSL_PATH','/home/wjc/.local/quant-dual-cli/agy')
+TRANSPORT = 'binary-wsl-v1'
+PROFILE = {
+    'id': 'dual-pilot-v1',
+    'metrics': {
+        'cagr_floor': ['net_cagr', '>=', 0.08], 'cagr_target': ['net_cagr', '>=', 0.12],
+        'drawdown_budget': ['full_mdd', '<=', 0.20], 'drawdown_target': ['full_mdd', '<=', 0.12],
+    },
+}
+SKILL_NAMES = ('quant-overfit-gate', 'quant-strategy-healthcheck')
+BLOCKING_BASES = {
+    'information_unavailable_at_trade': 'timing',
+    'required_data_unavailable': 'data',
+    'history_under_six_years': 'data',
+    'rule_not_executable': 'ambiguity',
+    'outside_daily_scope': 'scope',
+}
+ADVISORY_BASES = {'implementation_check', 'caveat'}
+HEALTH_ITEMS = tuple(range(1, 17))
+STRING = {'type': 'string'}
+ROOT = Path(__file__).resolve().parent
+
+
+class Pending(RuntimeError):
+    """No accepted receipt for this stage yet."""
+
+
+class BrowserWait(RuntimeError):
+    """Yield the worker until the existing browser dispatch can resume."""
+
+
+def obj(**parts):
+    return dict(type='object', properties=parts, required=list(parts), additionalProperties=False)
+
+
+def array(items):
+    return dict(type='array', items=items)
+
+
+def token(value):
+    return sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def read_expected(path, expected):
+    if not path.is_file() or digest(path) != expected:
+        raise Pending(f'指纹不符：{path.name}')
+    return read_json(path)
+
+
+def runner():
+    if 'runner' not in sys.modules and Path(getattr(sys.modules['__main__'], '__file__', '')).name == 'runner.py':
+        return sys.modules['__main__']
+    import runner as implementation
+    return implementation
+
+
+def pilot_path():
+    configured = os.environ.get('QUANT_DUAL_ROOT')
+    if not configured:
+        raise Pending('请显式提供独立的 QUANT_DUAL_ROOT')
+    path = Path(configured).resolve()
+    if (not (path / 'isolation.json').is_file()
+            or read_json(path / 'isolation.json') != {'purpose': 'dual-model-test', 'checkout': str(ROOT)}):
+        raise Pending('需要当前独立检出的试点标识')
+    return path
+
+
+@contextmanager
+def lease(path):
+    import msvcrt
+    with path.open('a+b') as stream:
+        stream.seek(0)
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise Pending('相同派发仍在执行') from exc
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def skill_view(work, skills):
+    """Pin the source files used by this attempt and make them discoverable in-role."""
+    base = work / '.agents' / 'skills'
+    if os.name == 'nt':
+        # Keep Win32 path handling local to this copy. WSL still sees the normal work path.
+        absolute = str(base.absolute())
+        if not absolute.startswith('\\\\?\\'):
+            base = Path('\\\\?\\UNC\\' + absolute[2:] if absolute.startswith('\\\\') else '\\\\?\\' + absolute)
+    files = {}
+    for name in skills:
+        source = runner().SKILLS / name
+        for path in sorted(source.rglob('*')):
+            if not path.is_file() or path.suffix not in ('.md', '.py', '.json'):
+                continue
+            relative = path.relative_to(source)
+            dest = base / name / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, dest)
+            files[str(Path(name) / relative)] = digest(dest)
+        if not (base / name / 'SKILL.md').is_file():
+            raise Pending(f'技能缺失：{name}')
+    return files
+
+
+def split_jsonl(raw):
+    result = []
+    for line in raw.splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            result.append(value)
+    return result
+
+
+def decode(provider, rc, stdout, stderr, required_files=()):
+    if rc or not all(path.is_file() for path in required_files):
+        raise Pending('进程失败或缺少约定产物')
+    if provider == 'gemini':
+        try:
+            events = [e['result'] for e in split_jsonl(stdout) if e.get('event') == 'result']
+            if len(events) != 1:
+                raise ValueError('缺唯一结果事件')
+            response = events[0]
+            payload = response['structured_output']
+            session = response['conversation_id']
+            if response['status'] != 'SUCCESS':
+                raise ValueError('非成功终态')
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise Pending('Gemini 缺有效终态或结构化输出') from exc
+    else:
+        events = split_jsonl(stdout)
+        sessions = [e.get('thread_id') for e in events if e.get('type') == 'thread.started']
+        finals = [e for e in events if e.get('type') == 'turn.completed']
+        messages = [e['item'].get('text') for e in events if e.get('type') == 'item.completed'
+                    and isinstance(e.get('item'), dict) and e['item'].get('type') == 'agent_message']
+        if len(sessions) != 1 or len(finals) != 1 or not messages or any(
+                e.get('type') in ('turn.failed', 'error') for e in events):
+            raise Pending('Codex 缺有效会话、完成事件或答案')
+        session = sessions[0]
+        try:
+            payload = json.loads(messages[-1])
+        except (TypeError, ValueError) as exc:
+            raise Pending('Codex 答案不是结构化 JSON') from exc
+    if not isinstance(session, str) or not session or not isinstance(payload, dict):
+        raise Pending('输出缺会话身份或有效对象')
+    if re.search(r'authentication required|soft.denied|requires approval|approval required|auto-denied', stderr, re.I):
+        raise Pending('工具权限或登录未就绪')
+    return session, payload
+
+
+def conforms(value, schema):
+    kinds = schema.get('type')
+    if isinstance(kinds, list):
+        return any(conforms(value, {**schema, 'type': kind}) for kind in kinds)
+    actual = {'object': type(value) is dict, 'array': type(value) is list, 'string': type(value) is str,
+              'boolean': type(value) is bool, 'integer': type(value) is int,
+              'number': type(value) in (float, int), 'null': value is None}
+    if kinds and not actual.get(kinds, False):
+        return False
+    if 'enum' in schema and value not in schema['enum']:
+        return False
+    if kinds == 'array':
+        return all(conforms(item, schema['items']) for item in value)
+    if kinds == 'object':
+        props = schema.get('properties', {})
+        return (set(schema.get('required', ())) <= value.keys()
+                and (schema.get('additionalProperties', True) or value.keys() <= props.keys())
+                and all(conforms(item, props[key]) for key, item in value.items() if key in props))
+    return True
+
+
+def native_command(provider, effort, work, deadline, allow_write, extras=()):
+    """Start with an empty mount namespace. Expose only runtime/auth and this attempt."""
+    r = runner()
+    local = r.wsl_path(work)
+    args = ['/usr/bin/timeout', '-k', '8s', f'{deadline}s', '/usr/bin/bwrap',
+            '--unshare-pid', '--die-with-parent', '--new-session', '--proc', '/proc', '--dev', '/dev',
+            '--tmpfs', '/tmp', '--dir', '/home/wjc', '--clearenv', '--setenv', 'HOME', '/home/wjc',
+            '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'LANG', 'C.UTF-8',
+            '--setenv', 'DBUS_SESSION_BUS_ADDRESS', 'unix:path=/run/user/1000/bus']
+    for path in ('/usr', '/bin', '/lib', '/lib64', '/etc'):
+        args += ['--ro-bind-try', path, path]
+    args += ['--ro-bind-try', '/mnt/wsl/resolv.conf', '/mnt/wsl/resolv.conf']
+    args += ['--ro-bind', local, '/work', '--chdir', '/work']
+    if allow_write:
+        args += ['--bind', f'{local}/design/demo', '/work/design/demo']
+    for host, guest in extras:
+        args += ['--ro-bind', host, guest]
+    if provider == 'gemini':
+        args += ['--tmpfs', '/home/wjc/.gemini', '--dir', '/home/wjc/.gemini/antigravity-cli']
+        for path in ('/home/wjc/.gemini/antigravity-cli/antigravity-oauth-token',
+                     '/home/wjc/.local/share/keyrings', '/run/user/1000/bus'):
+            args += ['--ro-bind-try', path, path]
+        args += ['--ro-bind', AGY, '/agy', '--', '/agy', '--model', gemini_model(),
+                 '--input-format', 'stream-json', '--output-format', 'stream-json',
+                 '--json-schema', '/work/schema.json', '--mode', 'auto' if allow_write else 'plan',
+                 '--print-timeout', f'{deadline-10}s']
+    else:
+        runtime = '/home/wjc/.codex/packages/standalone/current/bin'
+        args += ['--ro-bind', r.WSL_CODEX, '/codex',
+                 '--ro-bind-try', f'{runtime}/codex-code-mode-host', '/codex-code-mode-host',
+                 '--ro-bind-try', f'{runtime}/codex-exec-server', '/codex-exec-server',
+                 '--dir', '/home/wjc/.codex',
+                 '--ro-bind-try', '/home/wjc/.codex/auth.json', '/home/wjc/.codex/auth.json',
+                 '--', '/codex', 'exec', '--ephemeral', '--ignore-user-config', '--skip-git-repo-check',
+                 '--disable', 'apps', '--disable', 'memories',
+                 '--disable', 'plugins', '-c', 'mcp_servers={}', '-c', 'web_search="disabled"',
+                 '-c', 'approval_policy="never"', '--sandbox', 'workspace-write' if allow_write else 'read-only',
+                 '-m', CODEX, '-c', f'model_reasoning_effort="{effort}"',
+                 '--output-schema', '/work/schema.json', '--json']
+        if not allow_write:
+            args += ['--disable', 'shell_tool']
+        else:
+            args += ['-C', '/work/design/demo']
+        args += ['-']
+    return r.wsl_command(work, *args)
+
+
+def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='high',
+             skills=(), allow_write=False, deadline=900, check_files=(), expected_findings=()):
+    if provider == 'codex' and effort == 'max':
+        configured = os.environ.get('QUANT_PILOT_AUDIT_TIMEOUT_SECONDS')
+        if configured is not None:
+            if not configured.isascii() or not configured.isdecimal() or not 60 <= int(configured) <= 3600:
+                raise Pending('Codex Max 超时配置应为 60–3600 秒')
+            deadline = int(configured)
+    challenge = None
+    if phase == 'r1' and provider == 'gemini':
+        instruction = ('本回合不调用工具。规则正文和取材已完整投影在下文，任何文件或脚本名称只是证据标签。'
+                       '缺依据请标 unverified 并写明缺因，仍须按合同输出 22 项。\n' + instruction)
+    if phase == 'r1':
+        challenge = token(['evidence-tail', binding])[:20]
+        schema = obj(**schema['properties'], evidence_tail=STRING)
+        instruction = ('请在最终结果的 evidence_tail 字段抄写本文末尾的证据结束码。'
+                       '若末尾不可见，标明证据不全，勿自行编造。\n' + instruction
+                       + f'\n证据结束码：{challenge}\n')
+        if provider == 'gemini' and len(instruction.encode('utf-8'))>160_000:
+            raise Pending('证据超过实测的无截断传输预算，需使用清单化分段或试点轻量投影')
+    model = gemini_model() if provider == 'gemini' else CODEX
+    is_web = provider == 'gemini' and model == gemini_web.MODEL
+    transport = gemini_web.TRANSPORT if is_web else TRANSPORT
+    if is_web:
+        effort = None
+        try:
+            route = gemini_web.route(parent, phase)
+        except (gemini_web.WebPending, KeyError, OSError, ValueError) as exc:
+            raise Pending(f'网页工作通道未就绪：{exc}') from exc
+    sig_fields = [transport, phase, provider, model, effort, instruction, schema, binding, list(skills)]
+    if is_web:
+        sig_fields.append(route)
+    signature = token(sig_fields)
+    root = parent / f'{phase}-{provider}-{signature[:20]}'
+    if is_web and os.environ.get('QUANT_PILOT_NO_NEW_WEB_DISPATCH')=='1' and not (root/'receipt.json').is_file():
+        raise Pending('本次仅续接评审，缺少同版 Neon 回执，禁止新派发')
+    root.mkdir(parents=True, exist_ok=True)
+    with lease(root / 'dispatch.lock'):
+        receipt_path = root / 'receipt.json'
+        if receipt_path.is_file():
+            receipt = read_json(receipt_path)
+            if receipt.get('request_sha256') != signature or not re.fullmatch(r'[a-f0-9]{16}', receipt.get('attempt', '')):
+                raise Pending('旧派发身份不匹配')
+            attempt = root / receipt['attempt']
+            result = read_expected(attempt / 'answer.json', receipt['answer_sha256'])
+            if (receipt.get('transport') != transport
+                    or digest(attempt/'wire.bin') != receipt.get('wire_sha256')
+                    or digest(attempt/'stdout.txt') != receipt.get('output_sha256') or not conforms(result, schema)):
+                raise Pending('已提交回执的原始终态或合同不匹配')
+            if is_web and route[1]==gemini_web.BROWSER_FRESH:
+                gemini_web.check_browser_receipt(attempt,receipt['cloud'])
+            if is_web and len(route)==3:
+                gemini_web.track_request(route[2], signature, finished=True)
+            return result, receipt_path
+        attempt = root / (signature[:16] if is_web else uuid.uuid4().hex[:16])
+        attempt.mkdir(exist_ok=is_web)
+        if allow_write and not is_web:
+            (attempt / 'design' / 'demo').mkdir(parents=True)
+        skill_files = skill_view(attempt, skills)
+        save_json(attempt / 'schema.json', schema)
+        (attempt / 'input.txt').write_bytes(instruction.encode('utf-8'))
+        save_json(attempt / 'dispatch.json', dict(
+            request_sha256=signature, model=model, effort=effort, binding=binding, skills=skill_files))
+        wire = (json.dumps(dict(event='user', message=dict(content=instruction)),ensure_ascii=False)+'\n'
+                if provider == 'gemini' else instruction).encode('utf-8')
+        out_path, errors_path = attempt/'stdout.txt', attempt/'stderr.txt'
+        cloud = None
+        if is_web:
+            try:
+                arguments = {'defer_browser':True} if (route[1]==gemini_web.BROWSER_FRESH
+                            and os.environ.get('QUANT_PILOT_DEFER_BROWSER')=='1') else {}
+                session, data, cloud = gemini_web.execute(attempt, phase, schema, signature, instruction,
+                                                         max(1200, deadline), route, **arguments)
+            except gemini_web.BrowserWaiting as exc:
+                raise BrowserWait(f'网页 Task/{phase}：{exc}，见 {attempt}') from exc
+            except (gemini_web.WebPending, OSError, ValueError, KeyError) as exc:
+                raise Pending(f'网页 Task/{phase}：{exc}，见 {attempt}') from exc
+            errors_path.touch(exist_ok=True)
+            exit_code = None
+        else:
+            (attempt/'wire.bin').write_bytes(wire)
+            try:
+                with out_path.open('wb') as output, errors_path.open('wb') as errors:
+                    proc = subprocess.run(native_command(provider, effort, attempt, deadline, allow_write),
+                                          input=wire, stdout=output, stderr=errors,
+                                          timeout=deadline+35, creationflags=subprocess.CREATE_NO_WINDOW)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise Pending(f'{provider} 启动失败或超时') from exc
+            exit_code = proc.returncode
+        try:
+            if not is_web:
+                session, data = decode(provider, exit_code,
+                                       out_path.read_text(encoding='utf-8',errors='replace'),
+                                       errors_path.read_text(encoding='utf-8',errors='replace'),
+                                       tuple(attempt / name for name in check_files))
+            elif any(not (attempt / name).is_file() for name in check_files):
+                raise Pending('网页生成需要的本机文件未落盘')
+            if not conforms(data, schema):
+                raise Pending('结果与本次契约不一致')
+            if challenge is not None and data['evidence_tail'] != challenge:
+                raise Pending('证据结束码不匹配，疑似传输截断')
+            if phase == 'r1' and 'checks' in schema['properties'] and not runner().complete_audit_record(data):
+                raise Pending('独审没有提交各出现一次的完整 22 项')
+            if expected_findings and sorted(item['finding_id'] for item in data['verdicts']) != sorted(expected_findings):
+                raise Pending('质证条目遗漏、重复或越界')
+            if schema == HEALTH and sorted(item['id'] for item in data['items']) != list(HEALTH_ITEMS):
+                raise Pending('体检没有提交各出现一次的完整 16 项')
+        except Pending as exc:
+            save_json(attempt / 'failure.json', dict(reason=str(exc), exit_code=exit_code))
+            raise Pending(f'{provider}/{phase}：{exc}，见 {attempt}') from exc
+        save_json(attempt / 'answer.json', data)
+        save_json(receipt_path, dict(request_sha256=signature, provider=provider, model=model, effort=effort,
+                                    binding=binding, session_id=session, attempt=attempt.name, skills=skill_files,
+                                    transport=transport, cloud=cloud, wire_sha256=digest(attempt/'wire.bin'),
+                                    output_sha256=digest(attempt / 'stdout.txt'),
+                                    answer_sha256=digest(attempt / 'answer.json')))
+        if is_web and len(route)==3:
+            gemini_web.track_request(route[2], signature, finished=True)
+        return data, receipt_path
+
+
+RULE = obj(kind={'type': 'string', 'enum': ['paper', 'assumption', 'mixed']}, rule=STRING, basis=STRING)
+DESIGN = obj(title=STRING, source_kind={'type': 'string', 'enum': ['original', 'reconstruction']},
+             planned_start=STRING, planned_end=STRING, rule_contract=obj(**dict.fromkeys(RULE_FIELDS, RULE)),
+             caveats=array(STRING))
+REVIEW = obj(findings=array(obj(
+    issue_id=STRING, category={'type': 'string', 'enum': sorted(set(BLOCKING_BASES.values()))},
+    basis={'type': 'string', 'enum': sorted(BLOCKING_BASES.keys() | ADVISORY_BASES)},
+    field=STRING, evidence=STRING, impact=STRING, acceptance=STRING)))
+
+REVIEW_RULES = '''审查是否达到事前冻结条件。每个问题须写实际证据、对信号或成交的影响和最小整改；程序按 basis 决定是否打回。
+- information_unavailable_at_trade：草案确实依赖交易时点后形成的信息，或将时点未经核定的字段直接用于正式成交，且没有明确的可执行替代规则。
+- required_data_unavailable / history_under_six_years：证据表明必要输入无法合法取得或达不到六年，且没有已冻结的合格替代。明确指出缺哪个字段、区间或可追溯来源。仅缺哈希展示、覆盖统计、逐行账例或尚未运行小样本，不足以认定数据不可得。已知输入可用、覆盖待确认的，列入 implementation_check；如果连必要数据来源都未定义，按核心规则不可执行说明为什么。
+- rule_not_executable：给定同一输入，核心信号、成交、仓位或核账无法唯一计算。指出具体未定义的变量、循环依赖或两个可得到不同结果的合法解释。已有明确替代口径且不依赖该字段，字段释义可留待查证。能够根据原文写出唯一修法，不代表错误公式已修好。
+- outside_daily_scope：指出哪一步必须依赖超出批准范围的频率。日线成交近似、文档表述、普通样本外限制、已披露且不影响执行的风险属 caveat。
+能在冻结规则之后用既有小样本、覆盖或核账门禁核实的问题填 implementation_check。一般披露填 caveat。已通过或可明确执行时不要猜测潜在影响来打回。属于同一持续硬伤的沿用问题编号。'''
+
+
+def resolve_review(review, prior):
+    findings = review['findings']
+    ids = {issue['issue_id'] for issue in findings}
+    if len(ids) != len(findings) or any(not all(item.strip() for item in issue.values()) for issue in findings):
+        raise Pending('首审结论或问题编号无效')
+    blockers, advisories = [], []
+    for issue in findings:
+        basis = issue['basis']
+        if basis in ADVISORY_BASES:
+            advisories.append(issue)
+        elif basis in BLOCKING_BASES:
+            category = BLOCKING_BASES[basis]
+            if issue['category'] != category:
+                issue = {**issue, 'category': category, 'reported_category': issue['category']}
+            blockers.append(issue)
+        else:
+            raise Pending('复现方案评审回执的阻断依据无效')
+    old = {(i['category'], i['field']): i['issue_id'] for i in prior}
+    if any(old.get((i['category'], i['field']), i['issue_id']) != i['issue_id'] for i in blockers):
+        raise Pending('返修复审没有保留原问题编号')
+    return blockers, advisories
+
+
+def prepare_design(job, context, *, call=dispatch):
+    work = job / 'dual-design'
+    work.mkdir(exist_ok=True)
+    source = digest(job / 'source.pdf')
+    auction_policy = source_grounding.execution_policy(job,os.environ.get('QUANT_DUAL_ROOT'))['opening_auction_price']
+    grounding_prompt = work/'source-grounding-prompt.json'
+    if not grounding_prompt.is_file():
+        save_json(grounding_prompt,dict(enabled=not any(work.glob('design-*-gemini-*'))))
+    include_grounding = read_json(grounding_prompt)['enabled']
+    if (work / 'approved.json').is_file():
+        approved = read_json(work / 'approved.json')
+        route_provider = approved.get('gemini_provider')
+        if route_provider is None:
+            original_receipt = runner().inside(work, approved['design_receipt'])
+            origin = read_json(original_receipt)
+            if origin['answer_sha256'] != approved['design_sha256']:
+                raise Pending('历史方案稿与批准稿指纹不一致')
+            route_provider = 'web' if origin.get('transport') == gemini_web.TRANSPORT else 'local'
+        if approved['source_sha256'] == source and route_provider == gemini_provider():
+            design = read_expected(work / 'design_spec.json', approved['design_sha256'])
+            review = read_expected(work / approved['review_receipt'], approved['review_sha256'])
+            if review.get('binding') == [source, token(design)]:
+                if (not auction_policy['blocking_allowed'] and source_grounding.ungrounded_auction_rule(
+                        design['rule_contract']['execution']['rule'])):
+                    raise Pending('需纠正已批准稿：09:25 竞价硬门槛缺少原文执行证据或用户授权')
+                resolution_sha = approved.get('resolution_sha256')
+                checks = []
+                if resolution_sha is not None:
+                    resolution = read_expected(work / f"review-resolution-{approved['revisions']}.json", resolution_sha)
+                    if (resolution.get('binding') != review['binding'] or resolution.get('blockers')
+                            or resolution.get('review_sha256') != approved['review_sha256']):
+                        raise Pending('方案评审判定与批准回执不一致')
+                    checks = [item for item in resolution['advisories'] if item['basis'] == 'implementation_check']
+                return design, approved['design_sha256'], checks
+        raise Pending('批准回执与当前候选或规格不一致')
+    prior = []
+    previous = None
+    repair_seed = work / 'supplemental-design-repair.json'
+    if repair_seed.is_file():
+        seed = read_json(repair_seed)
+        previous = read_expected(runner().inside(work, seed['previous_design']), seed['previous_design_sha256'])
+        if seed['source_sha256'] != source or not conforms(previous, DESIGN):
+            raise Pending('指定返修的原件或上一版规格不匹配')
+        prior, _ = resolve_review({'findings': seed['findings']}, [])
+        if not prior:
+            raise Pending('指定返修没有待解决硬伤')
+        context += '\n本次是对最后一版的定向补充返修，只修改下列已确证硬伤和直接依赖项，沿用其余研究口径。'
+        context += '\n已核证的补充事实与修订约束：' + json.dumps(seed['facts'], ensure_ascii=False)
+    for revision in range(3):
+        evidence_path = work / f'revision-{revision}-verified-evidence.json'
+        evidence = ''
+        if evidence_path.is_file():
+            evidence = ('\n本轮新补、已在本机核验的独立数据投影。仅据下列输入核证，保持候选及参数同一：'
+                        + json.dumps(read_json(evidence_path), ensure_ascii=False))
+        turn_context = context + evidence
+        if include_grounding and not auction_policy['blocking_allowed']:
+            turn_context += ('\n程序校验：原文页面中未核证组合必须使用开盘集合竞价成交价，亦无用户批准的额外竞价约束。'
+                             '不能把竞价行情设成硬门槛。原文未披露的实际撮合，用原任务允许的日线代理并标注假设。')
+        design, draft = call(
+            work, f'design-{revision}', 'gemini',
+            '依据原文设计一个日线研报复现。逐条写六项可执行规则、原页依据和明确日期。'
+            '只允许轻量探针，禁止生成完整回放或计算全期净值进行选择。'
+            + turn_context + '\n上一版本及必须回应的问题：' + json.dumps([previous, prior], ensure_ascii=False),
+            DESIGN, [source, revision, token(prior)], allow_write=True)
+        if revision == 0 and (work / 'test_timing_fault.json').is_file():
+            # A named pilot fixture, installed before this run in the isolated candidate.
+            design = {**design, 'rule_contract': {**design['rule_contract'], 'execution': {
+                'kind': 'assumption', 'rule': '周五收盘后才得知信号，仍按该周五同一收盘价成交。',
+                'basis': '故障注入：不可执行时点'}}}
+        design_token = token(design)
+        clarification_path = work / f'review-{revision}-clarification.json'
+        clarification = ''
+        if clarification_path.is_file():
+            clarification = '\n本轮审查回执修复说明：' + json.dumps(read_json(clarification_path),ensure_ascii=False)
+        review, receipt = call(work, f'review-{revision}', 'codex',
+                               REVIEW_RULES + '\n' + turn_context + '\n'
+                               + json.dumps([design, prior], ensure_ascii=False) + clarification,
+                               REVIEW, [source, design_token])
+        if read_json(receipt).get('binding') != [source, design_token]:
+            raise Pending('拒绝错版方案评审回执')
+        blockers, advisories = resolve_review(review, prior)
+        if (not auction_policy['blocking_allowed'] and source_grounding.ungrounded_auction_rule(
+                design['rule_contract']['execution']['rule'])):
+            blockers.append(dict(issue_id='SOURCE-EXEC-AUCTION',category='ambiguity',basis='rule_not_executable',
+                                 field='rule_contract.execution.auction_requirement',
+                                 evidence='程序未核证原文对组合竞价成交的明确规定，且无外部批准记录。',
+                                 impact='草案新增竞价门槛会错误阻止日线回放。',
+                                 acceptance='删除竞价硬门槛，保留原文执行条款及已批准的日线代理。'))
+        source_receipt = job / 'market_data_sources.json'
+        requirement = job / 'market_data_requirement.json'
+        source_check = read_json(source_receipt) if source_receipt.is_file() else {}
+        checked_unavailable = (requirement.is_file() and source_check.get('status') == 'unavailable'
+                               and source_check.get('request') == read_json(requirement)
+                               and [item['source'] for item in source_check['sources']] == ['QMT', 'Tushare', 'FtShare'])
+        if not checked_unavailable:
+            advisories.extend(dict(item, basis='implementation_check') for item in blockers
+                              if item['basis'] == 'required_data_unavailable')
+            blockers = [item for item in blockers if item['basis'] != 'required_data_unavailable']
+        resolution = dict(binding=[source, design_token], review_sha256=digest(receipt),
+                          approved=not blockers, blockers=blockers, advisories=advisories)
+        resolution_path = work / f'review-resolution-{revision}.json'
+        save_json(resolution_path, resolution)
+        if not blockers:
+            save_json(work / 'design_spec.json', design)
+            (work / 'design_plan.md').write_text(
+                '# ' + design['title'] + '\n\n' + '\n'.join(
+                    f"- **{key}** {item['rule']}。依据 {item['basis']}"
+                    for key, item in design['rule_contract'].items())
+                + '\n\n' + '\n'.join(f'- {item}' for item in design['caveats'])
+                + '\n\n' + '\n'.join(f"- {item['issue_id']} {item['evidence']}。后续：{item['acceptance']}"
+                                        for item in advisories), encoding='utf-8')
+            approved = dict(source_sha256=source, design_sha256=digest(work / 'design_spec.json'),
+                            review_sha256=digest(receipt), review_receipt=receipt.relative_to(work).as_posix(),
+                            resolution_sha256=digest(resolution_path),
+                            revisions=revision, design_receipt=draft.relative_to(work).as_posix(),
+                            gemini_provider=gemini_provider())
+            save_json(work / 'approved.json', approved)
+            checks = [item for item in advisories if item['basis'] == 'implementation_check']
+            return design, approved['design_sha256'], checks
+        previous, prior = design, blockers
+    remaining = '、'.join(item['issue_id'] for item in prior)
+    raise Pending(f'三轮方案评审后仍有硬伤（{remaining}），未冻结方案')
+
+
+def match_protocol(job, design):
+    protocol = read_json(job / 'protocol.json')
+    preflight = protocol['v1_preflight']
+    if (protocol.get('rule_contract') != design['rule_contract']
+            or protocol.get('source_kind') != design['source_kind']
+            or any(preflight.get(key) != design[key] for key in ('planned_start', 'planned_end'))):
+        raise Pending('已冻结协议与批准的 Gemini 规格不一致，禁止施工')
+
+def pair(parent, phase, prompt, schema, binding, *, skills=(), call=dispatch):
+    results, failures = {}, {}
+    browser_wait = None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = {who: pool.submit(call, parent, phase, who, prompt, schema, binding,
+                                  effort='max' if who == 'codex' else 'high', skills=skills)
+                 for who in ('codex', 'gemini')}
+        for who, task in tasks.items():
+            try:
+                results[who] = task.result()
+            except BrowserWait as exc:
+                browser_wait = exc
+            except Pending as exc:
+                failures[who] = str(exc)
+    if failures:
+        save_json(parent / f'{phase}_pending.json', failures)
+        raise Pending('独立回执未齐备：' + json.dumps(failures, ensure_ascii=False))
+    if browser_wait is not None:
+        raise browser_wait
+    (parent / f'{phase}_pending.json').unlink(missing_ok=True)
+    return results
+
+
+VERDICT = obj(finding_id=STRING, assessment={'type':'string', 'enum':['dismissed','confirmed','unresolved']},
+              evidence=STRING, references=array(obj(file=STRING,location=STRING)))
+CROSS = obj(verdicts=array(VERDICT), late_p0=array(obj(rule=STRING, evidence=STRING,
+                                                     references=array(obj(file=STRING,location=STRING)))))
+
+
+def disputes(audits):
+    left, right = ({item['id']: item for item in audits[who]['checks']} for who in ('codex', 'gemini'))
+    critical = simulation_gate.CRITICAL
+    items = []
+    for rule in sorted(left):
+        a, b = left[rule], right[rule]
+        fac = ('status', 'actual_violation') if rule in critical else ('actual_violation',)
+        if (rule in critical or 'P0' in (a['severity'], b['severity'])) and (
+                any(a.get(field) != b.get(field) for field in fac) or a['severity'] != b['severity']):
+            items.append(dict(finding_id=rule, codex=a, gemini=b))
+    timeline = ('evaluation_use','first_evaluation_signal','last_selection_signal','target',
+                'last_training_label_observation')
+    a, b = (audits[who]['validation_timeline'] for who in ('codex', 'gemini'))
+    if any(a.get(field) != b.get(field) for field in timeline):
+        items.append(dict(finding_id='timeline', codex=a, gemini=b))
+    if audits['codex']['key_evidence_complete'] != audits['gemini']['key_evidence_complete']:
+        items.append(dict(finding_id='coverage', codex=audits['codex']['key_evidence_complete'],
+                          gemini=audits['gemini']['key_evidence_complete']))
+    return items
+
+
+def cross_packet(packet, conflicts):
+    files = {'protocol.json', 'program_quality.json', 'source.txt'}
+    for item in conflicts:
+        for who in ('codex', 'gemini'):
+            side = item[who]
+            if isinstance(side, dict):
+                files.update(ref['file'] for ref in side.get('references', ()) if isinstance(ref.get('file'), str))
+    pattern = re.compile(r'^--- .*? （文件 (.*?)） ---\r?$', re.M)
+    headers = list(pattern.finditer(packet))
+    return '\n'.join(packet[match.start():headers[i+1].start() if i+1<len(headers) else len(packet)]
+                     for i, match in enumerate(headers) if match.group(1) in files)
+
+
+def verified_cross(result, conflicts, artifacts):
+    expected = {item['finding_id'] for item in conflicts}
+    items = {item['finding_id']: item for item in result['verdicts']}
+    if set(items) != expected or len(result['verdicts']) != len(expected):
+        raise Pending('R2 条目缺失、重复或越界')
+    return {key: item['assessment'] for key, item in items.items()
+            if item['evidence'].strip() and simulation_gate.has_reference(item, artifacts)}
+
+
+def adjudicate(audits, simulations, conflicts, cross, artifacts):
+    hard = [item for s in simulations.values() for item in s['hard']]
+    pending = [item for s in simulations.values() for item in s['pending']]
+    if any(not a['key_evidence_complete'] for a in audits.values()):
+        pending.append(('coverage', '至少一方明确存在关键证据缺口'))
+    if cross:
+        votes = {who: verified_cross(value, conflicts, artifacts) for who, value in cross.items()}
+        agreed = {item['finding_id'] for item in conflicts if all(
+            v.get(item['finding_id']) == 'dismissed' for v in votes.values())}
+        # R2 resolves discrepancies only. It cannot waive a deterministic or shared blocker.
+        pending = [item for item in pending if item[0] not in agreed or sum(
+            any(p[0] == item[0] for p in s['pending']) for s in simulations.values()) > 1
+            or any(gap.get('code') == item[0] for s in simulations.values() for gap in s.get('program_gaps', ()))
+            or item[0] in simulation_gate.TIMELINE_RULES]
+        pending.extend((item['finding_id'], '质证后仍需核证') for item in conflicts
+                       if item['finding_id'] not in agreed)
+        for who, value in cross.items():
+            pending.extend((item['rule'], f'{who} 末轮新 P0 未核实：{item["evidence"]}')
+                           for item in value['late_p0'] if item['evidence'].strip()
+                           and simulation_gate.has_reference(item, artifacts))
+    elif conflicts:
+        pending.extend((item['finding_id'], '需要 R2') for item in conflicts)
+    for who, audit in audits.items():
+        for item in audit['checks']:
+            if (item['severity'] == 'P0' and item.get('actual_violation') == 'yes'
+                    and simulation_gate.has_reference(item, artifacts)
+                    and not (cross and all(v.get(item['id']) == 'dismissed' for v in votes.values()))):
+                pending.append((item['id'], f'{who} 有实证 P0：{item["evidence"]}'))
+    status = 'audit_rejected' if hard else 'audit_hold' if pending else 'passed'
+    return dict(status=status, hard=hard, pending=list(dict.fromkeys(tuple(item) for item in pending)),
+                caveats=[item for s in simulations.values() for item in s['notes']])
+
+
+def historical_inputs(job):
+    r = runner()
+    score = read_json(r.official_score_path(job))
+    submission = job / 'official_submission.json'
+    ledger = r.inside(job, read_json(submission)['ledger_path'])
+    return submission, ledger, score
+
+
+def frozen_packet(output):
+    # Keep any embedded CRLF intact across Windows and WSL retries.
+    return (output/'audit_packet.txt').read_bytes().decode('utf-8')
+
+
+def verify_facts(job, ledger, score, output, facts):
+    r = runner()
+    packet = frozen_packet(output)
+    binding = dict(ledger_sha256=digest(ledger), evidence_sha256=token(packet), score_sha256=token(score))
+    if facts['binding'] != binding or set(facts['r1']) != {'codex','gemini'}:
+        raise ValueError('双审快照或评审者不完整')
+    artifacts = {item['artifact']: item['coverage'] for item in read_json(output/'audit_packet_receipt.json')}
+    reports = {}
+    sessions = []
+    for who, proof in facts['r1'].items():
+        receipt = r.inside(output, proof['file'])
+        record = read_expected(receipt, proof['sha256'])
+        models = {CODEX} if who == 'codex' else GEMINI_MODELS | {gemini_web.MODEL}
+        web = record['model'] == gemini_web.MODEL
+        transport = gemini_web.TRANSPORT if web else TRANSPORT
+        if (record.get('transport') != transport or record['binding'] != binding
+                or record['provider'] != who or record['model'] not in models):
+            raise ValueError('双审派发身份不符')
+        if not re.fullmatch(r'[0-9a-f]{16}', record['attempt']):
+            raise ValueError('审计尝试身份不符')
+        attempt = r.inside(receipt.parent, f"{record['attempt']}/answer.json").parent
+        if digest(attempt/'wire.bin') != record.get('wire_sha256'):
+            raise ValueError('独审标准输入传输指纹不符')
+        answer = read_expected(attempt/'answer.json', record['answer_sha256'])
+        raw = (attempt/'stdout.txt').read_bytes()
+        if web:
+            cloud = read_json(attempt/'cloud.json')
+            parsed = gemini_web.parse_receipt(raw, cloud)
+            session = cloud['lane']+'/'+cloud['request_id']
+            if (cloud['request_sha256']!=record['request_sha256']
+                    or cloud['output_id']!=record['cloud']['document_id']):
+                raise ValueError('网页双审稿件身份不符')
+            if cloud.get('task_url')==gemini_web.BROWSER_FRESH:
+                gemini_web.check_browser_receipt(attempt,record['cloud'])
+        else:
+            session, parsed = decode(who, 0, raw.decode('utf-8'), (attempt/'stderr.txt').read_text(encoding='utf-8'))
+        if (parsed != answer or answer.get('evidence_tail') != token(['evidence-tail', binding])[:20]
+                or session != record['session_id'] or record['output_sha256'] != digest(attempt/'stdout.txt')
+                or not r.complete_audit_record(answer)):
+            raise ValueError('原始独审事件无法复核')
+        reports[who] = answer
+        sessions.append(session)
+    if len(set(sessions)) != 2:
+        raise ValueError('审计会话没有隔离')
+    conflicts = disputes(reports)
+    if conflicts != facts['conflicts'] or set(facts['r2']) != ({'codex','gemini'} if conflicts else set()):
+        raise ValueError('R2 触发或回执不匹配')
+    cross = {}
+    for who, proof in facts['r2'].items():
+        receipt = r.inside(output, proof['file'])
+        record = read_expected(receipt, proof['sha256'])
+        if record['provider'] != who or record['binding'] != [binding, token(conflicts)]:
+            raise ValueError('质证回执绑定错误')
+        if not re.fullmatch(r'[0-9a-f]{16}', record['attempt']):
+            raise ValueError('质证尝试身份不符')
+        attempt = r.inside(receipt.parent, f"{record['attempt']}/answer.json").parent
+        cross[who] = read_expected(attempt/'answer.json', record['answer_sha256'])
+        if not conforms(cross[who], CROSS):
+            raise ValueError('质证回执不完整')
+    computed = adjudicate(reports, {who: r.simulation_from_evidence(job,ledger,score,output,answer,artifacts)
+                                    for who, answer in reports.items()}, conflicts, cross, artifacts)
+    if any(json.loads(json.dumps(value)) != facts[key] for key, value in computed.items()):
+        raise ValueError('双审裁决与原始证据不相符')
+    return computed
+
+
+def dual_audit(job, submission, ledger, score, output, *, call=dispatch, compact=False):
+    r = runner()
+    if score['screening_status'] != 'PASS':
+        raise Pending('数值未 PASS，禁止独审和体检')
+    r.assert_scored_book(job, submission, ledger, score)
+    output.mkdir(parents=True, exist_ok=True)
+    r.extract_audit_packet(job, ledger, output, blind=True, compact=compact)
+    packet = frozen_packet(output)
+    if len(packet.encode('utf-8')) > 158_000:
+        raise Pending('共享证据超过无截断预算，先分段或使用试点轻量投影，未派发模型')
+    artifacts = {item['artifact']: item['coverage'] for item in read_json(output / 'audit_packet_receipt.json')}
+    binding = dict(ledger_sha256=digest(ledger), evidence_sha256=token(packet), score_sha256=token(score))
+    pair_result = pair(output, 'r1', packet, r.AUDIT_SCHEMA, binding,
+                       skills=('quant-overfit-gate',), call=call)
+    audits = {who: value[0] for who, value in pair_result.items()}
+    if not all(r.complete_audit_record(value) for value in audits.values()):
+        raise Pending('R1 至少一方缺完整 22 项')
+    if len({read_json(value[1])['session_id'] for value in pair_result.values()}) != 2:
+        raise Pending('R1 会话并非独立')
+    conflicts = disputes(audits)
+    cross, cross_receipts = {}, {}
+    if conflicts:
+        prompt = ('只质证以下分歧，不做新的完整审计。仅使用所附同版证据和对方分歧条目。'
+                  '不要调用任何工具。逐项引用实际文件和位置，新的实证 P0 单列。\n'
+                  + json.dumps(conflicts,ensure_ascii=False) + '\n' + cross_packet(packet,conflicts))
+        for who in ('gemini','codex'):
+            extra = '' if who == 'gemini' else '\nGemini R2：' + json.dumps(cross['gemini'], ensure_ascii=False)
+            cross[who], cross_receipts[who] = call(
+                output, 'r2', who, prompt+extra, CROSS, [binding, token(conflicts)],
+                effort='max' if who == 'codex' else 'high', skills=('quant-overfit-gate',),
+                expected_findings=tuple(item['finding_id'] for item in conflicts))
+    r.assert_scored_book(job, submission, ledger, score)
+    simulations = {who: r.simulation_from_evidence(job,ledger,score,output,value,artifacts)
+                   for who, value in audits.items()}
+    facts = adjudicate(audits, simulations, conflicts, cross, artifacts)
+    facts.update(binding=binding, score=dict(cagr=score['cagr'], mdd=score['mdd']),
+                 conflicts=conflicts, codex_summary=audits['codex']['summary'],
+                 r1={who: {'file': value[1].relative_to(output).as_posix(), 'sha256': digest(value[1])}
+                     for who, value in pair_result.items()},
+                 r2={who: {'file': path.relative_to(output).as_posix(), 'sha256': digest(path)}
+                     for who, path in cross_receipts.items()})
+    save_json(output / 'facts.json', facts)
+    return facts
+
+
+HEALTH = obj(items=array(obj(id={'type':'integer'}, observation=STRING, evidence=STRING)),
+             assessments=array(obj(check=STRING, status={'type':'string','enum':['met','unmet','unknown']},
+                                   basis=STRING)), summary=STRING)
+
+
+def summarize_health(report, strategy, version, metrics, reference):
+    if sorted(i['id'] for i in report['items']) != list(HEALTH_ITEMS):
+        raise Pending('体检缺完整 16 项')
+    assessments = {}
+    for item in report['assessments']:
+        name = item['check']
+        if name in assessments or name not in PROFILE['metrics']:
+            raise Pending('体检包含重复或未冻结判据')
+        metric, compare, limit = PROFILE['metrics'][name]
+        amount = metrics.get(metric)
+        if amount is None:
+            if item['status'] != 'unknown':
+                raise Pending('缺关键指标时不能判为已评')
+        else:
+            expected = 'met' if (amount >= limit if compare == '>=' else amount <= limit) else 'unmet'
+            if item['status'] != expected:
+                raise Pending('体检判项与冻结指标或阈值不符')
+        assessments[name] = dict(status=item['status'], basis=item['basis'])
+    if assessments.keys() != PROFILE['metrics'].keys():
+        raise Pending('测试预设的体检判项不完整')
+    source = dict(rubric_version='1.0', profile_id=PROFILE['id'], profile_reference=reference,
+                  strategy_id=strategy, strategy_version=version, assessments=assessments,
+                  blocking_findings=[])
+    return source
+
+
+def healthcheck(job, ledger, score, facts, output, *, call=dispatch):
+    if facts['status'] != 'passed' or facts['binding']['ledger_sha256'] != digest(ledger):
+        raise Pending('未获双审准入或体检账本错版')
+    if score.get('screening_status') != 'PASS' or token(score) != facts['binding']['score_sha256']:
+        raise Pending('体检评分身份不符')
+    try:
+        verify_facts(job, ledger, score, output, facts)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise Pending('双审程序验签未通过，禁止体检') from exc
+    for item in facts['r1'].values():
+        proof = read_expected(runner().inside(output, item['file']), item['sha256'])
+        if proof['binding'] != facts['binding']:
+            raise Pending('体检的 R1 回执与账本不匹配')
+    protocol = read_json(job / 'protocol.json')
+    r = runner()
+    _, frame = read_ledger_for_health(ledger, r)
+    equity = frame['equity'].astype(float)
+    initial = protocol.get('initial_capital')
+    if isinstance(initial, (int, float)) and initial>0:
+        equity = r.pd.concat([r.pd.Series([initial]), equity], ignore_index=True)
+    metrics = dict(net_cagr=score['cagr'], full_mdd=float((1-equity/equity.cummax()).max()))
+    profile = output / 'test-profile.json'
+    save_json(profile, PROFILE)
+    skills = runner().SKILLS / 'quant-strategy-healthcheck'
+    rubric = (skills / 'references' / 'rubric.md').read_text(encoding='utf-8')
+    packet = frozen_packet(output)
+    prompt = ('使用下方项目只读技能 quant-strategy-healthcheck 的完整口径。程序会调用评分脚本。'
+              '本回合只读给出的证据文本，不调用终端或脚本。完成全部 16 项。缺证明确写未知。'
+              'assessments 仅写测试配置列出的四条，按提供的可复算指标判定。其他判项由脚本留未知。\n'
+              + rubric + '\n' + json.dumps([facts, metrics, PROFILE], ensure_ascii=False) + '\n' + packet)
+    paired = pair(output,'health',prompt,HEALTH,[facts['binding'],digest(profile)],
+                  skills=('quant-strategy-healthcheck',),call=call)
+    results = {}
+    for who, (value, receipt) in paired.items():
+        source = summarize_health(value,protocol['strategy_id'],protocol['strategy_version'],metrics,digest(profile))
+        path = output / f'{who}_assessment.json'
+        save_json(path, source)
+        proc = subprocess.run([sys.executable,'-B',str(skills/'scripts'/'summarize.py'),str(path)],
+                              encoding='utf-8',capture_output=True,check=True,timeout=45)
+        results[who] = dict(receipt=digest(receipt), measurements=value['items'], results=json.loads(proc.stdout))
+    save_json(output / 'health-results.json', results)
+    return results
+
+
+def read_ledger_for_health(ledger, r):
+    frame = r.pd.read_parquet(ledger) if ledger.suffix == '.parquet' else r.pd.read_csv(ledger)
+    if frame.empty or 'equity' not in frame:
+        raise Pending('无法核对全期回撤')
+    return ledger, frame
+
+
+def test_mail_draft(path, payload):
+    """Materialize an offline MIME draft, using only the signed test event."""
+    mail = EmailMessage()
+    mail['From'] = 'pipeline-test@localhost'
+    mail['To'] = 'offline-recipient@localhost'
+    mail['Message-ID'] = f'<{payload["event"]}@quant-pilot.invalid>'
+    mail['Subject'] = f'量化研报试点测试结案 · {payload["audited_status"]}'
+    scores = payload['score']
+    blocks = [f'独审状态为 {payload["audited_status"]}。']
+    for key,label in [('cagr','扣费净年化'),('mdd','V1 最大回撤')]:
+        if key in scores:
+            blocks.append(f'{label} {scores[key]:.2%}。')
+    for who, health in (payload.get('health') or {}).items():
+        result = health.get('results',health)
+        if 'possible_points' in result:
+            low,high = result['possible_points']
+            blocks.append(f'{who} 体检已得 {result["earned"]:g} 分，可能总分 {low:g}–{high:g}。')
+        elif 'points' in result:
+            blocks.append(f'{who} 体检 {result["points"]:g} 分。')
+    if payload.get('explanation'):
+        blocks.extend(['',payload['explanation']])
+    blocks.extend(['','隔离试点邮件样稿。'])
+    mail.set_content('\n'.join(blocks))
+    atomic_text(path,mail.as_string())
+
+
+def compose(output, facts, health, *, call=dispatch, fallback=False):
+    if facts['status'] != 'audit_rejected' and (facts['status'] != 'passed' or not health):
+        raise Pending('待核或双体检未齐，不生成结案邮件')
+    binding = [facts['binding'], token(facts), token(health)]
+    event = token(binding)
+    outbox = output / 'test_outbox'
+    outbox.mkdir(exist_ok=True)
+    path = outbox / f'{event}.json'
+    with lease(outbox / f'{event}.lock'):
+        if path.is_file():
+            mail_path = path.with_suffix('.eml')
+            if not mail_path.is_file():
+                test_mail_draft(mail_path,read_json(path))
+            return path
+        advice = ''
+        if not fallback:
+            # Keep the verdict and numeric score out of the prose request.
+            observations = {who:report.get('measurements',[]) for who,report in (health or {}).items()}
+            summary_material = dict(known_evidence_gaps=facts['pending'], documented_issues=facts['hard'],
+                                    observations=observations)
+            body, _ = call(output,'summary','gemini',
+                           '只写两句简短中文，第一句给当前证据缺口，第二句给下一步补证动作。'
+                           '不要复述流程、分数、阈值、审计结论、状态或交易资格。'
+                           '不要出现阿拉伯数字、百分号以及「已通过」「已准入」「已放行」「可实盘」「解除待核」「保证」等词句。'
+                           '指标与状态由程序单独排版。只依据下列材料，只返回 explanation。\n'+
+                           json.dumps(summary_material,ensure_ascii=False),
+                           obj(explanation=STRING),binding,deadline=120)
+            advice = body['explanation']
+            if re.search(r'[0-9％%]|已(准入|通过)|可实盘|已放行|解除待核|保证', advice):
+                raise Pending('简报新增数字或裁决，保留事实等待重试')
+        lead = '程序短版' if fallback else 'Gemini 可读简报'
+        save_json(path, dict(event=event, delivery='offline-test', format=lead, audited_status=facts['status'],
+                             score=facts['score'], hard=facts['hard'], pending=facts['pending'],
+                             health=health, explanation=advice))
+        test_mail_draft(path.with_suffix('.eml'),read_json(path))
+    return path
+
+
+def compose_after_retry(output, facts, health, *, now=None, wait_seconds=1800, call=dispatch):
+    """Keep mail retries separate from completed audit and health work."""
+    if facts['status'] == 'passed' and not health:
+        raise Pending('双体检未齐，简报窗口尚未开始')
+    now = datetime.now(timezone.utc).timestamp() if now is None else now
+    binding = token([facts['binding'], token(facts), token(health)])
+    path = output / f'summary-{binding[:20]}.json'
+    state = read_json(path) if path.is_file() else {'ready_at': now}
+    if not path.is_file():
+        save_json(path,state)
+    result = compose(output, facts, health, call=call, fallback=now-state['ready_at']>=wait_seconds)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('mode', choices=('preflight','historical'))
+    parser.add_argument('--job', type=Path)
+    parser.add_argument('--label', default='pilot')
+    parser.add_argument('--compact', action='store_true', help='隔离测试：略去超大可选证据，保留缺项清单')
+    args = parser.parse_args()
+    try:
+        root = pilot_path()
+        if not re.fullmatch(r'[a-z0-9-]{1,32}', args.label):
+            parser.error('试点标签仅允许小写、数字和连字符')
+        output = root / args.label
+        output.mkdir(exist_ok=True)
+        if args.mode == 'preflight':
+            pair(output, 'cli', '返回 status 为 READY。不要使用任何工具。', obj(status=STRING),
+                 'preflight', skills=SKILL_NAMES)
+        else:
+            if not args.job:
+                parser.error('historical 需要 --job')
+            submission, ledger, score = historical_inputs(args.job)
+            facts = dual_audit(args.job, submission, ledger, score, output, compact=args.compact)
+            source_id = read_json(args.job/'protocol.json')['strategy_id']
+            save_json(output/'candidate.json', dict(candidate_id=source_id,
+                       strategy_version=read_json(args.job/'protocol.json')['strategy_version'],
+                       score=facts['score'], status=facts['status'], binding=facts['binding']))
+            if facts['status'] == 'passed':
+                scores = healthcheck(args.job, ledger, score, facts, output)
+                compose_after_retry(output, facts, scores)
+            elif facts['status'] == 'audit_rejected':
+                compose_after_retry(output, facts, None)
+        print(output)
+    except Pending as exc:
+        parser.exit(2, str(exc) + '\n')
+
+
+if __name__ == '__main__':
+    main()
