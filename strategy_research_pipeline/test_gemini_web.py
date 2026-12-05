@@ -485,3 +485,24 @@ def test_formal_reclaims_only_owned_or_excluded_terminal_slots(tmp_path, monkeyp
             assert pool.execute('SELECT count(*) FROM request').fetchone() == (4,)
         with pytest.raises(web.WebPending,match='已回池'):
             web.track_request('done',sources['done'],finished=True)
+
+def test_docs_import_only_adds_blank_paragraph_separators():
+    wire = b'header\nfirst\n\nsecond\n'
+    assert web.same_input(wire,b'header\r\nfirst\r\n\r\n\r\nsecond')
+    assert not web.same_input(wire,b'header\n\nfirst\n\nsecond')
+    assert not web.same_input(wire,b'header\nfirst\n\nchanged')
+    assert not web.same_input(wire,b'header\nfirst\nsecond')
+
+def test_native_command_logging_does_not_corrupt_framed_stdout(tmp_path,monkeypatch,capsys):
+    import browser_bridge as bridge
+    def fake(*args):
+        print("OAuth refresh diagnostic")
+        return True
+    monkeypatch.setattr(bridge,'command',fake)
+    body=b'{"action":"list"}'
+    writer=io.BytesIO()
+    bridge.serve(tmp_path,io.BytesIO(struct.pack('=I',len(body))+body),writer)
+    frame=writer.getvalue()
+    assert json.loads(frame[4:])=={'ok':True,'result':True}
+    captured=capsys.readouterr()
+    assert captured.out=='' and 'OAuth refresh diagnostic' in captured.err

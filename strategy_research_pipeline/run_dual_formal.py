@@ -101,10 +101,10 @@ def reclaim_web_slots(db, owned, excluded, active):
         if sha == active:
             continue
         row = db.execute('SELECT status FROM queue WHERE sha=?',(sha,)).fetchone()
-        if row and row['status'] in runner.END_STATES:
+        if row and row['status'] in runner.END_STATES and row['status']!='recovery_hold':
             # An explicitly excluded historical row is sealed. Unresolved work
             # owned by this scheduler keeps its lease and original send permit.
-            web.release_source(PILOT,sha,terminal=sha in excluded and row['status']!='recovery_hold')
+            web.release_source(PILOT,sha,terminal=sha in excluded)
 
 
 def work():

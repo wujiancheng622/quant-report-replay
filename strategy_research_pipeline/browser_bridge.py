@@ -1,5 +1,5 @@
 """Chrome native messaging for the isolated Neon browser queue."""
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -154,7 +154,8 @@ def serve(root, reader, writer):
     if len(raw)!=size:
         raise ValueError('Truncated native message')
     try:
-        result = {'ok':True,'result':command(root,json.loads(raw))}
+        with redirect_stdout(sys.stderr):
+            result = {'ok':True,'result':command(root,json.loads(raw))}
     except (web.WebPending,OSError,ValueError,TypeError,KeyError,AttributeError,sqlite3.Error):
         result = {'ok':False,'error':'浏览器派发未执行，请核对试点队列或已领取的任务'}
     response = json.dumps(result,ensure_ascii=False).encode('utf-8')

@@ -574,7 +574,15 @@ def same_input(wire, exported):
     # Docs text export may normalize newlines and append a terminal newline.
     expected = wire.replace(b'\r\n', b'\n')
     text = exported.decode('utf-8-sig').encode('utf-8').replace(b'\r\n', b'\n')
-    return text == expected or text == expected+b'\n' or text+b'\n' == expected
+    # Drive can insert one extra separator at imported paragraph breaks.
+    # Every nonblank line and every single-line break must still match.
+    expected_parts = re.split(rb'(\n+)',expected.rstrip(b'\n'))
+    exported_parts = re.split(rb'(\n+)',text.rstrip(b'\n'))
+    return (abs((len(expected)-len(expected.rstrip(b'\n'))) -
+                (len(text)-len(text.rstrip(b'\n')))) <= 1
+            and expected_parts[::2] == exported_parts[::2]
+            and all(a == b or (len(a)>=2 and b==a+b'\n')
+                    for a,b in zip(expected_parts[1::2],exported_parts[1::2],strict=True)))
 
 
 def verify_frozen_input(root, job):
