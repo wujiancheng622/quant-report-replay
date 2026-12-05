@@ -127,6 +127,7 @@ def cloud_fixture(monkeypatch):
         monkeypatch.setattr(web,'upload_input',create)
         monkeypatch.setattr(web,'new_output',create)
         monkeypatch.setattr(web,'document',lambda doc,name:versions[doc])
+        monkeypatch.setattr(web,'docs_revision',lambda job:versions[job['input_id']])
         monkeypatch.setattr(web,'api',export)
         parent = tmp_path/'runner'/'jobs'/('c'*64)/'dual-design'
         parent.mkdir(parents=True)

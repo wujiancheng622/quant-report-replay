@@ -570,6 +570,24 @@ def input_export(job):
     return version, raw
 
 
+def docs_revision(job):
+    reply = json.loads(api('GET', 'https://docs.googleapis.com/v1/documents/'
+                           + job['input_id'] + '?fields=revisionId'))
+    revision = reply.get('revisionId')
+    if not isinstance(revision,str) or not revision:
+        raise WebUncertain('Google Docs 未返回可核验的正文修订号')
+    return revision
+
+
+def revision_export(job):
+    document(job['input_id'],job['input_name'])
+    revision = docs_revision(job)
+    raw = api('GET', f'{DRIVE}/{job["input_id"]}/export?mimeType=text%2Fplain')
+    if revision != docs_revision(job):
+        raise WebUncertain('远端正文在读取期间变动，保留原任务')
+    return revision,raw
+
+
 def same_input(wire, exported):
     # Docs text export may normalize newlines and append a terminal newline.
     expected = wire.replace(b'\r\n', b'\n')
@@ -589,7 +607,7 @@ def verify_frozen_input(root, job):
     snapshot = job['input_snapshot']
     wire, exported = ((root/name).read_bytes() for name in ('wire.bin','input-export.bin'))
     if (set(snapshot) != {'document_id','version','export_sha256','normalization'} or not snapshot['version']
-            or snapshot['document_id']!=job['input_id'] or snapshot['normalization']!='docs-plain-v1'
+            or snapshot['document_id']!=job['input_id'] or snapshot['normalization'] not in ('docs-plain-v1','docs-revision-v2')
             or sha256(wire).hexdigest()!=job['wire_sha256']
             or sha256(exported).hexdigest()!=snapshot['export_sha256'] or not same_input(wire,exported)):
         raise WebUncertain('远端输入冻结凭据与实际派发文本不符')
@@ -597,7 +615,8 @@ def verify_frozen_input(root, job):
 
 def verify_live_input(root, job):
     verify_frozen_input(root,job)
-    version, raw = input_export(job)
+    exporter = revision_export if job['input_snapshot']['normalization']=='docs-revision-v2' else input_export
+    version, raw = exporter(job)
     if version != job['input_snapshot']['version'] or sha256(raw).hexdigest()!=job['input_snapshot']['export_sha256']:
         raise WebUncertain('远端输入文档已改版，保留原结果和许可待核')
 
@@ -643,12 +662,12 @@ def create_documents(root, phase, binding_hash, lane, task_url, lease, wire, fre
                 created[key] = create(job[name])
                 save_json(intent,created,durable=True)
             job[key] = created[key]
-        version, exported = input_export(job)
+        version, exported = revision_export(job)
         if not same_input(wire,exported):
             raise WebUncertain('Google Docs 输入读回与本机派发原文不一致')
         (root/'input-export.bin').write_bytes(exported)
         job['input_snapshot'] = dict(document_id=job['input_id'],version=version,export_sha256=sha256(exported).hexdigest(),
-                                     normalization='docs-plain-v1')
+                                     normalization='docs-revision-v2')
         document(job['output_id'],job['output_name'])
     else:
         job['input_id'] = upload_input(job['input_name'],wire)
