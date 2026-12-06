@@ -20,6 +20,10 @@
 `QUANT_PILOT_GEMINI_PROVIDER=web` 使用已配置为 Neon 的网页 Task。两种方式沿用同一个
 Windows runner、方案审核、冻结、Codex 实现、程序回放及 V1。网页方式不记录无法验证的推理级别。
 
+本地 CLI 默认使用 `gemini-4-neon-high`。隔离试验可设置
+`QUANT_PILOT_GEMINI_MODEL=gemini-4-hydrogen-medium`，该配置覆盖本地方案、独审和其余 Gemini 阶段。
+应在新任务使用新模型，既有阶段回执继续绑定原模型和原请求。网页 Task 一直使用其指定的 Neon。
+
 方案评审只因为实际时点冲突、必要数据不可得或历史不足六年、核心规则不可执行、超出批准频率这四类硬伤退回。
 程序从结构化依据推导是否批准，并在每轮 `review-resolution-*.json` 留下硬伤与非阻断项。
 覆盖统计或账例等可在现有小样本、数据覆盖或核账环节完成的验证项随方案交给实现阶段，普通限制附在方案正文。

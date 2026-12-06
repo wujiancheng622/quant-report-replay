@@ -46,6 +46,11 @@ def test_pilot_model_override_is_explicit(monkeypatch):
     assert pilot.gemini_model() == 'gemini-4-neon-high'
     monkeypatch.setenv('QUANT_PILOT_GEMINI_MODEL','gemini-4-hydrogen-high')
     assert pilot.gemini_model() == 'gemini-4-hydrogen-high'
+    monkeypatch.setenv('QUANT_PILOT_GEMINI_MODEL','gemini-4-hydrogen-medium')
+    assert pilot.gemini_model() == 'gemini-4-hydrogen-medium'
+    monkeypatch.setenv('QUANT_PILOT_GEMINI_PROVIDER','web')
+    assert pilot.gemini_model() == pilot.gemini_web.MODEL
+    monkeypatch.setenv('QUANT_PILOT_GEMINI_PROVIDER','local')
     monkeypatch.setenv('QUANT_PILOT_GEMINI_MODEL','unexpected-model')
     with pytest.raises(pilot.Pending, match='未派发'):
         pilot.gemini_model()
@@ -443,3 +448,16 @@ def test_health_retry_preserves_dual_audit_facts(tmp_path, monkeypatch):
     monkeypatch.setattr(pilot,'healthcheck',lambda *args: {'codex':{}, 'gemini':{}})
     assert runner.run_independent_audit(tmp_path,None,None,None,tmp_path)[0] == 'passed'
     assert not (output/'health_pending.json').exists()
+
+
+def test_hydrogen_receipt_rejects_wrong_cli_model():
+    model = pilot.HYDROGEN_MEDIUM
+    reply = {'event': 'result', 'result': {
+        'status': 'SUCCESS', 'conversation_id': 'fresh', 'structured_output': {'status': 'READY'}}}
+
+    def output(selected):
+        return '\n'.join(map(json.dumps, [{'event': 'init', 'init': {'model': selected}}, reply]))
+
+    assert pilot.decode('gemini', 0, output(model), '', expected_model=model) == ('fresh', {'status': 'READY'})
+    with pytest.raises(pilot.Pending, match='指定模型不一致'):
+        pilot.decode('gemini', 0, output(pilot.NEON), '', expected_model=model)

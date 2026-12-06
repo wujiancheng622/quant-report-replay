@@ -25,7 +25,8 @@ from v1_handoff import RULE_FIELDS, atomic_text, digest, ledger_rows, read_json,
 
 CODEX = 'gpt-6.2-sol'
 NEON = 'gemini-4-neon-high'
-GEMINI_MODELS = {NEON, 'gemini-4-hydrogen-high'}
+HYDROGEN_MEDIUM = 'gemini-4-hydrogen-medium'
+GEMINI_MODELS = {NEON, 'gemini-4-hydrogen-high', HYDROGEN_MEDIUM}
 
 
 def gemini_model():
@@ -173,12 +174,18 @@ def split_jsonl(raw):
     return result
 
 
-def decode(provider, rc, stdout, stderr, required_files=()):
+def decode(provider, rc, stdout, stderr, required_files=(), *, expected_model=None):
     if rc or not all(path.is_file() for path in required_files):
         raise Pending('进程失败或缺少约定产物')
     if provider == 'gemini':
         try:
-            events = [e['result'] for e in split_jsonl(stdout) if e.get('event') == 'result']
+            stream = split_jsonl(stdout)
+            if expected_model is not None:
+                actual_models = [entry.get('init', {}).get('model') for entry in stream
+                                 if entry.get('event')=='init']
+                if actual_models != [expected_model]:
+                    raise Pending('Antigravity CLI 回报的模型与指定模型不一致')
+            events = [entry['result'] for entry in stream if entry.get('event')=='result']
             if len(events) != 1:
                 raise ValueError('缺唯一结果事件')
             response = events[0]
@@ -365,7 +372,8 @@ def verify_dispatch_receipt(path, phase, provider, binding, instruction, schema,
             if record['transport']!=TRANSPORT or wire!=cli_wire(provider,instruction):
                 raise ValueError('本地阶段输入与冻结派发正文不符')
             session, parsed = decode(provider, 0, raw.decode('utf-8',errors='replace'),
-                                     errors.decode('utf-8',errors='replace'))
+                                     errors.decode('utf-8',errors='replace'),
+                                     expected_model=model if model==HYDROGEN_MEDIUM else None)
         if parsed!=data or session!=record['session_id']:
             raise ValueError('不能从原始终态复核已接受答案')
         return data, session
@@ -510,6 +518,7 @@ def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='h
     transport = gemini_web.TRANSPORT if is_web else TRANSPORT
     if is_web:
         effort = None
+    recorded_effort = 'medium' if model==HYDROGEN_MEDIUM else effort
     sig_fields = [transport, phase, provider, model, effort, instruction, schema, binding, list(skills)]
     stage_file, identity = stage_location(parent,phase,provider)
     draining = is_web and os.environ.get('QUANT_PILOT_NO_NEW_WEB_DISPATCH')=='1'
@@ -556,7 +565,7 @@ def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='h
         save_json(attempt / 'schema.json', schema)
         (attempt / 'input.txt').write_bytes(instruction.encode('utf-8'))
         save_json(attempt / 'dispatch.json', dict(
-            request_sha256=signature, model=model, effort=effort, binding=binding, skills=skill_files))
+            request_sha256=signature, model=model, effort=recorded_effort, binding=binding, skills=skill_files))
         wire = cli_wire(provider,instruction)
         out_path, errors_path = attempt/'stdout.txt', attempt/'stderr.txt'
         cloud = None
@@ -593,7 +602,8 @@ def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='h
                 session, data = decode(provider, exit_code,
                                        out_path.read_text(encoding='utf-8',errors='replace'),
                                        errors_path.read_text(encoding='utf-8',errors='replace'),
-                                       tuple(attempt / name for name in check_files))
+                                       tuple(attempt / name for name in check_files),
+                                       expected_model=model if model==HYDROGEN_MEDIUM else None)
             elif any(not (attempt / name).is_file() for name in check_files):
                 raise Pending('网页生成需要的本机文件未落盘')
             if not conforms(data, schema):
@@ -617,7 +627,7 @@ def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='h
                 raise Pending(f'{provider}/{phase}：{exc}，见 {attempt}') from exc
             raise Retryable(phase, f'{provider}/{phase}：{exc}，见 {attempt}') from exc
         save_json(attempt / 'answer.json', data)
-        save_json(receipt_path, dict(request_sha256=signature, provider=provider, model=model, effort=effort,
+        save_json(receipt_path, dict(request_sha256=signature, provider=provider, model=model, effort=recorded_effort,
                                     binding=binding, session_id=session, attempt=attempt.name, skills=skill_files,
                                     transport=transport, cloud=cloud, wire_sha256=digest(attempt/'wire.bin'),
                                     output_sha256=digest(out_path),stderr_sha256=digest(errors_path),
