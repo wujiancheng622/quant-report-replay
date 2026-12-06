@@ -1,4 +1,4 @@
-"""Formal research queue with a selectable Gemini provider and offline mail."""
+"""Formal research queue with a selectable Gemini provider and configured result mail."""
 from contextlib import closing
 from datetime import datetime
 import errno
@@ -89,7 +89,7 @@ def enroll(db, owned, roster, excluded):
         if runner.existing_by_hash(runner.records(),sha):
             continue
         db.execute('INSERT INTO queue(sha,original,title,arrived,status,detail,updated) VALUES (?,?,?,?,?,?,?)',
-                   (sha,str(path),path.stem,arrived,'queued',f'正式 Gemini {PROVIDER} 入队，离线邮件',runner.local_now().isoformat()))
+                   (sha,str(path),path.stem,arrived,'queued',f'正式 Gemini {PROVIDER} 入队',runner.local_now().isoformat()))
         owned.add(sha)
         save_json(roster,{'provider':PROVIDER,'sha256':sorted(owned)})
         db.commit()
@@ -131,12 +131,15 @@ def work():
         db.execute("""CREATE TABLE IF NOT EXISTS formal_owner (
             sha TEXT NOT NULL, run TEXT NOT NULL, provider TEXT NOT NULL, workspace TEXT NOT NULL,
             PRIMARY KEY (sha,run))""")
-        runner.emit(f'正式 Gemini {PROVIDER} 已启动，PID {os.getpid()}，实现 {runner.IMPLEMENTATION_EFFORT}，离线邮件')
+        offline_mail = runner.FORMAL_MAIL_SINCE_NS is None
+        mail_mode = '离线邮件' if offline_mail else '163 新结果通知'
+        runner.emit(f'正式 Gemini {PROVIDER} 已启动，PID {os.getpid()}，实现 {runner.IMPLEMENTATION_EFFORT}，{mail_mode}')
         while not (FORMAL/'STOP').exists():
             enroll(db,owned,roster,excluded)
             rows = {row['sha']:row for row in db.execute('SELECT * FROM queue') if row['sha'] in owned}
             foreign = {sha for sha,row in rows.items() if not register_owner(db,row)}
             rows = {sha:row for sha,row in rows.items() if sha not in foreign}
+            runner.recover_notifications(db)
             publications = publish_terminal(db,rows.values())
             if active and (active not in rows or rows[active]['status'] in runner.END_STATES):
                 active = None
@@ -150,7 +153,7 @@ def work():
                     if PROVIDER=='web':
                         save_json(marker,{'source_sha256':active})
             save_json(state,{'pid':os.getpid(),'updated':datetime.now().astimezone().isoformat(),
-                             'active':active,'provider':PROVIDER,'offline_email':True,'implementation_effort':runner.IMPLEMENTATION_EFFORT,
+                             'active':active,'provider':PROVIDER,'offline_email':offline_mail,'implementation_effort':runner.IMPLEMENTATION_EFFORT,
                              'queue':{sha:row['status'] for sha,row in rows.items()},
                              'publication':publications,'workspace_conflicts':sorted(foreign)})
             if active and rows[active]['retry_after']<=time.time():
@@ -163,6 +166,12 @@ def work():
 def main():
     if not runner.DUAL_PILOT or runner.PILOT_DATA!=PILOT:
         raise ValueError('正式双模型入口必须使用已配置的独立工作区')
+    mail_policy = FORMAL/'formal-notification.json'
+    if mail_policy.is_file():
+        since = read_json(mail_policy)['send_from_ns']
+        if type(since) is not int or since <= 0 or since > time.time_ns():
+            raise ValueError('正式通知启用时间无效')
+        runner.FORMAL_MAIL_SINCE_NS = since
     runner.STATE = FORMAL/'queue.sqlite3'
     runner.DB_PATH = CATALOG/'strategies.sqlite3'
     runner.INBOX = CATALOG/'research_materials'/'inbox'

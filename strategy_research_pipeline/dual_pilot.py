@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sqlite3
 import sys
+import time
 import uuid
 
 import audit_coverage
@@ -1264,6 +1265,11 @@ def test_mail_draft(path, payload):
     mail['To'] = 'offline-recipient@localhost'
     mail['Message-ID'] = f'<{payload["event"]}@quant-pilot.invalid>'
     mail['Subject'] = f'量化研报试点测试结案 · {payload["audited_status"]}'
+    mail.set_content(notification_body(payload)+'\n\n隔离试点邮件样稿。')
+    atomic_text(path,mail.as_string())
+
+
+def notification_body(payload):
     scores = payload['score']
     blocks = [f'独审状态为 {payload["audited_status"]}。']
     for key,label in [('cagr','扣费净年化'),('mdd','V1 最大回撤')]:
@@ -1278,9 +1284,7 @@ def test_mail_draft(path, payload):
             blocks.append(f'{who} 体检 {result["points"]:g} 分。')
     if payload.get('explanation'):
         blocks.extend(['',payload['explanation']])
-    blocks.extend(['','隔离试点邮件样稿。'])
-    mail.set_content('\n'.join(blocks))
-    atomic_text(path,mail.as_string())
+    return '\n'.join(blocks)
 
 
 def compose(output, facts, health, *, call=dispatch, fallback=False):
@@ -1314,7 +1318,8 @@ def compose(output, facts, health, *, call=dispatch, fallback=False):
             if re.search(r'[0-9％%]|已(准入|通过)|可实盘|已放行|解除待核|保证', advice):
                 raise Pending('简报新增数字或裁决，保留事实等待重试')
         lead = '程序短版' if fallback else 'Gemini 可读简报'
-        save_json(path, dict(event=event, delivery='offline-test', format=lead, audited_status=facts['status'],
+        save_json(path, dict(event=event, delivery='offline-test', created_at_ns=time.time_ns(), format=lead,
+                             audited_status=facts['status'],
                              score=facts['score'], hard=facts['hard'], pending=facts['pending'],
                              health=health, explanation=advice))
         test_mail_draft(path.with_suffix('.eml'),read_json(path))

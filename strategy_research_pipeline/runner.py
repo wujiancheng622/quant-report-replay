@@ -83,6 +83,7 @@ DOCUMENT_SKILL = SKILLS/'quant-document-evidence/SKILL.md'
 CATALOG_CLI = SKILLS / 'quant-strategy-sources/scripts/catalog.py'
 BENCHMARK = ROOT / 'strategy_benchmark_v1/evaluate.py'
 PIPELINE_MAIL = Path(os.environ['LOCALAPPDATA']) / 'QuantResearchPipeline' / 'mail.json'
+FORMAL_MAIL_SINCE_NS = None
 RESEARCH_MODEL = 'gpt-6.2-sol'
 RESEARCH_EFFORT = 'high'
 IMPLEMENTATION_EFFORT = 'medium'
@@ -1524,7 +1525,7 @@ def relay(record, result, protocol, job, verdict='初审通过'):
             return 'PILOT_AUDIT_HOLD'
         health = output/'health-results.json'
         try:
-            dual_pilot.compose_after_retry(output, facts, read_json(health) if health.is_file() else None)
+            draft = dual_pilot.compose_after_retry(output, facts, read_json(health) if health.is_file() else None)
         except dual_pilot.RecoveryHold:
             raise
         except (dual_pilot.BrowserWait, dual_pilot.Retryable) as exc:
@@ -1537,9 +1538,19 @@ def relay(record, result, protocol, job, verdict='初审通过'):
             if facts['status'] == 'passed' and not health.is_file():
                 raise dual_pilot.Retryable('health', str(exc)) from exc
             # A permanently unusable prose receipt must not block the verified report.
-            dual_pilot.compose(output, facts, read_json(health) if health.is_file() else None, fallback=True)
+            draft = dual_pilot.compose(output, facts, read_json(health) if health.is_file() else None, fallback=True)
         (output/'notification_pending.json').unlink(missing_ok=True)
-        return 'PILOT_OFFLINE_OUTBOX'
+        if FORMAL_MAIL_SINCE_NS is None:
+            return 'PILOT_OFFLINE_OUTBOX'
+        payload = read_json(draft)
+        created = payload.get('created_at_ns', 0)
+        if type(created) is not int or created < FORMAL_MAIL_SINCE_NS:
+            return 'PILOT_OFFLINE_OUTBOX'
+        return queue_notification(record,result,protocol,job,verdict,formal_payload=payload)
+    return queue_notification(record,result,protocol,job,verdict)
+
+
+def queue_notification(record, result, protocol, job, verdict, *, formal_payload=None):
     report = (job/'audit.md').read_text(encoding='utf-8')
     key = sha256(f"{record['id']}\0{protocol['strategy_version']}".encode('utf-8')).hexdigest()
     identity = sha256(json.dumps([key,job.resolve().as_posix(),verdict,digest(job/'audit.md')]).encode()).hexdigest()
@@ -1562,8 +1573,15 @@ def relay(record, result, protocol, job, verdict='初审通过'):
                     f"候选 {record['id']} / {protocol['strategy_version']}\n"
                     f"扣费净年化 {result['cagr']:.2%}，最大回撤 {result['mdd']:.2%}\n"
                     f"原文 {record['url']}\n报告 {job/'audit.md'}\n\n{report[:2200]}")
+            delivery = {}
+            if formal_payload is not None:
+                delivery = dict(channel='formal-dual-163',created_at_ns=formal_payload['created_at_ns'])
+                body = f"{record['title']}\n{verdict}\n\n" + dual_pilot.notification_body(formal_payload)
             save_json(event,dict(event=identity,job=job.resolve().as_posix(),subject=subject,body=body,
-                                 report=report,report_sha256=digest(job/'audit.md'),status='READY',attempts=0,retry_after=0))
+                                 report=report,report_sha256=digest(job/'audit.md'),status='READY',attempts=0,
+                                 retry_after=0,**delivery),durable=True)
+        if formal_payload is not None and not formal_mail_event(read_json(event)):
+            return 'PILOT_OFFLINE_OUTBOX'
         return send_notification(event)
 
 
@@ -1587,7 +1605,7 @@ def send_notification(path):
     message.set_content(event['body'])
     message.add_attachment(event['report'],filename='audit.md')
     event.update(status='ATTEMPTED',attempts=event['attempts']+1)
-    save_json(path,event)
+    save_json(path,event,durable=True)
     try:
         pipeline_mail.send(PIPELINE_MAIL,message)
         status = 'SMTP_ACCEPTED'
@@ -1596,19 +1614,27 @@ def send_notification(path):
         event['retry_after'] = time.time()+300*event['attempts']
     except (OSError,ValueError,KeyError,smtplib.SMTPException,subprocess.SubprocessError):
         status = 'UNCONFIRMED'
-    save_json(path,{**event,'status':status})
+    save_json(path,{**event,'status':status},durable=True)
     evidence = dict(event=event['event'],status=status,at=local_now().isoformat(timespec='seconds'))
     save_json(job/'mail_state.json',evidence)
     return status
 
 
+def formal_mail_event(event):
+    stamped = event.get('created_at_ns')
+    return (FORMAL_MAIL_SINCE_NS is not None and event.get('channel')=='formal-dual-163'
+            and type(stamped) is int and stamped >= FORMAL_MAIL_SINCE_NS)
+
+
 def recover_notifications(db):
-    if DUAL_PILOT:
+    if DUAL_PILOT and FORMAL_MAIL_SINCE_NS is None:
         return
     with MAIL_LOCK:
         for path in (RUNTIME/'mail_outbox').glob('*.json'):
             try:
                 event = read_json(path)
+                if DUAL_PILOT and not formal_mail_event(event):
+                    continue
                 job = Path(event['job']).resolve()
                 base = job.parent.parent if job.parent.name=='audits' else job
                 row = db.execute('select * from queue where sha=?',(base.relative_to(JOBS.resolve()).parts[0],)).fetchone()
