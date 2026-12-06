@@ -25,6 +25,8 @@ def test_first_review_only_blocks_different_material_outcomes():
     for item in ({**issue,'outcome_b':' 买入 '},{**issue,'effect':'none'},{**issue,'inputs':'不适用'}):
         blockers,advisories=dual_pilot.resolve_review({'findings':[item]},[],grounded=True)
         assert not blockers and advisories[0]['basis']=='implementation_check'
+    caveat = {**issue,'basis':'caveat','effect':'none','outcome_a':'','outcome_b':''}
+    assert dual_pilot.resolve_review({'findings':[caveat]},[],grounded=True)==([],[caveat])
 
 
 def test_coverage_reports_only_contiguous_window_and_attaches_hashes(tmp_path,monkeypatch):

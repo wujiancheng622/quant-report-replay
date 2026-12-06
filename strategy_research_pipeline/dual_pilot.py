@@ -453,6 +453,42 @@ def stage_request(parent, phase, fields, is_web, stage_file, identity, *, draini
     return signature,route
 
 
+def reuse_completed_grounded_review(root, phase, instruction, schema, binding, signature, validate):
+    """Reuse the original completed Codex reply if the current contract accepts it."""
+    for attempt in sorted(root.iterdir(),key=lambda path:path.stat().st_mtime_ns):
+        failure = attempt/'failure.json'
+        if not failure.is_file() or read_json(failure).get('exit_code')!=0:
+            continue
+        dispatch_path = attempt/'dispatch.json'
+        try:
+            record = read_json(dispatch_path)
+            wire = attempt/'wire.bin'
+            stdout,stderr = attempt/'stdout.txt',attempt/'stderr.txt'
+            if (record['request_sha256']!=signature or record['binding']!=binding
+                    or wire.read_bytes()!=cli_wire('codex',instruction)
+                    or (attempt/'input.txt').read_bytes()!=instruction.encode('utf-8')
+                    or read_json(attempt/'schema.json')!=schema):
+                continue
+            session,data = decode('codex',0,stdout.read_text(encoding='utf-8'),stderr.read_text(encoding='utf-8'))
+            if not conforms(data,schema):
+                continue
+            if validate is not None:
+                validate(data)
+        except (OSError,ValueError,KeyError,TypeError,Pending):
+            continue
+        answer = attempt/'answer.json'
+        save_json(answer,data)
+        path = root/'receipt.json'
+        save_json(path,dict(request_sha256=signature,provider='codex',model=record['model'],
+            effort=record['effort'],binding=binding,session_id=session,attempt=attempt.name,skills=record['skills'],
+            transport=TRANSPORT,cloud=None,wire_sha256=digest(wire),output_sha256=digest(stdout),
+            stderr_sha256=digest(stderr),schema_sha256=digest(attempt/'schema.json'),answer_sha256=digest(answer)),
+            durable=True)
+        accepted,_ = verify_dispatch_receipt(path,phase,'codex',binding,instruction,schema,signature=signature)
+        return accepted,path
+    return None
+
+
 def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='high',
              skills=(), allow_write=False, deadline=900, check_files=(), expected_findings=(), validate=None):
     if provider == 'codex' and effort == 'max':
@@ -505,6 +541,10 @@ def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='h
             return result, receipt_path
         if retired:
             raise RecoveryHold('已释放网页工位的请求不可重复派发')
+        if provider=='codex' and phase.startswith('review-') and schema==PREFLIGHT_REVIEW:
+            recovered = reuse_completed_grounded_review(root,phase,instruction,schema,binding,signature,validate)
+            if recovered is not None:
+                return recovered
         attempt = root / (signature[:16] if is_web else uuid.uuid4().hex[:16])
         attempt.mkdir(exist_ok=is_web)
         if allow_write and not is_web:
@@ -666,7 +706,8 @@ REVIEW_RULES = '''审查是否达到事前冻结条件。每个问题须写实�
 def resolve_review(review, prior, *, grounded=False):
     findings = review['findings']
     ids = {issue['issue_id'] for issue in findings}
-    if len(ids) != len(findings) or any(not all(item.strip() for item in issue.values()) for issue in findings):
+    required = ('issue_id','category','basis','field','evidence','impact','acceptance')
+    if len(ids) != len(findings) or any(not all(issue[k].strip() for k in required) for issue in findings):
         raise Pending('首审结论或问题编号无效')
     blockers, advisories = [], []
     for issue in findings:
@@ -674,7 +715,7 @@ def resolve_review(review, prior, *, grounded=False):
         if grounded and basis in BLOCKING_BASES:
             observed = lambda value: ' '.join(value.casefold().split())
             a,b = (observed(issue[key]) for key in ('outcome_a','outcome_b'))
-            if issue['effect']=='none' or a==b or any(v in ('无','不适用','n/a','none') for v in
+            if issue['effect']=='none' or a==b or any(v in ('','无','不适用','n/a','none') for v in
                     (a,b,observed(issue['inputs']))):
                 advisories.append(dict(issue,basis='implementation_check'))
                 continue
