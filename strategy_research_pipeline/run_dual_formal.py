@@ -153,7 +153,8 @@ def work():
                     if PROVIDER=='web':
                         save_json(marker,{'source_sha256':active})
             save_json(state,{'pid':os.getpid(),'updated':datetime.now().astimezone().isoformat(),
-                             'active':active,'provider':PROVIDER,'offline_email':offline_mail,'implementation_effort':runner.IMPLEMENTATION_EFFORT,
+                             'active':active,'provider':PROVIDER,'offline_email':offline_mail,
+                             'gemini_model':runner.dual_pilot.gemini_model(),'implementation_effort':runner.IMPLEMENTATION_EFFORT,
                              'queue':{sha:row['status'] for sha,row in rows.items()},
                              'publication':publications,'workspace_conflicts':sorted(foreign)})
             if active and rows[active]['retry_after']<=time.time():
@@ -163,7 +164,19 @@ def work():
                 time.sleep(5)
 
 
+def verify_provider_policy():
+    path = FORMAL/'formal-provider-policy.json'
+    if not path.is_file():
+        return
+    policy = read_json(path)
+    if PROVIDER!=policy['provider']:
+        raise ValueError('正式流水线未启用指定通道')
+    if runner.dual_pilot.gemini_model()!=policy['gemini_model']:
+        raise ValueError('正式流水线模型与已启用的配置不符')
+
+
 def main():
+    verify_provider_policy()
     if not runner.DUAL_PILOT or runner.PILOT_DATA!=PILOT:
         raise ValueError('正式双模型入口必须使用已配置的独立工作区')
     mail_policy = FORMAL/'formal-notification.json'

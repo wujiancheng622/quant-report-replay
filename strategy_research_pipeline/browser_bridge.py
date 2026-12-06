@@ -90,6 +90,10 @@ def available_requests(root):
 
 def command(root, msg):
     action = msg.get('action')
+    if (root/'browser-disabled.json').is_file():
+        if action=='list':
+            return []
+        raise web.WebPending('本工作区已关闭网页派发')
     if action=='list':
         return available_requests(root)
     if action not in ('state','claim','arm','bind'):
