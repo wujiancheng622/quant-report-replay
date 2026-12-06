@@ -649,6 +649,12 @@ REVIEW = obj(findings=array(obj(
     basis={'type': 'string', 'enum': sorted(BLOCKING_BASES.keys() | ADVISORY_BASES)},
     field=STRING, evidence=STRING, impact=STRING, acceptance=STRING)))
 
+PREFLIGHT_DESIGN = obj(**DESIGN_WITH_EVIDENCE['properties'], market_request=obj(
+    symbols=array(STRING), warmup_sessions={'type':'integer'}))
+PREFLIGHT_REVIEW = obj(findings=array(obj(**REVIEW['properties']['findings']['items']['properties'],
+    effect={'type':'string','enum':['strategy','execution','timing','none']},
+    inputs=STRING, outcome_a=STRING, outcome_b=STRING)))
+
 REVIEW_RULES = '''审查是否达到事前冻结条件。每个问题须写实际证据、对信号或成交的影响和最小整改；程序按 basis 决定是否打回。
 - information_unavailable_at_trade：草案确实依赖交易时点后形成的信息，或将时点未经核定的字段直接用于正式成交，且没有明确的可执行替代规则。
 - required_data_unavailable / history_under_six_years：证据表明必要输入无法合法取得或达不到六年，且没有已冻结的合格替代。明确指出缺哪个字段、区间或可追溯来源。仅缺哈希展示、覆盖统计、逐行账例或尚未运行小样本，不足以认定数据不可得。已知输入可用、覆盖待确认的，列入 implementation_check；如果连必要数据来源都未定义，按核心规则不可执行说明为什么。
@@ -657,7 +663,7 @@ REVIEW_RULES = '''审查是否达到事前冻结条件。每个问题须写实�
 能在冻结规则之后用既有小样本、覆盖或核账门禁核实的问题填 implementation_check。一般披露填 caveat。已通过或可明确执行时不要猜测潜在影响来打回。属于同一持续硬伤的沿用问题编号。'''
 
 
-def resolve_review(review, prior):
+def resolve_review(review, prior, *, grounded=False):
     findings = review['findings']
     ids = {issue['issue_id'] for issue in findings}
     if len(ids) != len(findings) or any(not all(item.strip() for item in issue.values()) for issue in findings):
@@ -665,6 +671,13 @@ def resolve_review(review, prior):
     blockers, advisories = [], []
     for issue in findings:
         basis = issue['basis']
+        if grounded and basis in BLOCKING_BASES:
+            observed = lambda value: ' '.join(value.casefold().split())
+            a,b = (observed(issue[key]) for key in ('outcome_a','outcome_b'))
+            if issue['effect']=='none' or a==b or any(v in ('无','不适用','n/a','none') for v in
+                    (a,b,observed(issue['inputs']))):
+                advisories.append(dict(issue,basis='implementation_check'))
+                continue
         if basis in ADVISORY_BASES:
             advisories.append(issue)
         elif basis in BLOCKING_BASES:
@@ -684,7 +697,7 @@ def resolve_review(review, prior):
     return blockers, advisories
 
 
-def prepare_design(job, context, *, call=dispatch):
+def prepare_design(job, context, *, call=dispatch, preflight=None):
     work = job / 'dual-design'
     work.mkdir(exist_ok=True)
     source = digest(job / 'source.pdf')
@@ -697,15 +710,25 @@ def prepare_design(job, context, *, call=dispatch):
     if not version_path.is_file():
         legacy = ((work/'approved.json').is_file() or (work/'supplemental-design-repair.json').is_file()
                   or any(work.glob('design-*-gemini-*')))
-        save_json(version_path, {'version': 1 if legacy else 2})
+        save_json(version_path, {'version': 1 if legacy else 3 if preflight is not None else 2})
     version = read_json(version_path)['version']
-    schema = DESIGN_WITH_EVIDENCE if version == 2 else DESIGN
-    if version == 2:
+    grounded = version==3
+    if grounded and preflight is None:
+        raise RecoveryHold('本轮首审预核证件缺失，保留原请求')
+    schema = PREFLIGHT_DESIGN if grounded else DESIGN_WITH_EVIDENCE if version == 2 else DESIGN
+    if version in (2,3):
         source_text = job/'source.txt'
         page_text = source_text.read_text(encoding='utf-8') if source_text.is_file() else context
         pages = set(map(int,re.findall(r'^--- PDF 第 (\d+) 页 ---\s*$',page_text,re.M)))
         def check_design(value):
-            validate_design(value, pages)
+            validate_design({k:v for k,v in value.items() if k!='market_request'}, pages)
+            if grounded:
+                market = value['market_request']
+                codes = market['symbols']
+                if (len(codes)>10 or len(codes)!=len(set(codes)) or any(
+                        not re.fullmatch(r'\d{6}\.(SH|SZ)',code) for code in codes)
+                        or not 0<=market['warmup_sessions']<=1000):
+                    raise Pending('可复算行情声明或预热窗口格式不符')
     else:
         check_design = None
     if (work / 'approved.json').is_file():
@@ -754,10 +777,17 @@ def prepare_design(job, context, *, call=dispatch):
             evidence = ('\n本轮新补、已在本机核验的独立数据投影。仅据下列输入核证，保持候选及参数同一：'
                         + json.dumps(read_json(evidence_path), ensure_ascii=False))
         turn_context = context + evidence
+        if grounded:
+            import review_preflight
+            turn_context += '\n'+review_preflight.DESIGN_GUIDANCE
+            turn_context += ('\nmarket_request.symbols 填本方案确实交易的境内基金/股票代码，'
+                             'warmup_sessions 填首信号计算至少需要的交易观测数。'
+                             '若下方已验证覆盖涵盖所用 ETF，planned_start 须不早于第 warmup_sessions 个观测日。'
+                             '下列是程序实际获得的首审证据：\n'+json.dumps(preflight,ensure_ascii=False))
         if include_grounding and not auction_policy['blocking_allowed']:
             turn_context += ('\n程序校验：原文页面中未核证组合必须使用开盘集合竞价成交价，亦无用户批准的额外竞价约束。'
                              '不能把竞价行情设成硬门槛。原文未披露的实际撮合，用原任务允许的日线代理并标注假设。')
-        design_contract = DESIGN_EVIDENCE_INSTRUCTIONS if version == 2 else ''
+        design_contract = DESIGN_EVIDENCE_INSTRUCTIONS if version in (2,3) else ''
         options = {'validate': check_design} if check_design else {}
         design, draft = call(
             work, f'design-{revision}', 'gemini',
@@ -780,16 +810,31 @@ def prepare_design(job, context, *, call=dispatch):
             clarification = '\n本轮审查回执修复说明：' + json.dumps(read_json(clarification_path),ensure_ascii=False)
         review_options = {}
         review_contract = ''
-        if version == 2:
+        if version in (2,3):
             review_contract = '\n逐项核对 handoff 中的原页、数据可知时点、覆盖证据、代理和最小验算。未知覆盖安排本地验证。'
-            review_options = {'validate': lambda result: resolve_review(result, prior)}
+            review_options = {'validate': lambda result: resolve_review(result, prior,grounded=grounded)}
+        if grounded:
+            review_contract += '\n'+review_preflight.REVIEW_GUIDANCE
         review, receipt = call(work, f'review-{revision}', 'codex',
                                REVIEW_RULES + review_contract + '\n' + turn_context + '\n'
                                + json.dumps([design, prior], ensure_ascii=False) + clarification,
-                               REVIEW, [source, design_token], **review_options)
+                               PREFLIGHT_REVIEW if grounded else REVIEW, [source, design_token], **review_options)
         if read_json(receipt).get('binding') != [source, design_token]:
             raise Pending('拒绝错版方案评审回执')
-        blockers, advisories = resolve_review(review, prior)
+        blockers, advisories = resolve_review(review, prior,grounded=grounded)
+        if grounded:
+            for code in design['market_request']['symbols']:
+                window = preflight['market'].get(code,{})
+                if window.get('status')!='verified':
+                    continue
+                days = window['observation_dates']
+                count = design['market_request']['warmup_sessions']
+                first = days[max(0,count-1)] if count<=len(days) else window['first']
+                if design['planned_start']<first or design['planned_end']>window['last']:
+                    blockers.append(dict(issue_id=f'PREFLIGHT-WINDOW-{code}',category='data',basis='rule_not_executable',
+                        field='planned_start / planned_end',evidence=f'{code} 已核实区间须介于 {first} 与 {window["last"]}（含适用预热）。',
+                        impact='当前计划包含无共同可交易行情的时点，无法按同一规则冻结。',
+                        acceptance='仅按事前可得行情修正日期，保留信号与参数。'))
         if (not auction_policy['blocking_allowed'] and source_grounding.ungrounded_auction_rule(
                 design['rule_contract']['execution']['rule'])):
             blockers.append(dict(issue_id='SOURCE-EXEC-AUCTION',category='ambiguity',basis='rule_not_executable',

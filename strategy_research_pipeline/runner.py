@@ -32,6 +32,7 @@ from uuid import uuid4
 import pandas as pd
 
 import audit_coverage
+import review_preflight
 from audit_evidence import TABLE_INLINE_CHARS, render_table
 from account_checks import AccountMismatch, ValuationEvidenceGap, reconcile_account
 from document_extract import verify_bundle
@@ -2081,8 +2082,20 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
                          '同版市场文件和独立小样本输入。请以此范围完成。不得推断之前的评分。\n'
                          + json.dumps(data,ensure_ascii=False))
         try:
+            design_work = job/'dual-design'
+            preflight_path = design_work/review_preflight.FILE
+            calendar_path = RUNTIME/'market_calendar.json'
+            fresh = (not (design_work/'design-contract-version.json').is_file()
+                     and not any(design_work.glob('design-*-gemini-*')))
+            facts = None
+            if preflight_path.is_file() or (fresh and calendar_path.is_file()):
+                try:
+                    facts = review_preflight.prepare(job,calendar_path,local_now().date())
+                except (OSError,ValueError,KeyError,TypeError) as exc:
+                    raise dual_pilot.RecoveryHold(f'首审核证不能复用：{safe_text(exc)}') from exc
             design, design_sha, implementation_checks = dual_pilot.prepare_design(
-                job, (job/'source.txt').read_text(encoding='utf-8')+reference)
+                job, (job/'source.txt').read_text(encoding='utf-8')+reference,
+                **({'preflight':facts} if facts is not None else {}))
         except (dual_pilot.Retryable,dual_pilot.RecoveryHold):
             raise
         except dual_pilot.Pending as exc:
@@ -2090,6 +2103,13 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
         approval = ('\n已批准的 Gemini 方案指纹 ' + design_sha +
                     '。将下面 rule_contract、source_kind 和两个 planned 日期原样写入 protocol.json。'
                     '缺支撑数据时如实停下。完成冻结前不得施工。\n' + json.dumps(design, ensure_ascii=False)+reference)
+        if facts is not None:
+            handoff = ('\n本机首审核证：从当前候选目录 dual-design/review-preflight.json 及其指向的相对文件读取已验真的数据。'
+                       '其行情原价用于限价、成交、份额与现金核账，复权因子用于信号。'
+                       '已锁定的窗口、交易所取整和方向样例须进入当轮的小样本复核。\n'
+                       +json.dumps({key:facts[key] for key in ('files','examples','scope')},ensure_ascii=False))
+            approval += handoff
+            replay_context += handoff
         if 'handoff' in design:
             handoff = ('\n冻结方案绑定的执行交接。原文页、数据字段、时点、代理和最小验算按这份同版材料核查。'
                        '对标注未知的项目保留本机核验回执。\n' + json.dumps(design['handoff'],ensure_ascii=False))
