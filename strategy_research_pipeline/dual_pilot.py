@@ -456,11 +456,13 @@ def stage_request(parent, phase, fields, is_web, stage_file, identity, *, draini
 def reuse_completed_grounded_review(root, phase, instruction, schema, binding, signature, validate):
     """Reuse the original completed Codex reply if the current contract accepts it."""
     for attempt in sorted(root.iterdir(),key=lambda path:path.stat().st_mtime_ns):
-        failure = attempt/'failure.json'
-        if not failure.is_file() or read_json(failure).get('exit_code')!=0:
+        if not attempt.is_dir() or attempt.is_symlink() or not re.fullmatch(r'[0-9a-f]{16}',attempt.name):
             continue
+        failure = attempt/'failure.json'
         dispatch_path = attempt/'dispatch.json'
         try:
+            if not failure.is_file() or read_json(failure).get('exit_code')!=0:
+                continue
             record = read_json(dispatch_path)
             wire = attempt/'wire.bin'
             stdout,stderr = attempt/'stdout.txt',attempt/'stderr.txt'

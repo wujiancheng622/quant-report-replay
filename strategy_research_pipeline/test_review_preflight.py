@@ -74,3 +74,30 @@ def test_preflight_preserves_old_receipts_and_rejects_changed_input(tmp_path):
     (job/'source.pdf').write_bytes(b'edited')
     with pytest.raises(ValueError,match='指纹'):
         p.prepare(job,cal,date(2020,2,1))
+
+def test_completed_grounded_review_is_rechecked_without_respawn(tmp_path,monkeypatch):
+    import json
+    d = dual_pilot
+    phase, instruction, binding = 'review-1','fixed evidence',['source','design']
+    schema = d.PREFLIGHT_REVIEW
+    sig = d.token([d.TRANSPORT,phase,'codex',d.CODEX,'high',instruction,schema,binding,[]])
+    root = tmp_path/f'{phase}-codex-{sig[:20]}'
+    attempt = root/'feed1234feed1234'
+    attempt.mkdir(parents=True)
+    item = dict(issue_id='C1',category='scope',basis='caveat',field='execution',evidence='disclosed',
+                acceptance='record in report',impact='document only',effect='none',inputs='',outcome_a='',outcome_b='')
+    reply = dict(findings=[item])
+    save_json(attempt/'dispatch.json',dict(request_sha256=sig,binding=binding,model=d.CODEX,effort='high',skills={}))
+    save_json(attempt/'schema.json',schema)
+    save_json(attempt/'failure.json',dict(reason='首审结论或问题编号无效',exit_code=0))
+    (attempt/'input.txt').write_bytes(instruction.encode())
+    (attempt/'wire.bin').write_bytes(instruction.encode())
+    events=[dict(type='thread.started',thread_id='grounded-review-fixture'),
+            dict(type='item.completed',item=dict(type='agent_message',text=json.dumps(reply))),
+            dict(type='turn.completed')]
+    (attempt/'stdout.txt').write_text('\n'.join(map(json.dumps,events)),encoding='utf-8')
+    (attempt/'stderr.txt').touch()
+    monkeypatch.setattr(d,'native_command',lambda *a:pytest.fail('existing terminal output was not checked'))
+    got,receipt=d.dispatch(tmp_path,phase,'codex',instruction,schema,binding,
+                           validate=lambda value:d.resolve_review(value,[],grounded=True))
+    assert got==reply and receipt==root/'receipt.json' and (attempt/'failure.json').exists()
