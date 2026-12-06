@@ -1126,7 +1126,9 @@ def verify_facts(job, ledger, score, output, facts):
         cross[who],_ = verify_dispatch_receipt(receipt,'r2',who,[binding,token(conflicts)],instruction,CROSS)
     computed = adjudicate(reports, {who: r.simulation_from_evidence(job,ledger,score,output,answer,artifacts)
                                     for who, answer in reports.items()}, conflicts, cross, artifacts)
-    if (any(json.loads(json.dumps(value)) != facts[key] for key,value in computed.items())
+    # Decisions returned in memory and reloaded from JSON must verify identically.
+    recorded = json.loads(json.dumps({key: facts[key] for key in computed}))
+    if (json.loads(json.dumps(computed)) != recorded
             or facts['score']!={'cagr':score['cagr'],'mdd':score['mdd']}
             or facts['codex_summary']!=reports['codex']['summary']):
         raise RecoveryHold('双审裁决或展示指标与原始证据不相符')

@@ -325,7 +325,16 @@ def test_r2_loss_blocks_reverification_and_recovers_exact_bytes(audit_fixture,mo
         stdout.write(''.join(json.dumps(event)+'\n' for event in events).encode())
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(pilot.subprocess,'run',respond)
+    simulate = runner.simulation_from_evidence
+    def with_note(*args):
+        result = simulate(*args)
+        return {**result, 'notes': [*result['notes'], ('风险备注', '保留在裁决中')]}
+
+    monkeypatch.setattr(runner, 'simulation_from_evidence', with_note)
     facts = pilot.dual_audit(f.job,f.submission,f.ledger,f.score,f.output,compact=True)
+    written = read_json(f.output/'facts.json')
+    assert pilot.verify_facts(f.job,f.ledger,f.score,f.output,facts) == pilot.verify_facts(
+        f.job,f.ledger,f.score,f.output,written)
     assert facts['status']=='passed' and len(called)==4
     assert pilot.verify_facts(f.job,f.ledger,f.score,f.output,facts)['status']=='passed'
     receipt = f.output/facts['r2']['gemini']['file']
