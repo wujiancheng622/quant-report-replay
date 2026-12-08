@@ -694,7 +694,7 @@ def build_audit(job, state):
     if handoff.digest(child(job, 'source.txt', file=True)) != handoff.digest(
             child(ledger.parent, 'source.txt', file=True)):
         raise ValueError('盲审原文与已封存的回放原文不一致')
-    runner.extract_audit_packet(job, ledger, audit, blind=True, compact=True)
+    runner.extract_audit_packet(job, ledger, audit, blind=True, compact=False)
     runner.check_audit_coverage(job, ledger, audit)
     packet = child(audit, 'r1_blind_packet.txt')
     shutil.copyfile(child(audit, 'audit_packet.txt', file=True), packet)
