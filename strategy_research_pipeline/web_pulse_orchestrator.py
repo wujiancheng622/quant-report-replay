@@ -979,7 +979,7 @@ def health_result(report, protocol, score, profile_ref, publishable):
 def replay_prompt(job):
     protocol = read_json(job / 'protocol.json')
     return (
-        'Implement the frozen protocol using only this working directory and the pinned offline data under inputs/ and review-preflight/. '
+        'Implement the frozen protocol using only this working directory and the pinned offline data under inputs/ and review-preflight/. The verified S4 coverage index is at review-preflight/coverage-supplement.json (when present) and the frozen cn_daily_standard_v1 execution profile is at execution_profile.json. Do NOT block merely because coverage_pending or runtime_guards is empty—S4 already approved formal_replay_window in protocol.json. '
         'Use relative paths. No network, external tools, provider calls, strategy optimization or email. '
         'Do not run the main replay or write the ledger yet. The controller will seal the code and run it. '
         'Write replay_inputs.json (execution=pipeline-python-v1, entrypoint, files, optional audit_required), '
@@ -1379,6 +1379,7 @@ def replay_workspace(job, state, config, book):
     approved = pinned_value(job, state['approval'])
     require(digest(job / 'protocol.json') == approved['protocol_sha256'], '施工协议与签名批准不一致')
     paths = ['source.pdf', 'source.txt', 'protocol.json', 'freeze_receipt.json', v4.CALENDAR,
+             *([market.SUPPLEMENT] if (job / market.SUPPLEMENT).is_file() else []),
              *read_json(job / 'freeze_receipt.json').get('proxy_files', {}),
              *approved.get('coverage_files', {})]
     frozen = {}
@@ -1388,6 +1389,10 @@ def replay_workspace(job, state, config, book):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         frozen[name] = digest(source)
+    prof_path = strict_child(book, 'execution_profile.json')
+    put(prof_path, execution_profiles.standard_profile())
+    prof_path.chmod(stat.S_IREAD)
+    frozen['execution_profile.json'] = digest(prof_path)
     for name, token in config['replay_inputs'].items():
         original = strict_child(job / 'replay-inputs', name, file=True)
         require(digest(original) == token, f'独立回放输入改变: {name}')
