@@ -38,31 +38,6 @@ S4 = 'S4_DUAL_AUDIT_READY'
 STATE = 'pipeline_state.json'
 ACTIVE = (S1, S2, S3, S4)
 OUTPUTS = ('ledger.csv', 'trades.csv', 'positions.csv', 'account_evidence.json')
-DATA_ALIASES = {
-    'calendar': 'cn_trading_calendar',
-    'calendar/CN': 'cn_trading_calendar',
-    'a_share_universe': 'a_share_universe_with_delisted',
-    'a_share_daily_ohlcv': 'a_share_daily_ohlcv_and_adj',
-    'daily_open_close_unadjusted': 'a_share_daily_ohlcv_and_adj',
-    'a_share_daily_market_cap': 'a_share_daily_market_cap_turnover_valuation',
-    'a_share_turnover': 'a_share_daily_market_cap_turnover_valuation',
-    'daily_total_market_cap_cny': 'a_share_daily_market_cap_turnover_valuation',
-    'daily_amount_turnover': 'a_share_daily_market_cap_turnover_valuation',
-    'a_share_suspension': 'a_share_suspension_and_price_limits',
-    'a_share_price_limits': 'a_share_suspension_and_price_limits',
-    'a_share_corporate_actions': 'a_share_corporate_actions_dividends',
-    'pit_financial_cashflow_balance_sheet_income': 'a_share_pit_financial_statements',
-    'fina_indicator': 'a_share_pit_financial_statements',
-    'fina_indicator.profit_dedt': 'a_share_pit_financial_statements',
-    'fina_indicator.roe_waa': 'a_share_pit_financial_statements',
-    'profit_dedt': 'a_share_pit_financial_statements',
-    'roe_waa': 'a_share_pit_financial_statements',
-    'pit_dividend_4y_history': 'a_share_corporate_actions_dividends',
-    'dividend_history_4y_and_net_profit_4y': 'a_share_corporate_actions_dividends',
-    'industry_classification_history': 'a_share_industry_citic_history',
-    'citic_level1_industry_or_sw_proxy': 'a_share_industry_citic_history',
-    'opening_auction_ticks': 'a_share_call_auction_history',
-}
 SECRET = re.compile(
     r'(?i)\b(?:sk-[\w-]{12,}|xox[a-z]-[\w-]{12,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]+)'
     r'|(?:bearer\s+|(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password)'
@@ -167,6 +142,30 @@ def model_routes(config, overrides=None):
     )
 
 
+def resolve_domains(domains, fields):
+    aliases = {}
+    for domain, capability in domains.items():
+        if capability['status'] != 'supported':
+            continue
+        declared = capability.get('aliases', [])
+        if not isinstance(declared, list):
+            raise ValueError(f'数据域 aliases 须为列表：{domain}')
+        for alias in declared:
+            if (not isinstance(alias, str) or not alias or alias.strip() != alias
+                    or alias in domains or alias in aliases):
+                raise ValueError(f'数据域别名无效或冲突：{domain}')
+            aliases[alias] = domain
+
+    resolved = {}
+    for field in fields:
+        if field in aliases:
+            domain = aliases[field]
+            resolved[field] = dict(domains[domain], resolved_domain=domain, resolved_from=field)
+        else:
+            resolved[field] = domains.get(field, {'status': 'unknown'})
+    return resolved
+
+
 def capability(job, config):
     started = monotonic()
     result = Queue(maxsize=1)
@@ -186,17 +185,14 @@ def capability(job, config):
                 'opening_auction_required', 'opening_auction_ticks_required',
                 'auction_ticks_required', 'auction_matching_required',
             )):
-                fields.append('opening_auction_ticks')
+                fields.append('a_share_call_auction_history')
             if not fields or any(not isinstance(field, str) or not field for field in fields):
                 raise ValueError('简报须声明必需数据域')
             profile_path = plain_file(PROFILE)
             profile_bytes = profile_path.read_bytes()
             profile = json.loads(profile_bytes)
-            domains = {
-                field: profile['quant_domains'].get(DATA_ALIASES.get(field, field), {'status': 'unknown'})
-                for field in fields
-            }
-            result.put(dict(domains=domains, source_priority=profile['source_priority_policy'],
+            domains = resolve_domains(profile['domains'], fields)
+            result.put(dict(domains=domains, source_priority=profile['source_priority'],
                             caching_policy=profile['caching_policy'],
                             profile_sha256=sha256(profile_bytes).hexdigest()))
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -212,10 +208,10 @@ def capability(job, config):
     admission['elapsed_seconds'] = round(monotonic() - started, 6)
     handoff.save_json(child(job, 'capability.json'), admission)
     statuses = {item['status'] for item in admission['domains'].values()}
-    if 'unsupported' in statuses:
-        return 'UNSUPPORTED_DATA'
     if 'unknown' in statuses:
         return 'BLOCKED_UNKNOWN_DATA'
+    if statuses != {'supported'}:
+        return 'UNSUPPORTED_DATA'
     return S2
 
 

@@ -448,7 +448,7 @@ class Pulse:
                                          previous=self.previous_design(prior),
                                          preflight=read_json(job / WORK / market.FILE),
                                          execution_profile=execution_profiles.standard_profile(),
-                                         data_capabilities=(read_json(KERNEL / 'data_source_capability_profile.json').get('quant_domains') if (KERNEL / 'data_source_capability_profile.json').is_file() else {})),
+                                         data_capabilities=(read_json(KERNEL / 'data_source_capability_profile.json').get('domains') if (KERNEL / 'data_source_capability_profile.json').is_file() else {})),
                                     ensure_ascii=False) + '\n' + markdown)
         state.update(state='S2_WEB_DESIGN', design_request=website_request(
             job, f'design-{rev}', binding, instruction, pilot.CONTRACT_V4_1_DESIGN))

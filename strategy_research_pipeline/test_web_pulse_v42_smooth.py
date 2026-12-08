@@ -153,7 +153,7 @@ def never(*args, **kwargs):
 
 
 def test_unsupported_stops_within_two_seconds(tmp_path, monkeypatch):
-    job = initialize(tmp_path, ['calendar', 'opening_auction_ticks'])
+    job = initialize(tmp_path, ['calendar', 'a_share_call_auction_history'])
     monkeypatch.setattr(smooth, 'model_turn', never)
     started = monotonic()
     result = smooth.tick(job)
@@ -161,6 +161,51 @@ def test_unsupported_stops_within_two_seconds(tmp_path, monkeypatch):
     assert result['state'] == 'UNSUPPORTED_DATA'
     assert not (job/'workspace').exists()
     assert smooth.tick(job) == result
+
+
+def test_declared_domain_aliases_are_recorded(tmp_path):
+    aliases = {
+        'trading_calendar': 'cn_trading_calendar',
+        'pit_financials': 'a_share_pit_financial_statements',
+        'a_share_daily_market_cap_turnover': 'a_share_daily_market_cap_turnover_valuation',
+    }
+    job = initialize(tmp_path, list(aliases))
+    assert smooth.tick(job)['state'] == smooth.S2
+    resolved = smooth.json_object(job/'capability.json')['domains']
+    for alias, domain in aliases.items():
+        assert resolved[alias]['status'] == 'supported'
+        assert resolved[alias]['resolved_from'] == alias
+        assert resolved[alias]['resolved_domain'] == domain
+
+
+@pytest.mark.parametrize('unmapped', ['patent_data', 'PIT_FINANCIALS', 'opening_auction_ticks'])
+def test_unlisted_domain_hard_blocks(tmp_path, monkeypatch, unmapped):
+    job = initialize(tmp_path, ['trading_calendar', unmapped])
+    monkeypatch.setattr(smooth, 'model_turn', never)
+    assert smooth.tick(job)['state'] == 'BLOCKED_UNKNOWN_DATA'
+    assert smooth.json_object(job/'capability.json')['domains'][unmapped] == {'status': 'unknown'}
+    assert not (job/'workspace').exists()
+
+
+def test_only_supported_domains_supply_aliases():
+    domains = {
+        'first': {'status': 'supported', 'aliases': ['short']},
+        'blocked': {'status': 'unsupported', 'aliases': ['blocked_short']},
+        'quota': {'status': 'partial_quota_limited', 'aliases': ['quota_short']},
+    }
+    assert smooth.resolve_domains(domains, ['blocked_short', 'quota_short']) == {
+        'blocked_short': {'status': 'unknown'}, 'quota_short': {'status': 'unknown'}
+    }
+    domains['first']['aliases'].append('blocked')
+    with pytest.raises(ValueError, match='冲突'):
+        smooth.resolve_domains(domains, ['blocked'])
+
+
+def test_partially_covered_domain_hard_blocks(tmp_path, monkeypatch):
+    job = initialize(tmp_path, ['a_share_intraday_1m_5m_and_live_tick'])
+    monkeypatch.setattr(smooth, 'model_turn', never)
+    assert smooth.tick(job)['state'] == 'UNSUPPORTED_DATA'
+    assert not (job/'workspace').exists()
 
 
 def test_named_financial_fields_reach_live_fetch_stage(tmp_path):
