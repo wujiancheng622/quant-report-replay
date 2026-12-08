@@ -247,12 +247,14 @@
       "primary": "tushare_5000:index_classify(SW2021)+index_member_all+sw_daily",
       "backup": [
         "ftshare_free:sw-industry/constituent-history(待准确性验收)"
-      ]
+      ],
+      "pit_date_rule": "仅含 in_date/out_date（无 ann_date），行业快照必须按 in_date <= signal_date 且 (out_date 为空或 out_date > signal_date) 判定"
     },
     "a_share_industry_citic_history": {
       "status": "supported",
       "primary": "tushare_5000:ci_index_member+ci_daily",
-      "backup": []
+      "backup": [],
+      "pit_date_rule": "仅含 in_date/out_date（无 ann_date），行业快照必须按 in_date <= signal_date 且 (out_date 为空或 out_date > signal_date) 判定"
     },
     "cn_index_daily_and_constituent_weights": {
       "status": "supported",
@@ -534,7 +536,8 @@
           "n_versions",
           "first_announce"
         ],
-        "cache_policy": "always_live"
+        "cache_policy": "always_live",
+        "mandatory_pit_param": "versions='all' (默认 latest 会丢失历史首次公告版本导致前视偏差，PIT 回测必须显式传 versions='all')"
       },
       "POST /api/v1/data/download": {
         "status": "verified_ok",
