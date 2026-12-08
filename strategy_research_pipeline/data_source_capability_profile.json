@@ -348,5 +348,3902 @@
       "ftshare_free"
     ],
     "rule": "QMT 8002 为第一优先级：凡 QMT 有数据且无已知缺陷/质量瑕疵的字段一律以 QMT 为准；仅在 QMT 缺失该字段或存在明确缺陷（如历史退市股缺失导致幸存者偏差、无历史每日市值/换手/PE-PB面板、无历史停复牌/涨跌停全市场表、无中信/申万历史行业变动等）时，才依次降级使用 Tushare 5000 或 FtShare 免费版。"
+  },
+  "caching_policy": {
+    "mode": "live_first_strict_immutable_only",
+    "rule": "默认实时现拉，不盲目走缓存。凡拉取速度快（秒级/分钟级）或存在回溯重算/修订可能的接口（前复权价格、复权因子、分红除权、财务报表、行业成分、股票列表/更名/退市状态），一律实时现拉，禁止复用旧缓存；仅在拉取耗时极长且能严格证明历史已收盘数据不可变（如历史不复权原始日线 OHLCV、历史每日涨跌停价、历史停复牌记录）时，才允许考虑只读冷缓存并需核验指纹。",
+    "never_cache_categories": [
+      "forward_adjusted_prices (每次除权除息全历史数值重算)",
+      "adj_factor / dividends / corporate_actions (存在除权修正或新公告)",
+      "financial_statements (存在追溯重述、业绩快报转正报、修订版本)",
+      "universe / namechange / industry_membership / index_weight (随时间动态更新)",
+      "fast_live_queries (秒级接口一律现拉)"
+    ],
+    "strictly_immutable_closed_history_only": [
+      "historical_unadjusted_daily_ohlcv (已收盘历史不复权日线)",
+      "historical_stk_limit (已收盘历史每日涨跌停价)",
+      "historical_suspend_d (已收盘历史停复牌记录)"
+    ]
+  },
+  "interface_catalog": {
+    "counts": {
+      "qmt_8002": 14,
+      "tushare_5000_probed": 77,
+      "ftshare_free_total": 168
+    },
+    "qmt_8002": {
+      "GET /health": {
+        "status": "verified_ok",
+        "cache_policy": "always_live",
+        "purpose": "只读网关连通与版本健康检查(role=market, write_ready=false)"
+      },
+      "GET /api/v1/market_data": {
+        "status": "verified_ok",
+        "params": [
+          "stock_code",
+          "period(1d/1m/5m)",
+          "start_time",
+          "end_time",
+          "count",
+          "dividend_type(none/front/back)"
+        ],
+        "fields": [
+          "time",
+          "open",
+          "high",
+          "low",
+          "close",
+          "volume",
+          "amount",
+          "preClose",
+          "suspendFlag"
+        ],
+        "cache_policy": "live_preferred_never_cache_front_adj"
+      },
+      "POST /api/v1/market_data/batch": {
+        "status": "verified_ok",
+        "params": [
+          "stock_list(<=20)",
+          "period",
+          "start_time",
+          "end_time"
+        ],
+        "cache_policy": "live_preferred_closed_unadj_only"
+      },
+      "GET /api/v1/tick": {
+        "status": "verified_ok",
+        "params": [
+          "stock_code"
+        ],
+        "fields": [
+          "time",
+          "lastPrice",
+          "open",
+          "high",
+          "low",
+          "lastClose",
+          "amount",
+          "volume",
+          "stockStatus",
+          "askPrice(5)",
+          "bidPrice(5)",
+          "askVol(5)",
+          "bidVol(5)"
+        ],
+        "cache_policy": "always_live"
+      },
+      "GET /api/v1/sectors": {
+        "status": "verified_ok",
+        "count": 33,
+        "cache_policy": "always_live"
+      },
+      "GET /api/v1/sector_stocks": {
+        "status": "verified_ok",
+        "params": [
+          "sector_name"
+        ],
+        "caveat": "仅含当前存续标的(如沪深A股5225只)，不含历史退市股",
+        "cache_policy": "always_live"
+      },
+      "GET /api/v1/instrument": {
+        "status": "verified_ok",
+        "params": [
+          "stock_code"
+        ],
+        "fields": [
+          "ExchangeID",
+          "InstrumentID",
+          "InstrumentName",
+          "OpenDate",
+          "ExpireDate",
+          "PreClose",
+          "UpStopPrice",
+          "DownStopPrice"
+        ],
+        "cache_policy": "always_live"
+      },
+      "GET /api/v1/trading_calendar": {
+        "status": "verified_ok",
+        "params": [
+          "market",
+          "start_time",
+          "end_time"
+        ],
+        "cache_policy": "always_live"
+      },
+      "GET /api/v1/trading_dates": {
+        "status": "verified_ok",
+        "params": [
+          "market",
+          "start_time",
+          "end_time"
+        ],
+        "cache_policy": "always_live"
+      },
+      "GET /api/v1/dividends": {
+        "status": "verified_ok",
+        "params": [
+          "stock_code"
+        ],
+        "fields": [
+          "time",
+          "interest",
+          "stockBonus",
+          "stockGift",
+          "allotNum",
+          "allotPrice",
+          "gugai",
+          "dr"
+        ],
+        "cache_policy": "always_live"
+      },
+      "GET /api/v1/financial/tables": {
+        "status": "verified_ok",
+        "tables": [
+          "ASHAREBALANCESHEET",
+          "ASHAREINCOME",
+          "ASHARECASHFLOW",
+          "PERSHAREINDEX",
+          "CAPITALSTRUCTURE",
+          "SHAREHOLDER",
+          "TOP10HOLDER",
+          "TOP10FLOWHOLDER"
+        ],
+        "cache_policy": "always_live"
+      },
+      "GET /api/v1/financial/status": {
+        "status": "verified_ok",
+        "local_dat_stocks": 5230,
+        "newest_mtime": "2026-11-17",
+        "cache_policy": "always_live"
+      },
+      "POST /api/v1/financial/query": {
+        "status": "verified_ok",
+        "params": [
+          "codes",
+          "tables",
+          "start_time",
+          "end_time",
+          "as_of"
+        ],
+        "fields_meta": [
+          "code",
+          "period",
+          "announce",
+          "version",
+          "n_versions",
+          "first_announce"
+        ],
+        "cache_policy": "always_live"
+      },
+      "POST /api/v1/data/download": {
+        "status": "verified_ok",
+        "purpose": "触发本地行情缓存下载（只读研究前准备）",
+        "cache_policy": "always_live"
+      }
+    },
+    "tushare_5000": {
+      "trade_cal": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 31,
+        "fields_count": 4,
+        "fields_sample": [
+          "exchange",
+          "cal_date",
+          "is_open",
+          "pretrade_date"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "stock_basic_L": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 10,
+        "fields_sample": [
+          "ts_code",
+          "symbol",
+          "name",
+          "area",
+          "industry",
+          "cnspell",
+          "market",
+          "list_date",
+          "act_name",
+          "act_ent_type"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "stock_basic_D": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 10,
+        "fields_sample": [
+          "ts_code",
+          "symbol",
+          "name",
+          "area",
+          "industry",
+          "cnspell",
+          "market",
+          "list_date",
+          "act_name",
+          "act_ent_type"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "stock_basic_P": {
+        "status": "ok_empty_snapshot",
+        "code": 0,
+        "sample_rows": 0,
+        "fields_count": 10,
+        "fields_sample": [
+          "ts_code",
+          "symbol",
+          "name",
+          "area",
+          "industry",
+          "cnspell",
+          "market",
+          "list_date",
+          "act_name",
+          "act_ent_type"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "namechange": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 4,
+        "fields_count": 6,
+        "fields_sample": [
+          "ts_code",
+          "name",
+          "start_date",
+          "end_date",
+          "ann_date",
+          "change_reason"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "stock_company": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 1,
+        "fields_count": 18,
+        "fields_sample": [
+          "ts_code",
+          "com_name",
+          "com_id",
+          "chairman",
+          "manager",
+          "secretary",
+          "reg_capital",
+          "setup_date",
+          "province",
+          "city",
+          "introduction",
+          "website"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "new_share": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 13,
+        "fields_count": 12,
+        "fields_sample": [
+          "ts_code",
+          "sub_code",
+          "name",
+          "ipo_date",
+          "issue_date",
+          "amount",
+          "market_amount",
+          "price",
+          "pe",
+          "limit_amount",
+          "funds",
+          "ballot"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "daily": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 11,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "open",
+          "high",
+          "low",
+          "close",
+          "pre_close",
+          "change",
+          "pct_chg",
+          "vol",
+          "amount"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "weekly": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 9,
+        "fields_count": 11,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "close",
+          "open",
+          "high",
+          "low",
+          "pre_close",
+          "change",
+          "pct_chg",
+          "vol",
+          "amount"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "monthly": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 14,
+        "fields_count": 11,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "close",
+          "open",
+          "high",
+          "low",
+          "pre_close",
+          "change",
+          "pct_chg",
+          "vol",
+          "amount"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "adj_factor": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 3,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "adj_factor"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "daily_basic": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 18,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "close",
+          "turnover_rate",
+          "turnover_rate_f",
+          "volume_ratio",
+          "pe",
+          "pe_ttm",
+          "pb",
+          "ps",
+          "ps_ttm",
+          "dv_ratio"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "stk_limit": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 4,
+        "fields_sample": [
+          "trade_date",
+          "ts_code",
+          "up_limit",
+          "down_limit"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "suspend_d": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 15,
+        "fields_count": 4,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "suspend_timing",
+          "suspend_type"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "bak_daily": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 31,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "name",
+          "pct_change",
+          "close",
+          "change",
+          "open",
+          "high",
+          "low",
+          "pre_close",
+          "vol_ratio",
+          "turn_over"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "stk_factor": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 35,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "close",
+          "open",
+          "high",
+          "low",
+          "pre_close",
+          "change",
+          "pct_change",
+          "vol",
+          "amount",
+          "adj_factor"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "stk_factor_pro": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 261,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "open",
+          "open_hfq",
+          "open_qfq",
+          "high",
+          "high_hfq",
+          "high_qfq",
+          "low",
+          "low_hfq",
+          "low_qfq",
+          "close"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "income": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 6,
+        "fields_count": 85,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "f_ann_date",
+          "end_date",
+          "report_type",
+          "comp_type",
+          "end_type",
+          "basic_eps",
+          "diluted_eps",
+          "total_revenue",
+          "revenue",
+          "int_income"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "balancesheet": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 8,
+        "fields_count": 152,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "f_ann_date",
+          "end_date",
+          "report_type",
+          "comp_type",
+          "end_type",
+          "total_share",
+          "cap_rese",
+          "undistr_porfit",
+          "surplus_rese",
+          "special_rese"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "cashflow": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 9,
+        "fields_count": 97,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "f_ann_date",
+          "end_date",
+          "comp_type",
+          "report_type",
+          "end_type",
+          "net_profit",
+          "finan_exp",
+          "c_fr_sale_sg",
+          "recp_tax_rends",
+          "n_depos_incr_fi"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "fina_indicator": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 7,
+        "fields_count": 108,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "end_date",
+          "eps",
+          "dt_eps",
+          "total_revenue_ps",
+          "revenue_ps",
+          "capital_rese_ps",
+          "surplus_rese_ps",
+          "undist_profit_ps",
+          "extra_item",
+          "profit_dedt"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "dividend": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 98,
+        "fields_count": 14,
+        "fields_sample": [
+          "ts_code",
+          "end_date",
+          "ann_date",
+          "div_proc",
+          "stk_div",
+          "stk_bo_rate",
+          "stk_co_rate",
+          "cash_div",
+          "cash_div_tax",
+          "record_date",
+          "ex_date",
+          "pay_date"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "forecast": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 16,
+        "fields_count": 13,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "end_date",
+          "type",
+          "p_change_min",
+          "p_change_max",
+          "net_profit_min",
+          "net_profit_max",
+          "last_parent_net",
+          "first_ann_date",
+          "summary",
+          "change_reason"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "express": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 4,
+        "fields_count": 15,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "end_date",
+          "revenue",
+          "operate_profit",
+          "total_profit",
+          "n_income",
+          "total_assets",
+          "total_hldr_eqy_exc_min_int",
+          "diluted_eps",
+          "diluted_roe",
+          "yoy_net_profit"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "fina_audit": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 39,
+        "fields_count": 7,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "end_date",
+          "audit_result",
+          "audit_fees",
+          "audit_agency",
+          "audit_sign"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "fina_mainbz": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 150,
+        "fields_count": 8,
+        "fields_sample": [
+          "ts_code",
+          "end_date",
+          "bz_item",
+          "bz_code",
+          "bz_sales",
+          "bz_profit",
+          "bz_cost",
+          "curr_type"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "disclosure_date": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 5,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "end_date",
+          "pre_date",
+          "actual_date"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "index_classify_SW2021": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 31,
+        "fields_count": 7,
+        "fields_sample": [
+          "index_code",
+          "industry_name",
+          "level",
+          "industry_code",
+          "is_pub",
+          "parent_code",
+          "src"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "index_member_all": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 11,
+        "fields_sample": [
+          "l1_code",
+          "l1_name",
+          "l2_code",
+          "l2_name",
+          "l3_code",
+          "l3_name",
+          "ts_code",
+          "name",
+          "in_date",
+          "out_date",
+          "is_new"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "ci_index_member": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 11,
+        "fields_sample": [
+          "l1_code",
+          "l1_name",
+          "l2_code",
+          "l2_name",
+          "l3_code",
+          "l3_name",
+          "ts_code",
+          "name",
+          "in_date",
+          "out_date",
+          "is_new"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "sw_daily": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 439,
+        "fields_count": 15,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "name",
+          "open",
+          "low",
+          "high",
+          "close",
+          "change",
+          "pct_change",
+          "vol",
+          "amount",
+          "pe"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "ci_daily": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 437,
+        "fields_count": 11,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "open",
+          "low",
+          "high",
+          "close",
+          "pre_close",
+          "change",
+          "pct_change",
+          "vol",
+          "amount"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "index_basic": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 8,
+        "fields_sample": [
+          "ts_code",
+          "name",
+          "market",
+          "publisher",
+          "category",
+          "base_date",
+          "base_point",
+          "list_date"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "index_daily": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 11,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "close",
+          "open",
+          "high",
+          "low",
+          "pre_close",
+          "change",
+          "pct_chg",
+          "vol",
+          "amount"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "index_weight": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 300,
+        "fields_count": 4,
+        "fields_sample": [
+          "index_code",
+          "con_code",
+          "trade_date",
+          "weight"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "index_dailybasic": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 12,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "total_mv",
+          "float_mv",
+          "total_share",
+          "float_share",
+          "free_share",
+          "turnover_rate",
+          "turnover_rate_f",
+          "pe",
+          "pe_ttm",
+          "pb"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "fund_basic_E": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 25,
+        "fields_sample": [
+          "ts_code",
+          "name",
+          "management",
+          "custodian",
+          "fund_type",
+          "found_date",
+          "due_date",
+          "list_date",
+          "issue_date",
+          "delist_date",
+          "issue_amount",
+          "m_fee"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "etf_basic": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 14,
+        "fields_sample": [
+          "ts_code",
+          "csname",
+          "extname",
+          "cname",
+          "index_code",
+          "index_name",
+          "setup_date",
+          "list_date",
+          "list_status",
+          "exchange",
+          "mgr_name",
+          "custod_name"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "fund_daily": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 11,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "pre_close",
+          "open",
+          "high",
+          "low",
+          "close",
+          "change",
+          "pct_chg",
+          "vol",
+          "amount"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "fund_adj": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 3,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "adj_factor"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "fund_nav": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 9,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "nav_date",
+          "unit_nav",
+          "accum_nav",
+          "accum_div",
+          "net_asset",
+          "adj_nav",
+          "update_flag"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "fund_div": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 22,
+        "fields_count": 16,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "imp_anndate",
+          "base_date",
+          "div_proc",
+          "record_date",
+          "ex_date",
+          "pay_date",
+          "earpay_date",
+          "net_ex_date",
+          "div_cash",
+          "base_unit"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "fund_share": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 5,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "fd_share",
+          "fund_type",
+          "market"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "fund_portfolio": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 782,
+        "fields_count": 8,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "end_date",
+          "symbol",
+          "mkv",
+          "amount",
+          "stk_mkv_ratio",
+          "stk_float_ratio"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "cb_basic": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 27,
+        "fields_sample": [
+          "ts_code",
+          "bond_full_name",
+          "bond_short_name",
+          "cb_type",
+          "cb_code",
+          "stk_code",
+          "stk_short_name",
+          "maturity",
+          "par",
+          "issue_price",
+          "issue_size",
+          "remain_size"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "cb_daily": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 11,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "pre_close",
+          "open",
+          "high",
+          "low",
+          "close",
+          "change",
+          "pct_chg",
+          "vol",
+          "amount"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "cb_issue": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 23,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "res_ann_date",
+          "plan_issue_size",
+          "issue_size",
+          "issue_price",
+          "issue_type",
+          "onl_code",
+          "onl_name",
+          "onl_date",
+          "onl_size",
+          "onl_pch_vol"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "cb_call": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 11,
+        "fields_sample": [
+          "ts_code",
+          "call_type",
+          "is_call",
+          "ann_date",
+          "call_date",
+          "call_price",
+          "call_price_tax",
+          "call_vol",
+          "call_amount",
+          "payment_date",
+          "call_reg_date"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "cb_rate": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 5,
+        "fields_count": 1,
+        "fields_sample": [
+          "ts_code"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "cb_price_chg": {
+        "status": "permission_denied_40203",
+        "code": 40203,
+        "sample_rows": 0,
+        "fields_count": 0,
+        "fields_sample": [],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": "抱歉，您没有接口(cb_price_chg)访问权限，权限的具体详情访问：https://tushare.pro/document/1?doc_id=108。"
+      },
+      "cb_share": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 322,
+        "fields_count": 15,
+        "fields_sample": [
+          "ts_code",
+          "bond_short_name",
+          "publish_date",
+          "end_date",
+          "issue_size",
+          "convert_price_initial",
+          "convert_price",
+          "convert_val",
+          "convert_vol",
+          "convert_ratio",
+          "acc_convert_val",
+          "acc_convert_vol"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "margin": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 3,
+        "fields_count": 9,
+        "fields_sample": [
+          "trade_date",
+          "exchange_id",
+          "rzye",
+          "rzmre",
+          "rzche",
+          "rqye",
+          "rqmcl",
+          "rzrqye",
+          "rqyl"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "margin_detail": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 10,
+        "fields_sample": [
+          "trade_date",
+          "ts_code",
+          "rzye",
+          "rqye",
+          "rzmre",
+          "rqyl",
+          "rzche",
+          "rqchl",
+          "rqmcl",
+          "rzrqye"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "moneyflow": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 20,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "buy_sm_vol",
+          "buy_sm_amount",
+          "sell_sm_vol",
+          "sell_sm_amount",
+          "buy_md_vol",
+          "buy_md_amount",
+          "sell_md_vol",
+          "sell_md_amount",
+          "buy_lg_vol",
+          "buy_lg_amount"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "moneyflow_hsgt": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 7,
+        "fields_sample": [
+          "trade_date",
+          "ggt_ss",
+          "ggt_sz",
+          "hgt",
+          "sgt",
+          "north_money",
+          "south_money"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "hk_hold": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 7,
+        "fields_sample": [
+          "code",
+          "trade_date",
+          "ts_code",
+          "name",
+          "vol",
+          "ratio",
+          "exchange"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "top_list": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 86,
+        "fields_count": 15,
+        "fields_sample": [
+          "trade_date",
+          "ts_code",
+          "name",
+          "close",
+          "pct_change",
+          "turnover_rate",
+          "amount",
+          "l_sell",
+          "l_buy",
+          "l_amount",
+          "net_amount",
+          "net_rate"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "top_inst": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 860,
+        "fields_count": 10,
+        "fields_sample": [
+          "trade_date",
+          "ts_code",
+          "exalter",
+          "buy",
+          "buy_rate",
+          "sell",
+          "sell_rate",
+          "net_buy",
+          "side",
+          "reason"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "stk_holdernumber": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 150,
+        "fields_count": 4,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "end_date",
+          "holder_num"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "top10_holders": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 50,
+        "fields_count": 9,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "end_date",
+          "holder_name",
+          "hold_amount",
+          "hold_ratio",
+          "hold_float_ratio",
+          "hold_change",
+          "holder_type"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "top10_floatholders": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 50,
+        "fields_count": 9,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "end_date",
+          "holder_name",
+          "hold_amount",
+          "hold_ratio",
+          "hold_float_ratio",
+          "hold_change",
+          "holder_type"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "repurchase": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 728,
+        "fields_count": 9,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "end_date",
+          "proc",
+          "exp_date",
+          "vol",
+          "amount",
+          "high_limit",
+          "low_limit"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "share_float": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 7,
+        "fields_sample": [
+          "ts_code",
+          "ann_date",
+          "float_date",
+          "float_share",
+          "float_ratio",
+          "holder_name",
+          "share_type"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "pledge_stat": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 656,
+        "fields_count": 7,
+        "fields_sample": [
+          "ts_code",
+          "end_date",
+          "pledge_count",
+          "unrest_pledge",
+          "rest_pledge",
+          "total_share",
+          "pledge_ratio"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "cyq_perf": {
+        "status": "ok_quota_limited_trial",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 11,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "his_low",
+          "his_high",
+          "cost_5pct",
+          "cost_15pct",
+          "cost_50pct",
+          "cost_85pct",
+          "cost_95pct",
+          "weight_avg",
+          "winner_rate"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "cyq_chips": {
+        "status": "ok_quota_limited_trial",
+        "code": 0,
+        "sample_rows": 1030,
+        "fields_count": 4,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "price",
+          "percent"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "stk_auction": {
+        "status": "permission_denied_40203",
+        "code": 40203,
+        "sample_rows": 0,
+        "fields_count": 0,
+        "fields_sample": [],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": "抱歉，您没有接口(stk_auction)访问权限，权限的具体详情访问：https://tushare.pro/document/1?doc_id=108。"
+      },
+      "stk_mins": {
+        "status": "ok_quota_limited_trial",
+        "code": 0,
+        "sample_rows": 6,
+        "fields_count": 8,
+        "fields_sample": [
+          "ts_code",
+          "trade_time",
+          "close",
+          "open",
+          "high",
+          "low",
+          "vol",
+          "amount"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "broker_recommend": {
+        "status": "ok_quota_limited_trial",
+        "code": 0,
+        "sample_rows": 201,
+        "fields_count": 4,
+        "fields_sample": [
+          "month",
+          "broker",
+          "ts_code",
+          "name"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "report_rc": {
+        "status": "ok_quota_limited_trial",
+        "code": 0,
+        "sample_rows": 5,
+        "fields_count": 21,
+        "fields_sample": [
+          "ts_code",
+          "name",
+          "report_date",
+          "report_title",
+          "report_type",
+          "classify",
+          "org_name",
+          "author_name",
+          "quarter",
+          "op_rt",
+          "op_pr",
+          "tp"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "fut_basic": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 15,
+        "fields_sample": [
+          "ts_code",
+          "symbol",
+          "exchange",
+          "name",
+          "fut_code",
+          "multiplier",
+          "trade_unit",
+          "per_unit",
+          "quote_unit",
+          "quote_unit_desc",
+          "d_mode_desc",
+          "list_date"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "fut_daily": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 15,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "pre_close",
+          "pre_settle",
+          "open",
+          "high",
+          "low",
+          "close",
+          "settle",
+          "change1",
+          "change2",
+          "vol"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "opt_basic": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 20,
+        "fields_sample": [
+          "ts_code",
+          "symbol",
+          "exchange",
+          "name",
+          "per_unit",
+          "opt_code",
+          "opt_type",
+          "call_put",
+          "exercise_type",
+          "exercise_price",
+          "opt_multiplier",
+          "s_month"
+        ],
+        "cache_policy": "always_live",
+        "error": null
+      },
+      "shibor": {
+        "status": "verified_ok",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 9,
+        "fields_sample": [
+          "date",
+          "on",
+          "1w",
+          "2w",
+          "1m",
+          "3m",
+          "6m",
+          "9m",
+          "1y"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "yc_cb": {
+        "status": "permission_denied_40203",
+        "code": 40203,
+        "sample_rows": 0,
+        "fields_count": 0,
+        "fields_sample": [],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": "抱歉，您没有接口(yc_cb)访问权限，权限的具体详情访问：https://tushare.pro/document/1?doc_id=108。"
+      },
+      "hk_daily": {
+        "status": "ok_quota_limited_trial",
+        "code": 0,
+        "sample_rows": 10,
+        "fields_count": 11,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "open",
+          "high",
+          "low",
+          "close",
+          "pre_close",
+          "change",
+          "pct_chg",
+          "vol",
+          "amount"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      },
+      "us_daily": {
+        "status": "ok_quota_limited_trial",
+        "code": 0,
+        "sample_rows": 9,
+        "fields_count": 11,
+        "fields_sample": [
+          "ts_code",
+          "trade_date",
+          "close",
+          "open",
+          "high",
+          "low",
+          "pre_close",
+          "pct_change",
+          "vol",
+          "amount",
+          "vwap"
+        ],
+        "cache_policy": "live_preferred_closed_history_immutable",
+        "error": null
+      }
+    },
+    "ftshare_free": [
+      {
+        "name": "股票复权因子",
+        "category": "股票数据 / 行情数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-adjust-factor",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限按共同末日归一的 ex_adj_factor。",
+        "tushare_apis": [
+          "adj_factor"
+        ],
+        "qmt_apis": [
+          "dividends"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "大宗交易",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/block-trades",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "23 笔同价同买卖方成交量一致；匹配键与覆盖尚需扩样。",
+        "tushare_apis": [
+          "block_trade"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "北交所映射",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/bse-mapping",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "bse_mapping"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股票K线",
+        "category": "股票数据 / 行情数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-candlesticks",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "不复权四价，可作研究第三通道。",
+        "tushare_apis": [
+          "daily",
+          "weekly",
+          "monthly"
+        ],
+        "qmt_apis": [
+          "market_data"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "融资融券明细",
+        "category": "股票数据 / 两融及转融通",
+        "endpoint": "/gateway/api/v1/market/data/margin-trading-details",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "融资余额、买入额等可人工核验；偿还额未通过。",
+        "tushare_apis": [
+          "margin_detail"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "交易所融资融券汇总日度",
+        "category": "股票数据 / 两融及转融通",
+        "endpoint": "/gateway/api/v1/market/data/exchange-margin-summaries",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "六个已核对字段可人工对照；融资偿还额禁作替换。",
+        "tushare_apis": [
+          "margin"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股票IPO",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-ipos",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "29 个可比发行价一致；PE 13/27、发行量 25/30 不同，分别检查 PE 与发行量字段口径。",
+        "tushare_apis": [
+          "new_share"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股权质押明细",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/pledge/pledge-detail",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "平安银行一个报告期的质押笔数、比例一致；金额及其他报告期待验。",
+        "tushare_apis": [
+          "pledge_stat",
+          "pledge_detail"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股权质押汇总",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/pledge/pledge-summary",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "对异常字段保留原值作诊断，暂不导入。",
+        "tushare_apis": [
+          "pledge_stat"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "限售解禁",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/unlock/stock_unlock",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "平安银行 6 个日期汇总解禁股数一致；持有人明细待验。",
+        "tushare_apis": [
+          "share_float"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股东人数",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/holder/stock-holder-nums",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stk_holdernumber"
+        ],
+        "qmt_apis": [
+          "financial/query"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股东增减持",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/holder/stock-share-chg",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stk_holdertrade"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股票基础信息",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-description",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "目前只支持浦发银行样本人工复核。",
+        "tushare_apis": [
+          "stock_basic"
+        ],
+        "qmt_apis": [
+          "instrument"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "公司列表",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/company-list",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stock_company",
+          "stock_basic"
+        ],
+        "qmt_apis": [
+          "instrument"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "互联互通成份",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-connect-members",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stock_hsgt"
+        ],
+        "qmt_apis": [
+          "sector_stocks"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "风险警示股",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/risk-warning-stocks",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stock_st",
+          "st"
+        ],
+        "qmt_apis": [
+          "instrument"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "停牌列表",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/suspension-list",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "已验单日代码集合；仍需更多日期和停牌类型。",
+        "tushare_apis": [
+          "suspend_d"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "A股行情列表",
+        "category": "股票数据 / 行情数据",
+        "endpoint": "/gateway/api/v1/market/data/daec/stocks/all",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "rt_k"
+        ],
+        "qmt_apis": [
+          "tick"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "标的昨收价",
+        "category": "股票数据 / 行情数据",
+        "endpoint": "/gateway/api/v1/market/data/daec/history/prev-closes",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限按原口径交叉核验昨收。",
+        "tushare_apis": [
+          "daily"
+        ],
+        "qmt_apis": [
+          "market_data"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "市场行情快照",
+        "category": "股票数据 / 行情数据",
+        "endpoint": "/gateway/api/v1/market/data/daec/market/snapshot",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "对异常字段保留原值作诊断，暂不导入。",
+        "tushare_apis": [
+          "daily_info",
+          "sz_daily_info"
+        ],
+        "qmt_apis": [
+          "market_data/batch"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "十大流通股东",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/holder/stock-holder-ften",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "平安银行一个报告期，10 个持有人持股数一致；流通与限售细分待验。",
+        "tushare_apis": [
+          "top10_floatholders"
+        ],
+        "qmt_apis": [
+          "financial/query"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "十大股东",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/holder/stock-holder-ten",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "平安银行一个报告期，10 个持有人持股数一致；披露时点待核对。",
+        "tushare_apis": [
+          "top10_holders"
+        ],
+        "qmt_apis": [
+          "financial/query"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "龙虎榜明细",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/abnormal-trading-details",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "top_inst"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "龙虎榜总览",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/abnormal-trading-overview",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "只验收共同代码的收盘价和涨跌幅；原因、榜单覆盖待验。",
+        "tushare_apis": [
+          "top_list"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "交易日历",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/time/trading-calendar",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "内地日历可作交叉校验；香港分支待验收。",
+        "tushare_apis": [
+          "trade_cal",
+          "hk_tradecal"
+        ],
+        "qmt_apis": [
+          "trading_dates"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "百度财经日历",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/finance/financial-calendar/baidu",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "eco_cal"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "华尔街见闻财经日历",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/finance/financial-calendar/wallstreetcn",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "eco_cal"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "涨跌停池",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/limit-list",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "limit_list_d"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股票资金流向",
+        "category": "股票数据 / 资金流向数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-capital-flows",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "moneyflow"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "北向资金交易",
+        "category": "股票数据 / 资金流向数据",
+        "endpoint": "/gateway/api/v1/market/data/northbound",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stock_hsgt",
+          "hsgt_top10"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "南向资金交易",
+        "category": "股票数据 / 资金流向数据",
+        "endpoint": "/gateway/api/v1/market/data/southbound",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stock_hsgt"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "涨跌停价",
+        "category": "股票数据 / 行情数据",
+        "endpoint": "/gateway/api/v1/market/data/stk-limit",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "两只单日的涨跌停价可人工复核。",
+        "tushare_apis": [
+          "stk_limit",
+          "etf_limit"
+        ],
+        "qmt_apis": [
+          "instrument"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "A股资产负债表",
+        "category": "股票数据 / 财务数据",
+        "endpoint": "/gateway/api/v1/market/data/finance/balance",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "限同版本总资产人工复核。",
+        "tushare_apis": [
+          "balancesheet"
+        ],
+        "qmt_apis": [
+          "financial/query"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "A股现金流量表",
+        "category": "股票数据 / 财务数据",
+        "endpoint": "/gateway/api/v1/market/data/finance/cashflow",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "不作为历史时点财务主源；经营现金流可人工复核。",
+        "tushare_apis": [
+          "cashflow"
+        ],
+        "qmt_apis": [
+          "financial/query"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股票分红记录",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-dividends",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限已实施、无版本冲突的现金分红复核。",
+        "tushare_apis": [
+          "dividend"
+        ],
+        "qmt_apis": [
+          "dividends"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "一致行动人明细",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/yzxdr-detail",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "业绩快报",
+        "category": "股票数据 / 财务数据",
+        "endpoint": "/gateway/api/v1/market/data/finance/stock-performance-express",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "平安银行四个同披露日的收入、净利润一致；单标的样本。",
+        "tushare_apis": [
+          "express"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "业绩预告",
+        "category": "股票数据 / 财务数据",
+        "endpoint": "/gateway/api/v1/market/data/finance/stock-performance-forecast",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "平安银行可比下限 16 个、上限 15 个均一致；单标的样本。",
+        "tushare_apis": [
+          "forecast"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "A股利润表",
+        "category": "股票数据 / 财务数据",
+        "endpoint": "/gateway/api/v1/market/data/finance/income",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "限同一期同披露日的收入、利润和归母净利润人工复核。",
+        "tushare_apis": [
+          "income"
+        ],
+        "qmt_apis": [
+          "financial/query"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "重大合同",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/corporate/contract",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "anns_d"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "重大合同按标的",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/corporate/contract/by-symbol",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "anns_d"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "重大合同汇总",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/corporate/contract/summary",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "anns_d"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股东大会",
+        "category": "大模型语料",
+        "endpoint": "/gateway/api/v1/market/data/corporate/meeting",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "anns_d"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "商誉行业",
+        "category": "股票数据 / 财务数据",
+        "endpoint": "/gateway/api/v1/market/data/goodwill/industry",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "商誉市场总览",
+        "category": "股票数据 / 财务数据",
+        "endpoint": "/gateway/api/v1/market/data/goodwill/market-overview",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "商誉预测",
+        "category": "股票数据 / 财务数据",
+        "endpoint": "/gateway/api/v1/market/data/goodwill/predict",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "商誉个股明细",
+        "category": "股票数据 / 财务数据",
+        "endpoint": "/gateway/api/v1/market/data/goodwill/stock-detail",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "商誉减值",
+        "category": "股票数据 / 财务数据",
+        "endpoint": "/gateway/api/v1/market/data/goodwill/stock-impairment",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "千股千评意愿度",
+        "category": "股票数据 / 特色数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-comment/desire",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "千股千评",
+        "category": "股票数据 / 特色数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-comment/index",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "千股千评关注度",
+        "category": "股票数据 / 特色数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-comment/focus",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "机构参与度",
+        "category": "股票数据 / 特色数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-comment/org-participate",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "千股千评评分",
+        "category": "股票数据 / 特色数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-comment/score",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股票历史列表",
+        "category": "股票数据 / 行情数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-history-list",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "可人工复核行情样本，暂不准入历史可交易池。",
+        "tushare_apis": [
+          "bak_basic",
+          "daily"
+        ],
+        "qmt_apis": [
+          "market_data",
+          "instrument"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股票曾用名",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/namechange",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "名称区间仅部分吻合。",
+        "tushare_apis": [
+          "namechange"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "上市公司管理层薪酬",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/stk-manager-pay",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stk_rewards"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "上市公司管理层持股",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/stk-manager-hold",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stk_rewards"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "上市公司管理层",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/stk-managers",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stk_managers"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股票列表",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-list",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限抽样范围内的当前代码、名称复核。",
+        "tushare_apis": [
+          "stock_basic"
+        ],
+        "qmt_apis": [
+          "sector_stocks"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "AH股对比",
+        "category": "股票数据 / 特色数据",
+        "endpoint": "/gateway/api/v1/market/data/hk/stk-ah-comparison",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stk_ah_comparison",
+          "hk_daily"
+        ],
+        "qmt_apis": [
+          "market_data"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "董监高持股变动",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/holder/stock-ggmx",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stk_holdertrade"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "报告公告列表",
+        "category": "股票数据 / 财务数据",
+        "endpoint": "/gateway/api/v1/market/data/report-announcements/list",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "anns_d"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "单标的连续竞价成交量",
+        "category": "股票数据 / 特色数据",
+        "endpoint": "/gateway/api/v1/market/data/intraday-auction-volume/symbol",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "rt_min_daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "ETF复权因子",
+        "category": "ETF专题",
+        "endpoint": "/gateway/api/v1/market/data/etf-adjust-factor",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限按共同末日归一的 ex_adj_factor。",
+        "tushare_apis": [
+          "fund_adj"
+        ],
+        "qmt_apis": [
+          "dividends"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金列表",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-list",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fund_basic"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金基础信息",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-basicinfo",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fund_basic"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金总览",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-overview",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fund_nav",
+          "fund_basic"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金支持标的",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-support-symbols",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fund_basic"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金分类",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-classification",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fund_basic"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金新发",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-new-found",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fund_basic",
+          "csrc_fund_new"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金公司",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-company",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fund_company"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "ETFK线",
+        "category": "ETF专题",
+        "endpoint": "/gateway/api/v1/market/data/etf-candlesticks",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限已核实覆盖的不复权四价。",
+        "tushare_apis": [
+          "fund_daily"
+        ],
+        "qmt_apis": [
+          "market_data"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金经理任职关系",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-manager",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "18 对姓名+起任日可匹配；终止日期和历史覆盖未验。",
+        "tushare_apis": [
+          "fund_manager"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金净值明细",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-net-value",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限单位、累计净值；按日期翻页。",
+        "tushare_apis": [
+          "fund_nav"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金持仓明细",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-portfolio",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "两个共同证券在同报告期与公告日的股数及市值一致；覆盖待验。",
+        "tushare_apis": [
+          "fund_portfolio"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金份额",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-share",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fund_share"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金资产配置",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-asset-allocation",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fund_portfolio"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金收益",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-cal-return",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fund_nav"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金费率",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-fee",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fund_basic"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金持有人结构",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-holder-structure",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金净值收益表现",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-net-value-performance",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fund_nav"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "基金风险等级",
+        "category": "公募基金",
+        "endpoint": "/gateway/api/v1/market/data/fund/fund-risk-level",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "指数基础信息",
+        "category": "指数专题 / 指数基本信息",
+        "endpoint": "/gateway/api/v1/market/data/index-description-all",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "index_basic",
+          "index_dailybasic"
+        ],
+        "qmt_apis": [
+          "instrument"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "中证指数描述列表",
+        "category": "指数专题 / 指数基本信息",
+        "endpoint": "/gateway/api/v1/market/data/index/index_description",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "index_basic"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "申万行业总览",
+        "category": "指数专题 / 申万行业",
+        "endpoint": "/gateway/api/v1/market/data/sw-industry/overview",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "30 个一级行业代码和名称吻合；行业估值和历史口径待验。",
+        "tushare_apis": [
+          "index_classify",
+          "sw_daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "指数K线",
+        "category": "指数专题 / 指数行情",
+        "endpoint": "/gateway/api/v1/market/data/index-candlesticks",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限固定代码后缀、已核实窗口的指数四价。",
+        "tushare_apis": [
+          "index_daily",
+          "index_weekly",
+          "index_monthly"
+        ],
+        "qmt_apis": [
+          "market_data"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "申万行业成份股历史",
+        "category": "指数专题 / 申万行业",
+        "endpoint": "/gateway/api/v1/market/data/sw-industry/constituent-history",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "104 个共同股票×三级行业×纳入日期记录；退出日期、历史分类版本待验。",
+        "tushare_apis": [
+          "index_member_all"
+        ],
+        "qmt_apis": [
+          "sector_stocks"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "指数权重列表",
+        "category": "指数专题 / 指数成分和权重",
+        "endpoint": "/gateway/api/v1/market/data/index/index_weight",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "index_weight"
+        ],
+        "qmt_apis": [
+          "sector_stocks"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "指数权重汇总",
+        "category": "指数专题 / 指数成分和权重",
+        "endpoint": "/gateway/api/v1/market/data/index/index_weight_summary",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "一个同日沪深 300 截面的 300 个权重全部吻合；多期权重仍需扩样。",
+        "tushare_apis": [
+          "index_weight"
+        ],
+        "qmt_apis": [
+          "sector_stocks"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "申万行业日度指标",
+        "category": "指数专题 / 申万行业",
+        "endpoint": "/gateway/api/v1/market/data/sw-industry/daily-metrics",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "801010.SI 同一天估值对照有显著差异，PE 和 PB 可能不是同一加权法，暂缓。",
+        "tushare_apis": [
+          "sw_daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "温州民间融资综合利率指数日度",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/wz-index-daily",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "wz_index"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "通达信板块指数最新快照",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/tdx-board-index",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "tdx_daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "全球指数日K线",
+        "category": "指数专题 / 指数行情",
+        "endpoint": "/gateway/api/v1/market/data/global-index/daily-kline",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "共同 7 个道琼斯交易日四价在 0.011 以内；其他指数和量额待验。",
+        "tushare_apis": [
+          "index_global"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "恒生指数每日权重",
+        "category": "港股数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/hk/hsi-daily-weight",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "申万指数历史分钟K线",
+        "category": "指数专题 / 申万行业",
+        "endpoint": "/gateway/api/v1/market/data/sw-index/history-minutes",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "sw_mins"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富个股估值",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-stock-valuation",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限已抽样的收盘价和 PE TTM 核验。",
+        "tushare_apis": [
+          "daily_basic",
+          "daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富市场估值",
+        "category": "股票数据 / 行情数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-market-valuation",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "index_dailybasic"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富个股资金流",
+        "category": "股票数据 / 资金流向数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-stock-flow",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "moneyflow_dc"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富美股日OHLC",
+        "category": "美股数据 / 行情数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-us-stock-daily-ohlc",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "us_daily_adj",
+          "us_daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "通达信板块日线",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/tdx-board-daily",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "对异常字段保留原值作诊断，暂不导入。",
+        "tushare_apis": [
+          "tdx_daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富概念板块",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-concept-boards",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "dc_index"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富板块成分股",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-board-constituents",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "dc_member"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富板块日线OHLC",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-board-daily-ohlc",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "dc_daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富板块资金流",
+        "category": "股票数据 / 资金流向数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-sector-flow",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "moneyflow_ind_dc"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "同花顺板块K线",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/ths-board-kline",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "ths_daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富大盘资金流",
+        "category": "股票数据 / 资金流向数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-dapan-flow",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "moneyflow_mkt_dc"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富股票排名",
+        "category": "股票数据 / 行情数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-rank",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "dc_hot"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "同花顺概念板块资金流日度",
+        "category": "股票数据 / 资金流向数据",
+        "endpoint": "/gateway/api/v1/market/data/ths-concept-daily-flow",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "moneyflow_cnt_ths"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "同花顺行业板块资金流日度",
+        "category": "股票数据 / 资金流向数据",
+        "endpoint": "/gateway/api/v1/market/data/ths-industry-daily-flow",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "moneyflow_ind_ths"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "同花顺热榜",
+        "category": "股票数据 / 特色数据",
+        "endpoint": "/gateway/api/v1/market/data/ths-hot-list",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "ths_hot"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "同花顺个股资金流日度",
+        "category": "股票数据 / 资金流向数据",
+        "endpoint": "/gateway/api/v1/market/data/ths-stock-daily-flow",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "moneyflow_ths"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "雪球股票排名",
+        "category": "股票数据 / 特色数据",
+        "endpoint": "/gateway/api/v1/market/data/xueqiu-rank",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "通达信板块成分股最新快照",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/tdx-board-members",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "tdx_member"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "同花顺板块列表",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/ths-board-list",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "ths_index"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "同花顺行业成分股列表",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/ths-industry-constituents",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "ths_member"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富全板块日线OHLC",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-all-board-daily-ohlc",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "dc_daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "同花顺全板块K线",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/ths-all-board-kline",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "ths_daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "中国期货基础数据",
+        "category": "期货数据",
+        "endpoint": "/gateway/api/v1/market/data/futures/futures-base-data",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fut_basic"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "中国期货列表",
+        "category": "期货数据",
+        "endpoint": "/gateway/api/v1/market/data/futures/futures-lists",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fut_basic"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富期货持仓",
+        "category": "期货数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-futures-position",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "共同会员中可比的成交、持多、持空记录均一致；剩余记录及字段待验。",
+        "tushare_apis": [
+          "fut_holding"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "期货合约涨跌停价",
+        "category": "期货数据",
+        "endpoint": "/gateway/api/v1/market/data/futures/ft-limit",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "ft_limit"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "南华期货指数日K线",
+        "category": "期货数据",
+        "endpoint": "/gateway/api/v1/market/data/futures/nanhua-index-kline",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fut_index_daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "期货每日结算参数",
+        "category": "期货数据",
+        "endpoint": "/gateway/api/v1/market/data/futures/fut-settle",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "一个合约交易日的结算价、交易费相同；其他日期与保证金待验。",
+        "tushare_apis": [
+          "fut_settle"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "期货主要品种交易周报",
+        "category": "期货数据",
+        "endpoint": "/gateway/api/v1/market/data/futures/fut-weekly-detail",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fut_weekly_detail"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "期货仓单日报",
+        "category": "期货数据",
+        "endpoint": "/gateway/api/v1/market/data/futures/fut-wsr",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fut_wsr"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富期货龙虎榜",
+        "category": "期货数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-futures-strange",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fut_holding"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "CPI",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-cpi",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限全国 CPI 指数、同比、环比。",
+        "tushare_apis": [
+          "cn_cpi"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "GDP",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-gdp",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "限同比人工核验；绝对量及产业分项待版本核实。",
+        "tushare_apis": [
+          "cn_gdp"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "货币供应",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-money-supply",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "先冻结跨口径合并；可用央行表核验新口径 M1。",
+        "tushare_apis": [
+          "cn_m"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "PMI",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-pmi",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限制造业 PMI 水平值。",
+        "tushare_apis": [
+          "cn_pmi"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "PPI",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-ppi",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限同比和实际有值的环比。",
+        "tushare_apis": [
+          "cn_ppi"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "社融信贷",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-credit-loans",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "sf_month"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "贵金属价格",
+        "category": "现货数据",
+        "endpoint": "/gateway/api/v1/market/data/bullion/price",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fx_daily"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "LPR",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-lpr",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限可比的报价日序列；持平填充日和最晚发布日另验。",
+        "tushare_apis": [
+          "shibor_lpr"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "进出口",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-customs-trade",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "财政收入",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-fiscal-revenue",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "固定资产投资",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-fixed-asset-investment",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "工业增加值",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-industrial-added-value",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "社零",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-retail-sales",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "存款准备金率",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-reserve-ratio",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "税收",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/china-tax-revenue",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "美国经济指标",
+        "category": "宏观经济 / 国际宏观",
+        "endpoint": "/gateway/api/v1/market/data/economic/us-economic",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "us_pmi"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "中债收益率曲线日度",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/chinabond-yield-daily",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "yc_cb"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "HIBOR日度利率",
+        "category": "宏观经济 / 国际宏观",
+        "endpoint": "/gateway/api/v1/market/data/hibor-daily",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "22 日的七个期限完全一致；12 月期 22/22 不同，Tushare 12m 在这批样本与其 2m 相同，香港金管局公网接口未取回，12 月期暂缓。",
+        "tushare_apis": [
+          "hibor"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "国际基准利率日度",
+        "category": "宏观经济 / 国际宏观",
+        "endpoint": "/gateway/api/v1/market/data/libor-daily",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "libor"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "SHIBOR日度利率",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/shibor-daily",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限已对照的 8 个期限。",
+        "tushare_apis": [
+          "shibor"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "SHIBOR报价日度",
+        "category": "宏观经济 / 国内宏观",
+        "endpoint": "/gateway/api/v1/market/data/shibor-quote-daily",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "中国银行 23 个日样本全部 8 个期限与 Tushare 买价列完全一致；限该银行和该字段口径。",
+        "tushare_apis": [
+          "shibor_quote"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "可转债历史K线",
+        "category": "债券专题",
+        "endpoint": "/gateway/api/v1/market/data/convertible-bond-candlesticks",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限已验证覆盖的不复权四价。",
+        "tushare_apis": [
+          "cb_daily"
+        ],
+        "qmt_apis": [
+          "market_data"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "深交所可转债匹配成交",
+        "category": "债券专题",
+        "endpoint": "/gateway/api/v1/market/data/convertible-bond/szse/matching-trades",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "深交所可转债协议成交",
+        "category": "债券专题",
+        "endpoint": "/gateway/api/v1/market/data/convertible-bond/szse/negotiated-trades",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "bond_blk_detail"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "深交所可转债定向成交",
+        "category": "债券专题",
+        "endpoint": "/gateway/api/v1/market/data/convertible-bond/szse/directed-trades",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "bond_blk_detail"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "可转债列表",
+        "category": "债券专题",
+        "endpoint": "/gateway/api/v1/market/data/cb/cb-lists",
+        "http_status": 200,
+        "acceptance_state": "限定用途通过",
+        "scope_note": "限转债代码到正股映射的交叉校验。",
+        "tushare_apis": [
+          "cb_basic"
+        ],
+        "qmt_apis": [
+          "instrument",
+          "sector_stocks"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富美股列表",
+        "category": "美股数据 / 行情数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-us-stock-list",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "us_basic"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富股东增减持",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/holder/stock-ggcg-em",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stk_holdertrade"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "A股代码变更",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/stk-code-change",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stock_basic",
+          "bse_mapping"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "A股状态变更",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/stk-status-change",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stock_basic",
+          "namechange"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "第N个交易日",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/time/get-nth-trade-date",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "样本的前 5 个交易日与 QMT 计数一致；单样本。",
+        "tushare_apis": [
+          "trade_cal"
+        ],
+        "qmt_apis": [
+          "trading_dates"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "期货合约历史K线",
+        "category": "期货数据",
+        "endpoint": "/gateway/api/v1/market/data/futures/kline",
+        "http_status": 200,
+        "acceptance_state": "存在已知问题，暂缓准入",
+        "scope_note": "两天两源开收一致，高低价、量和持仓量有偏差，需对齐交易日与夜盘划分。",
+        "tushare_apis": [
+          "fut_daily"
+        ],
+        "qmt_apis": [
+          "market_data"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股票历史ST状态",
+        "category": "股票数据 / 参考数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-st-history",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "st",
+          "stock_st"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "招股书列表",
+        "category": "大模型语料",
+        "endpoint": "/gateway/api/v2/market/data/announcements/stock-prospectuses",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "anns_d"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "东方财富ETF资金流",
+        "category": "股票数据 / 资金流向数据",
+        "endpoint": "/gateway/api/v1/market/data/eastmoney-etf-flow",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "moneyflow_ind_dc",
+          "fund_daily"
+        ],
+        "qmt_apis": [
+          "market_data"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "同花顺板块成分股",
+        "category": "股票数据 / 打板专题数据",
+        "endpoint": "/gateway/api/v1/market/data/ths-board-constituents",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "ths_member"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股票日K快照",
+        "category": "股票数据 / 行情数据",
+        "endpoint": "/gateway/api/v1/market/data/stock-candlesticks-daily",
+        "http_status": 200,
+        "acceptance_state": "局部对照，暂缓准入",
+        "scope_note": "只验证平安银行一日四价。",
+        "tushare_apis": [
+          "daily"
+        ],
+        "qmt_apis": [
+          "market_data"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "A股代码变更时间线",
+        "category": "股票数据 / 基础数据",
+        "endpoint": "/gateway/api/v1/market/data/stk_code_change_timeline",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "stock_basic",
+          "bse_mapping"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "上金所现货品种",
+        "category": "现货数据",
+        "endpoint": "/gateway/api/v1/market/data/sge-spot-description-all",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "sge_basic"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "股指期货与指数深度行情",
+        "category": "期货数据",
+        "endpoint": "/gateway/api/v1/market/data/index-fut/depth",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "fut_daily",
+          "index_daily"
+        ],
+        "qmt_apis": [
+          "market_data"
+        ],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "全市场公告列表",
+        "category": "大模型语料",
+        "endpoint": "/gateway/api/v2/market/data/announcements/market-announcements",
+        "http_status": 200,
+        "acceptance_state": "待准确性验收",
+        "scope_note": "暂不准入可信数据源。",
+        "tushare_apis": [
+          "anns_d"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      },
+      {
+        "name": "定期报告列表",
+        "category": "大模型语料",
+        "endpoint": "/gateway/api/v2/market/data/announcements/periodic-reports",
+        "http_status": 403,
+        "acceptance_state": "免费账号不可用",
+        "scope_note": "免费 Key 不可用。",
+        "tushare_apis": [
+          "anns_d",
+          "disclosure_date"
+        ],
+        "qmt_apis": [],
+        "cache_policy": "always_live"
+      }
+    ]
   }
 }
