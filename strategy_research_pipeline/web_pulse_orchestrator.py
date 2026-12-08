@@ -979,7 +979,7 @@ def health_result(report, protocol, score, profile_ref, publishable):
 def replay_prompt(job):
     protocol = read_json(job / 'protocol.json')
     return (
-        'Implement the frozen protocol using only this working directory and the pinned offline data under inputs/. '
+        'Implement the frozen protocol using only this working directory and the pinned offline data under inputs/ and review-preflight/. '
         'Use relative paths. No network, external tools, provider calls, strategy optimization or email. '
         'Do not run the main replay or write the ledger yet. The controller will seal the code and run it. '
         'Write replay_inputs.json (execution=pipeline-python-v1, entrypoint, files, optional audit_required), '
@@ -1379,7 +1379,8 @@ def replay_workspace(job, state, config, book):
     approved = pinned_value(job, state['approval'])
     require(digest(job / 'protocol.json') == approved['protocol_sha256'], '施工协议与签名批准不一致')
     paths = ['source.pdf', 'source.txt', 'protocol.json', 'freeze_receipt.json', v4.CALENDAR,
-             *read_json(job / 'freeze_receipt.json').get('proxy_files', {})]
+             *read_json(job / 'freeze_receipt.json').get('proxy_files', {}),
+             *approved.get('coverage_files', {})]
     frozen = {}
     for name in dict.fromkeys(paths):
         source = strict_child(job, name, file=True)
