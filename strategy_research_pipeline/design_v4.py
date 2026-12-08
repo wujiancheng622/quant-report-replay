@@ -204,7 +204,7 @@ def validate_v41_review(review, pages):
                 or window is not None and not valid_window(window)):
             raise pilot.Pending('v4.1 评审缺有效编号、原页或触发证据')
         numbers.add(number)
-        if issue['guard_id'] is not None or issue['guard_params']:
+        if issue['guard_id'] is not None or any(v is not None for v in issue['guard_params'].values()):
             try:
                 validate_guard(issue['guard_id'], issue['guard_params'])
             except ValueError as exc:

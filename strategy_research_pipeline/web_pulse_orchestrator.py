@@ -868,7 +868,7 @@ def worker(job, relative):
                 wire = json.dumps(request['binding'], ensure_ascii=True)
             else:
                 schema = attempt / 'schema.json'
-                immutable(schema, request['schema'])
+                immutable(schema, strict_codex_schema(request['schema']))
                 policy = pilot.run_model_policy(job)
                 model, effort = model_role(policy, phase)
                 command = model_command(str(executable), workspace, schema, model,
@@ -1488,6 +1488,26 @@ def sandbox_options(mode='workspace-write'):
             '-c', 'sandbox_workspace_write.exclude_slash_tmp=true']
 
 
+def strict_codex_schema(node):
+    if isinstance(node, list):
+        return [strict_codex_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {key: strict_codex_schema(val) for key, val in node.items()}
+    if out.get('type') == 'object' and isinstance(out.get('properties'), dict):
+        props = out['properties']
+        req = set(out.get('required', []))
+        for key, spec in props.items():
+            if key not in req and isinstance(spec, dict) and 'type' in spec:
+                t = spec['type']
+                if isinstance(t, str) and t != 'null':
+                    spec['type'] = [t, 'null']
+                elif isinstance(t, list) and 'null' not in t:
+                    spec['type'] = [*t, 'null']
+        out['required'] = sorted(props.keys())
+    return out
+
+
 def model_command(executable, workspace, schema, model, effort, writable):
     mode = 'workspace-write' if writable else 'read-only'
     params = ['--sandbox', mode, *sandbox_options(mode)]
@@ -1530,7 +1550,9 @@ def phase_mode(phase):
 
 def model_role(policy, phase):
     role = 'impl' if phase == 'implement' else 'audit' if phase in ('r1', 'r2', 'health') else 'review'
-    return policy['codex_model'], policy[f'codex_{role}_effort']
+    model = policy.get(f'codex_{role}_model') or policy['codex_model']
+    require(model in policy['allowed_codex_models'], f'Codex {role} 模型不在允许列表: {model}')
+    return model, policy[f'codex_{role}_effort']
 
 
 def detached_flags():

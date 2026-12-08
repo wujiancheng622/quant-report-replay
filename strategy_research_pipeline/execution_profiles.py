@@ -47,8 +47,8 @@ def cash_release_session(sessions, day, available_before_open):
 
 def validate_symbol_params(guard_id, params):
     if (not isinstance(params, dict) or set(params) - {'symbol'}
-            or 'symbol' in params and (not isinstance(params['symbol'], str)
-                                       or not re.fullmatch(r'\d{6}\.(SH|SZ|BJ)', params['symbol']))):
+            or params.get('symbol') is not None and (not isinstance(params['symbol'], str)
+                                                     or not re.fullmatch(r'\d{6}\.(SH|SZ|BJ)', params['symbol']))):
         raise ValueError(f'{guard_id} 的参数无效')
 
 

@@ -1136,7 +1136,9 @@ CONTRACT_V4_REVIEW = obj(findings=array(obj(
         'type':'object','properties':{'symbol':STRING},'additionalProperties':False})))
 
 CONTRACT_V4_1_REVIEW = obj(findings=array(obj(
-    **deepcopy(CONTRACT_V4_REVIEW['properties']['findings']['items']['properties']),
+    **{**deepcopy(CONTRACT_V4_REVIEW['properties']['findings']['items']['properties']),
+       'guard_params': {'type': 'object', 'properties': {'symbol': {'type': ['string', 'null']}},
+                        'additionalProperties': False}},
     rule_id=STRING, uses_synthetic_only={'type': 'boolean'})))
 CONTRACT_V4_1_DESIGN = deepcopy(CONTRACT_V4_DESIGN)
 CONTRACT_V4_1_DESIGN['properties'].update(

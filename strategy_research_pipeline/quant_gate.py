@@ -61,7 +61,7 @@ def evaluate_design_gate(findings, *, waivers=(), execution_profile_id=''):
         status = issue['evidence_status']
         synthetic = issue['uses_synthetic_only']
         guard = issue['guard_id']
-        if guard is not None or issue['guard_params']:
+        if guard is not None or any(v is not None for v in issue['guard_params'].values()):
             validate_guard(guard, issue['guard_params'])
         if status in STRONG_EVIDENCE and synthetic:
             verdict['consistency_violations'].append(issue['issue_id'])
