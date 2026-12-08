@@ -23,24 +23,50 @@ import audit_coverage
 import simulation_gate
 import gemini_web
 from copy import deepcopy
+import model_routing
 import source_grounding
 import local_model_worker
 from v1_handoff import RULE_FIELDS, atomic_text, digest, inside, ledger_rows, read_json, save_json
 
 
-CODEX = 'gpt-6.2-sol'
+DEFAULT_ROUTES = model_routing.load(environ={})
+CODEX = DEFAULT_ROUTES['legacy_dual']['model']
+LEGACY_AUDIT_EFFORT = DEFAULT_ROUTES['legacy_dual']['effort']
 NEON = 'gemini-4-neon-high'
 HYDROGEN_MEDIUM = 'gemini-4-hydrogen-medium'
 GEMINI_MODELS = {NEON, 'gemini-4-hydrogen-high', HYDROGEN_MEDIUM}
 MODEL_DEFAULTS = dict(provider='local', gemini_model=NEON, gemini_effort=None,
-                      codex_model=CODEX, codex_review_effort='high',
-                      codex_impl_effort='medium', codex_audit_effort='max',
-                      allowed_gemini_models=sorted(GEMINI_MODELS), allowed_codex_models=[CODEX])
+                      codex_model=DEFAULT_ROUTES['research']['model'],
+                      codex_review_effort=DEFAULT_ROUTES['research']['effort'],
+                      codex_impl_effort=DEFAULT_ROUTES['coding']['effort'],
+                      codex_audit_effort=DEFAULT_ROUTES['audit']['effort'],
+                      allowed_gemini_models=sorted(GEMINI_MODELS),
+                      allowed_codex_models=sorted({DEFAULT_ROUTES[stage]['model']
+                                                   for stage in ('research', 'coding', 'audit')}))
 FORMAL_MODEL_POLICY = None
 
 
-def validate_policy(values, *, formal=False):
-    policy = {**MODEL_DEFAULTS, **values}
+def model_policy_defaults(overrides=None, *, check_path=Path):
+    routes = model_routing.load(overrides, check_path=check_path)
+    research, coding, audit = (routes[stage] for stage in ('research', 'coding', 'audit'))
+    policy = dict(MODEL_DEFAULTS, codex_model=research['model'], codex_review_effort=research['effort'],
+                  codex_impl_effort=coding['effort'], codex_audit_effort=audit['effort'],
+                  allowed_codex_models=sorted({research['model'], coding['model'], audit['model']}))
+    if coding['escalation_effort'] != research['effort']:
+        policy['codex_escalation_effort'] = coding['escalation_effort']
+    if coding['model'] != research['model']:
+        policy['codex_impl_model'] = coding['model']
+    if audit['model'] != research['model']:
+        policy['codex_audit_model'] = audit['model']
+    return policy
+
+
+def validate_policy(values, *, formal=False, defaults=None):
+    base = dict(MODEL_DEFAULTS if defaults is None else defaults)
+    if 'codex_model' in values:
+        base.pop('codex_impl_model', None)
+        base.pop('codex_audit_model', None)
+    policy = {**base, **values}
     if policy['provider'] not in ({'local'} if formal else {'local', 'web'}):
         raise Pending('Gemini 执行方式与配置入口不符，未派发')
     for who in ('gemini', 'codex'):
@@ -49,8 +75,12 @@ def validate_policy(values, *, formal=False):
                                                 for model in allowed)
                 or policy[f'{who}_model'] not in allowed):
             raise Pending(f'指定 {who} 模型不在允许列表，未派发')
-    for role in ('review', 'impl', 'audit'):
-        if policy[f'codex_{role}_effort'] not in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
+    for role in ('impl', 'audit'):
+        if policy.get(f'codex_{role}_model', policy['codex_model']) not in policy['allowed_codex_models']:
+            raise Pending(f'指定 Codex {role} 模型不在允许列表，未派发')
+    for role in ('review', 'impl', 'audit', 'escalation'):
+        field = f'codex_{role}_effort'
+        if field in policy and (not isinstance(policy[field], str) or policy[field] not in model_routing.EFFORTS):
             raise Pending(f'Codex {role} effort 无效，未派发')
     effort = policy['gemini_effort']
     if effort is not None and effort not in ('low', 'medium', 'high', 'xhigh', 'max'):
@@ -67,7 +97,7 @@ def configured_policy():
                  if (key := f'QUANT_PILOT_{field.upper()}') in os.environ}
     if 'QUANT_PILOT_GEMINI_PROVIDER' in os.environ:
         overrides['provider'] = os.environ['QUANT_PILOT_GEMINI_PROVIDER']
-    return validate_policy({**values, **overrides})
+    return validate_policy({**values, **overrides}, defaults=model_policy_defaults())
 
 
 def gemini_model():
@@ -644,7 +674,7 @@ def phase_settings(parent, phase, provider, instruction, schema, binding, skills
     if version == 2:
         if provider == 'codex':
             role = 'audit' if phase in ('r1', 'r2', 'health') else 'review'
-            return policy['codex_model'], policy[f'codex_{role}_effort']
+            return policy.get(f'codex_{role}_model', policy['codex_model']), policy[f'codex_{role}_effort']
         if policy['provider'] == 'web':
             return gemini_web.MODEL, None
         return policy['gemini_model'], policy['gemini_effort']
@@ -680,7 +710,7 @@ def phase_settings(parent, phase, provider, instruction, schema, binding, skills
 def audit_receipt_identity(job, parent, receipt, phase, provider, instruction, schema, binding):
     policy = run_model_policy(job, parent=parent)
     version = policy['protocol_version']
-    effort = 'max' if provider == 'codex' else 'high'
+    effort = LEGACY_AUDIT_EFFORT if provider == 'codex' else 'high'
     model, effort = phase_settings(parent, phase, provider, instruction, schema, binding,
                                    ('quant-overfit-gate',), effort, policy)
     fields = request_fields(phase, provider, model, effort, instruction, schema, binding,
@@ -1411,7 +1441,7 @@ def pair(parent, phase, prompt, schema, binding, *, skills=(), call=dispatch, va
         wait_file.unlink()
     with ThreadPoolExecutor(max_workers=2) as pool:
         tasks = {who: pool.submit(call, parent, phase, who, prompt, schema, binding,
-                                  effort='max' if who == 'codex' else 'high', skills=skills, **options)
+                                  effort=LEGACY_AUDIT_EFFORT if who == 'codex' else 'high', skills=skills, **options)
                  for who in ('codex', 'gemini') if who not in results}
         for who, task in tasks.items():
             try:
@@ -1627,7 +1657,7 @@ def dual_audit(job, submission, ledger, score, output, *, call=dispatch, compact
             instruction = r2_instruction(packet,conflicts,cross.get('gemini'))
             cross[who], cross_receipts[who] = call(
                 output, 'r2', who, instruction, CROSS, [binding, token(conflicts)],
-                effort='max' if who == 'codex' else 'high', skills=('quant-overfit-gate',),
+                effort=LEGACY_AUDIT_EFFORT if who == 'codex' else 'high', skills=('quant-overfit-gate',),
                 expected_findings=tuple(item['finding_id'] for item in conflicts))
     r.assert_scored_book(job, submission, ledger, score)
     simulations = {who: r.simulation_from_evidence(job,ledger,score,output,value,artifacts)

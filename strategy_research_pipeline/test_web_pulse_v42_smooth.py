@@ -13,6 +13,11 @@ import web_pulse_v42_smooth as smooth
 
 
 SOURCE = '--- PDF 第 1 页 ---\n报告正文。用于测试。\n'
+ENGLISH_SOURCE = 'Report introduction\n' + ''.join(
+    f'{heading}\nOriginal evidence on page {number}.\n'
+    for number in range(1, 34)
+    for heading in [f'  ---  pAgE\t{number}  ---  ' if number % 2 else f'--- PAGE {number} ---']
+)
 SYMBOL = '600000.SH'
 
 
@@ -24,14 +29,20 @@ def save(path, value):
     smooth.handoff.save_json(path, value)
 
 
-def initialize(tmp_path, fields):
+def init_inputs(tmp_path, fields, source=SOURCE):
+    write(tmp_path/'source.pdf', '%PDF-1.7 test fixture')
+    write(tmp_path/'source.txt', source)
+    write(tmp_path/'codex.exe', '')
+    save(tmp_path/'brief.json', {'required_fields': fields})
+    return ['--source-pdf', str(tmp_path/'source.pdf'), '--source-text', str(tmp_path/'source.txt'),
+            '--brief', str(tmp_path/'brief.json'), '--codex', str(tmp_path/'codex.exe')]
+
+
+def initialize(tmp_path, fields, source=SOURCE):
     data = tmp_path/'data'
     data.mkdir()
     pd.DataFrame({'trade_date': ['20180102']}).to_parquet(data/'fixture.parquet')
-    write(tmp_path/'source.pdf', '%PDF-1.7 test fixture')
-    write(tmp_path/'source.txt', SOURCE)
-    write(tmp_path/'codex.exe', '')
-    save(tmp_path/'brief.json', {'required_fields': fields})
+    init_inputs(tmp_path, fields, source)
     job = smooth.job_path(tmp_path/'shadow', 'candidate')
     smooth.initialize(job, argparse.Namespace(
         source_pdf=tmp_path/'source.pdf', source_text=tmp_path/'source.txt',
@@ -41,7 +52,7 @@ def initialize(tmp_path, fields):
     return job
 
 
-def implement_book(work, candidate, *, growth, gap_capital=None, suspended=True):
+def implement_book(work, candidate, *, growth, gap_capital=None, suspended=True, paper_execution=False):
     plan = dict(planned_start='2018-01-02', planned_end='2025-05-23',
                 calendar_path='calendar.json', ledger_path='ledger.csv',
                 date_column='date', equity_column='equity',
@@ -51,7 +62,8 @@ def implement_book(work, candidate, *, growth, gap_capital=None, suspended=True)
          source_kind='reconstruction', screening_scope='official', strategy_type='stocks',
          execution_profile_id='cn_daily_standard_v1', smooth_contract_version=42,
          drawdown_scope='cn_stock_long_only', v1_preflight=plan,
-         rule_contract={key: dict(kind='assumption', rule='test fixture rule', basis='fixture')
+         rule_contract={key: dict(kind='paper' if paper_execution and key == 'execution' else 'assumption',
+                                  rule='test fixture rule', basis='fixture')
                         for key in smooth.handoff.RULE_FIELDS}))
     days = list(pd.bdate_range(plan['planned_start'], plan['planned_end']).strftime('%Y-%m-%d'))
     save(work/'calendar.json', days)
@@ -156,16 +168,109 @@ def test_named_financial_fields_reach_live_fetch_stage(tmp_path):
     assert smooth.tick(job)['state'] == smooth.S2
 
 
+@pytest.mark.parametrize('supply_empty_data', [False, True])
+def test_live_cli_cold_start_reaches_stage2_and_accepts_fetched_data(tmp_path, monkeypatch, supply_empty_data):
+    root = tmp_path/'shadow'
+    cli = ['--root', str(root)]
+    inputs = init_inputs(tmp_path, ['calendar'])
+    if supply_empty_data:
+        data = tmp_path/'empty'
+        data.mkdir()
+        inputs += ['--data', str(data)]
+    else:
+        data = root/'candidate'/'initial-data'
+    assert smooth.main([*cli, 'init', *inputs, 'candidate']) == 0
+    job = root/'candidate'
+    assert data.is_dir() and not list(data.iterdir())
+    assert smooth.tick(job)['state'] == smooth.S2
+
+    def fetch(job, work, config, effort, session):
+        assert not list((work/'data').iterdir())
+        prompt = smooth.session_prompt(job, work)
+        assert prompt.index('127.0.0.1:8002') < prompt.index('5000-point') < prompt.index('FtShare')
+        pd.DataFrame({'trade_date': ['20180102']}).to_parquet(work/'data/fixture.parquet')
+        implement_book(work, job.name, growth=0)
+        return dict(effort=effort, session='fixture')
+
+    monkeypatch.setattr(smooth, 'model_turn', fetch)
+    assert smooth.tick(job)['state'] == smooth.S3
+    assert 'data/fixture.parquet' in smooth.json_object(job/'implementation.json')['files']
+    assert 'data/fixture.parquet' not in smooth.json_object(job/'mounted_inputs.json')
+    assert not list(data.iterdir())
+
+
+def test_non_live_still_requires_seed_parquet(tmp_path):
+    job = initialize(tmp_path, ['calendar'])
+    config = smooth.json_object(job/'config.json')
+    config.update(data=str(tmp_path/'empty'), execution_mode='offline')
+    (tmp_path/'empty').mkdir()
+    assert smooth.tick(job)['state'] == smooth.S2
+    with pytest.raises(ValueError, match='Parquet'):
+        smooth.mount_inputs(job, config)
+
+
+def test_model_routes_load_defaults_and_overlay_environment(tmp_path):
+    defaults = smooth.model_routing.load(environ={})
+    assert defaults['coding'] == dict(model='gpt-6.2-sol', effort='medium', escalation_effort='high')
+    assert defaults['audit'] == dict(model='gpt-6.2-sol', effort='high')
+    path = tmp_path/'routing.json'
+    save(path, {'coding': {'model': 'from-file', 'effort': 'low'}, 'audit': {'model': 'file-audit'}})
+    env = {'V42_MODEL_CONFIG': str(path), 'V42_CODING_MODEL': 'from-env',
+           'V42_CODING_EFFORT': 'xhigh', 'V42_CODING_ESCALATION_EFFORT': 'max',
+           'V42_AUDIT_MODEL': 'audit-env', 'V42_AUDIT_EFFORT': 'minimal'}
+    routes = smooth.model_routing.load(environ=env)
+    assert routes['coding'] == dict(model='from-env', effort='xhigh', escalation_effort='max')
+    assert routes['audit'] == dict(model='audit-env', effort='minimal')
+    assert smooth.model_routing.load(environ={'V42_MODEL_CONFIG': str(path)})['coding']['model'] == 'from-file'
+    assert smooth.model_routing.load(environ={}, legacy_model='old-job')['coding']['model'] == 'old-job'
+    with pytest.raises(ValueError, match=r'audit\.effort'):
+        smooth.model_routing.load(environ={**env, 'V42_AUDIT_EFFORT': 'invalid'})
+
+
+def test_cli_routing_reaches_coding_dispatch_with_configured_escalation(tmp_path, monkeypatch):
+    root = tmp_path/'shadow'
+    cli = ['--root', str(root)]
+    path = tmp_path/'routing.json'
+    save(path, {'coding': {'model': 'file-model', 'effort': 'low', 'escalation_effort': 'xhigh'}})
+    monkeypatch.setenv('V42_MODEL_CONFIG', str(tmp_path/'overridden-missing.json'))
+    monkeypatch.setenv('V42_CODING_MODEL', 'env-model')
+    monkeypatch.setenv('V42_CODING_EFFORT', 'minimal')
+    assert smooth.main([*cli, 'init', *init_inputs(tmp_path, ['calendar']), 'candidate',
+                        '--model-config', str(path), '--model', 'legacy-cli-model',
+                        '--coding-effort', 'low']) == 0
+    job = root/'candidate'
+    config = smooth.json_object(job/'config.json')
+    assert smooth.model_routes(config)['coding'] == dict(model='legacy-cli-model', effort='low',
+                                                         escalation_effort='xhigh')
+    assert smooth.tick(job)['state'] == smooth.S2
+    calls = []
+    session = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+
+    def capture(command, *args, **kwargs):
+        calls.append(command)
+        stdout = '{"type":"thread.started","thread_id":"' + session + '"}'
+        return subprocess.CompletedProcess(command, 0, stdout, '')
+
+    monkeypatch.setattr(smooth, 'capture', capture)
+    assert smooth.main([*cli, 'tick', 'candidate', '--coding-model', 'tick-model']) == 1
+    assert all(command[command.index('-m')+1] == 'tick-model' for command in calls)
+    assert 'model_reasoning_effort="low"' in calls[0]
+    assert 'model_reasoning_effort="xhigh"' in calls[1]
+    assert len(calls) == 2 and calls[1][-3:] == ['resume', session, '-']
+    assert smooth.json_object(job/smooth.STATE)['state'] == 'BLOCKED_IMPLEMENTATION'
+
+
 @pytest.mark.parametrize(('growth', 'screening', 'evidence', 'end_state'), [
     (0, 'FAIL', 'clear', 'STOPPED_V1_FAIL'),
     (40, 'PASS', 'clear', 'NEED_WEB_R1'),
     (40, 'PASS', 'pending', 'STOPPED_V1_FAIL'),
 ])
 def test_v1_branches_run_shared_account_and_evaluator(tmp_path, monkeypatch, growth, screening, evidence, end_state):
-    job = initialize(tmp_path, ['calendar'])
+    audit_ready = end_state == 'NEED_WEB_R1'
+    job = initialize(tmp_path, ['calendar'], ENGLISH_SOURCE if audit_ready else SOURCE)
 
     def turn(job, work, config, effort, session):
-        implement_book(work, job.name, growth=growth)
+        implement_book(work, job.name, growth=growth, paper_execution=audit_ready)
         return {'effort': effort, 'exit_code': 0, 'session': 'fixture', 'message': 'ready'}
 
     monkeypatch.setattr(smooth, 'model_turn', turn)
@@ -183,11 +288,19 @@ def test_v1_branches_run_shared_account_and_evaluator(tmp_path, monkeypatch, gro
     assert result['v1']['screening_status'] == screening
     assert result['v1']['evidence_status'] == evidence
     assert result['v1']['benchmark_revision'].startswith('V1-R6-')
-    if end_state == 'NEED_WEB_R1':
+    if audit_ready:
         assert result['state'] == smooth.S4
-        result = smooth.tick(job)
-        assert (job/result['r1']['path']).is_file()
-        assert 'screening_status' not in (job/result['r1']['path']).read_text(encoding='utf-8')
+        monkeypatch.setenv('V42_AUDIT_MODEL', 'env-audit')
+        monkeypatch.setenv('V42_AUDIT_EFFORT', 'low')
+        assert smooth.main(['--root', str(job.parent), 'tick', 'candidate', '--audit-effort', 'xhigh']) == 0
+        result = smooth.json_object(job/smooth.STATE)
+        assert (result['r1']['model'], result['r1']['effort']) == ('env-audit', 'xhigh')
+        packet = (job/result['r1']['path']).read_text(encoding='utf-8')
+        assert 'screening_status' not in packet and ENGLISH_SOURCE in packet
+        audit = job/'dual-audit'
+        receipt = {item['artifact']: item for item in smooth.handoff.read_json(audit/'audit_packet_receipt.json')}
+        assert receipt['source.txt']['coverage']['pages'] == list(range(1, 34))
+        assert smooth.runner.check_audit_coverage(job, job/result['ledger']['path'], audit)
         for name in ('v1_result.json', 'v1_quality.json'):
             assert (job/'dual-audit'/name).read_bytes() == (job/name).read_bytes()
     assert result['state'] == end_state

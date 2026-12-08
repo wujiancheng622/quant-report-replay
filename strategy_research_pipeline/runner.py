@@ -39,6 +39,7 @@ from account_checks import AccountMismatch, ValuationEvidenceGap, reconcile_acco
 from document_extract import verify_bundle
 import forecast_preflight
 import managed_replay
+import model_routing
 from market_calendar import TUSHARE_CLIENT, mainland_sessions, refresh_calendar
 from simulation_gate import POLICY as SIMULATION_POLICY, decide as decide_simulation
 import pipeline_mail
@@ -85,11 +86,12 @@ CATALOG_CLI = SKILLS / 'quant-strategy-sources/scripts/catalog.py'
 BENCHMARK = ROOT / 'strategy_benchmark_v1/evaluate.py'
 PIPELINE_MAIL = Path(os.environ['LOCALAPPDATA']) / 'QuantResearchPipeline' / 'mail.json'
 FORMAL_MAIL_SINCE_NS = None
-RESEARCH_MODEL = 'gpt-6.2-sol'
-RESEARCH_EFFORT = 'high'
-IMPLEMENTATION_EFFORT = 'medium'
-AUDIT_MODEL = 'gpt-6.2-sol'
-AUDIT_EFFORT = 'max'
+DEFAULT_ROUTES = model_routing.load(environ={})
+RESEARCH_MODEL = DEFAULT_ROUTES['research']['model']
+RESEARCH_EFFORT = DEFAULT_ROUTES['research']['effort']
+IMPLEMENTATION_EFFORT = DEFAULT_ROUTES['coding']['effort']
+AUDIT_MODEL = DEFAULT_ROUTES['audit']['model']
+AUDIT_EFFORT = DEFAULT_ROUTES['audit']['effort']
 AUDIT_CONTEXT_WINDOW = 872_000
 DEFAULT_WORKERS = 5
 GIB = 1024**3
@@ -897,8 +899,12 @@ def staged_response(job, phase, instruction, command, model, effort, schema, pro
 
 def staged_model_settings(job, phase, stage):
     policy = dual_pilot.run_model_policy(job, freeze=True)
-    effort = policy['codex_impl_effort' if stage in ('implement','repair') else 'codex_review_effort']
-    model = policy['codex_model']
+    if stage in ('implement', 'repair', 'escalate'):
+        model = policy.get('codex_impl_model', policy['codex_model'])
+        effort = (policy.get('codex_escalation_effort', policy['codex_review_effort'])
+                  if stage == 'escalate' else policy['codex_impl_effort'])
+    else:
+        model, effort = policy['codex_model'], policy['codex_review_effort']
     if policy['protocol_version'] == 1:
         dispatch = research_turn.paths(job,phase)[3]
         if dispatch.is_file():
@@ -912,7 +918,7 @@ def staged_model_settings(job, phase, stage):
     return model, effort
 
 
-def model_run(job, phase, instruction, model, audit=False, source_only=False, *, stage=None, proof=None):
+def model_run(job, phase, instruction, model=None, audit=False, source_only=False, *, stage=None, proof=None):
     global MODEL_SERVICE_LAST_OK
     result_path = job/f'{phase}_decision.json'
     if stage is None and result_path.is_file():
@@ -924,9 +930,14 @@ def model_run(job, phase, instruction, model, audit=False, source_only=False, *,
                 raise ModelError('独审输出与本次派发回执或会话实际返回不一致')
         return read_json(result_path)
     research = not (audit or source_only)
+    routes = model_routing.load()
+    route = routes['audit' if audit else 'coding' if stage in ('implement', 'repair', 'escalate') else 'research']
+    effort = route['escalation_effort' if stage == 'escalate' else 'effort']
+    if model is None:
+        model = route['model']
     log_path = job/f'{phase}.jsonl'
     if research and stage is None:
-        request_sha = sha256(json.dumps([model,RESEARCH_EFFORT,instruction]).encode('utf-8')).hexdigest()
+        request_sha = sha256(json.dumps([model,effort,instruction]).encode('utf-8')).hexdigest()
         recovered = recover_research_answer(log_path,job/f'.{phase}.answer.json',request_sha)
         if recovered is not None:
             save_json(result_path,recovered)
@@ -973,7 +984,6 @@ def model_run(job, phase, instruction, model, audit=False, source_only=False, *,
             instruction += RESEARCH_TOOL_GUIDE.format(
                 tools=shlex.join([WSL_PYTHON,'-B',wsl_path(HERE/'research_tools.py')]),
                 probe=shlex.join([WSL_PYTHON,'-B',wsl_path(HERE/'tushare_probe.py')]))
-        effort = AUDIT_EFFORT if audit else IMPLEMENTATION_EFFORT if stage in ('implement','repair') else RESEARCH_EFFORT
         if DUAL_PILOT and stage is not None:
             model, effort = staged_model_settings(job,phase,stage)
         command += ['exec','--skip-git-repo-check',
@@ -1381,14 +1391,15 @@ def extract_audit_packet(job, ledger, audit_dir=None, *, blind=False, compact=Fa
             skipped.append(dict(name='source.txt 其他页',reason='本轮保留冻结规则所需完整原页'))
         elif compact and path == job/'source.txt' and len(body.encode('utf-8'))>30_000:
             # No rule cites this original. Keep a bounded background excerpt.
-            pages = re.split(r'(?m)(?=^--- PDF 第 \d+ 页 ---)',body)
+            indexed = audit_coverage.page_sections(body)
             priority = audit_options.get('prioritize_pages',[])
             if priority:
-                indexed = {int(match[1]):page for page in pages
-                           if (match := re.match(r'^--- PDF 第 (\d+) 页 ---',page))}
                 if any(type(number) is not int or number not in indexed for number in priority):
                     raise ValueError('补充原文证据页码越界')
                 pages = [indexed[number] for number in dict.fromkeys(priority)]
+            else:
+                first = audit_coverage.PAGE_MARKER.search(body)
+                pages = [body[:first.start()], *indexed.values()] if first else [body]
             excerpt = []
             size_bytes = 0
             for page in pages:
@@ -1431,9 +1442,7 @@ def extract_audit_packet(job, ledger, audit_dir=None, *, blind=False, compact=Fa
                 skipped.append(dict(name=name,reason='轻量试点仅包含证据首段，引用范围见清单'))
             coverage['lines'] = len(body.splitlines())
             if path==job/'source.txt':
-                coverage['pages'] = [int(page) for page,content in re.findall(
-                    r'(?ms)^--- PDF 第 (\d+) 页 ---\s*\n(.*?)(?=^--- PDF 第 |\Z)',body)
-                    if content.strip() and '本页没有可抽取文字' not in content]
+                coverage['pages'] = list(audit_coverage.readable_pages(body))
             if path.suffix.lower()=='.json':
                 try:
                     obj = json.loads(body)
@@ -2246,7 +2255,8 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
             or (phase=='reconstruction_review' and has_implementation)):
         name = f'{phase}_implementation'
     advance = feedback if name!='research_implementation' else ''
-    effort = staged_model_settings(job,name,'implement')[1] if DUAL_PILOT else IMPLEMENTATION_EFFORT
+    effort = (staged_model_settings(job,name,'implement')[1] if DUAL_PILOT
+              else model_routing.load()['coding']['effort'])
     update(db,row['sha'],status='replay',detail=f'已冻结，同一会话用 {effort} 实现及核对小样本',candidate=source_id)
     summarize(db)
     emit(f'replay {row["title"]} 冻结方案已交给同会话实现')
@@ -2254,7 +2264,7 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
              '保留其原有指纹。重新编写回放入口，不复制历史回放代码或账本。'
              '同版复用仅适用于所列数据与小样本，不是既有成绩接续。') if DUAL_PILOT and reference else ''
     result = model_run(job,name,REPLAY_SETUP+REPLAY_EVIDENCE+replay_context+advance+STAGED_IMPLEMENTATION+reuse,
-                       RESEARCH_MODEL,stage='implement',proof=binding)
+                       stage='implement',proof=binding)
     staged_freeze(job,source_id,binding)
     if result['status']=='replay_ready':
         try:
@@ -2276,13 +2286,13 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
                   '按同一协议实际补做回测并用 --select-correction 登记。缺关键数据或仍不能完成时说明实际原因。'
                   '只在规则和数据已核实而仍无法可靠实现时，返回 implementation_blocked 供高阶模型接续。')
         result = model_run(job,f'{name}_repair',REPLAY_SETUP+REPLAY_EVIDENCE+RESEARCH_FINISH+replay_context+repair,
-                           RESEARCH_MODEL,stage='repair',proof=binding)
+                           stage='repair',proof=binding)
         staged_freeze(job,source_id,binding)
     if result['status']=='implementation_blocked':
         feedback = ('\n实现阶段请求接续：'+safe_text(result['reason'])+
                     '\n在已冻结的协议内检查并解决技术问题。保留既有封存，用独立修正版回放目录交接。')
         result = model_run(job,f'{name}_escalation',REPLAY_SETUP+REPLAY_EVIDENCE+RESEARCH_FINISH+replay_context+feedback,
-                           RESEARCH_MODEL,stage='escalate',proof=binding)
+                           stage='escalate',proof=binding)
         staged_freeze(job,source_id,binding)
     return result
 
@@ -2913,7 +2923,7 @@ def run_independent_audit(job, submission, ledger, v1, audit_dir):
         assert_scored_book(job,submission,ledger,v1)
         packet = extract_audit_packet(job,ledger,audit_dir)
         artifacts = {item['artifact']:item['coverage'] for item in read_json(audit_dir/'audit_packet_receipt.json')}
-        audit = model_run(audit_dir,'audit',packet,AUDIT_MODEL,audit=True)
+        audit = model_run(audit_dir,'audit',packet,model_routing.load()['audit']['model'],audit=True)
         if not complete_audit_record(audit):
             raise ModelError('独审未返回可用的 22 项检查记录')
         assert_scored_book(job,submission,ledger,v1)
@@ -3230,11 +3240,13 @@ def run(watch, source_only=False, workers=None, priority_sha=None):
         watcher = InboxWatcher() if watch else None
         try:
             emit(f'Windows 后台处理已启动，最多并行 {workers} 份，PID {os.getpid()}')
-            plan_model = dual_pilot.gemini_model() if DUAL_PILOT else f'{RESEARCH_MODEL}/{RESEARCH_EFFORT}'
-            audit_models = f'{AUDIT_MODEL}/{AUDIT_EFFORT}'
+            routes = model_routing.load()
+            plan_model = dual_pilot.gemini_model() if DUAL_PILOT else '{model}/{effort}'.format(**routes['research'])
+            coding_model = '{model}/{effort}'.format(**routes['coding'])
+            audit_models = '{model}/{effort}'.format(**routes['audit'])
             if DUAL_PILOT:
                 audit_models += f' + {dual_pilot.gemini_model()}'
-            emit(f'模型配置：规则设计 {plan_model}，同会话实现 {IMPLEMENTATION_EFFORT}，独立审计 {audit_models}')
+            emit(f'模型配置：规则设计 {plan_model}，同会话实现 {coding_model}，独立审计 {audit_models}')
             if not source_only:
                 emit(f'独立审计上下文：{AUDIT_CONTEXT_WINDOW:,} tokens')
                 emit('已启用正式长回放前的小样本核验')

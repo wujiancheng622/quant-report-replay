@@ -1,0 +1,19 @@
+{
+  "coding": {
+    "model": "gpt-6.2-sol",
+    "effort": "medium",
+    "escalation_effort": "high"
+  },
+  "audit": {
+    "model": "gpt-6.2-sol",
+    "effort": "high"
+  },
+  "research": {
+    "model": "gpt-6.2-sol",
+    "effort": "high"
+  },
+  "legacy_dual": {
+    "model": "gpt-6.2-sol",
+    "effort": "max"
+  }
+}

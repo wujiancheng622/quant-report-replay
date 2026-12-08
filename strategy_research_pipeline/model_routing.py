@@ -1,0 +1,78 @@
+"""Load model routes with explicit options taking precedence over the environment."""
+
+import json
+import os
+from pathlib import Path
+import re
+
+
+DEFAULT_CONFIG = Path(__file__).with_name('model_routing_config.json')
+FIELDS = {
+    'coding': ('model', 'effort', 'escalation_effort'),
+    'audit': ('model', 'effort'),
+    'research': ('model', 'effort'),
+    'legacy_dual': ('model', 'effort'),
+}
+OPTIONS = {
+    f'{stage}_{field}': (stage, field)
+    for stage in ('coding', 'audit')
+    for field in FIELDS[stage]
+}
+EFFORTS = {'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}
+
+
+def read_config(path):
+    try:
+        with Path(path).open(encoding='utf-8-sig') as stream:
+            config = json.load(stream)
+    except (ValueError, OSError):
+        raise ValueError('无法读取模型路由配置 JSON') from None
+    if not isinstance(config, dict) or config.keys() - FIELDS.keys():
+        raise ValueError('模型路由配置含无效阶段')
+    for stage, fields in config.items():
+        if not isinstance(fields, dict) or fields.keys() - set(FIELDS[stage]):
+            raise ValueError(f'模型路由配置 {stage} 含无效字段')
+    return config
+
+
+def load(overrides=None, *, environ=None, check_path=Path, legacy_model=None):
+    """Overlay the selected JSON file, role environment variables and explicit options."""
+    overrides = overrides or {}
+    environ = os.environ if environ is None else environ
+    routes = read_config(DEFAULT_CONFIG)
+    if legacy_model is not None:
+        routes['coding']['model'] = legacy_model
+    path = overrides.get('model_config') or environ.get('V42_MODEL_CONFIG')
+    if path:
+        for stage, values in read_config(check_path(path)).items():
+            routes.setdefault(stage, {}).update(values)
+    for option, (stage, field) in OPTIONS.items():
+        value = overrides.get(option)
+        if value is None:
+            value = environ.get(f'V42_{option.upper()}')
+        if value is not None:
+            routes[stage][field] = value
+    for stage, fields in FIELDS.items():
+        for field in fields:
+            value = routes.get(stage, {}).get(field)
+            valid = isinstance(value, str) and (
+                re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*', value)
+                if field == 'model' else value in EFFORTS
+            )
+            if not valid:
+                raise ValueError(f'模型路由配置 {stage}.{field} 无效')
+    return routes
+
+
+def add_cli_options(parser):
+    parser.add_argument('--model-config', type=Path)
+    for option in OPTIONS:
+        flags = ['--' + option.replace('_', '-')]
+        if option == 'coding_model':
+            flags.insert(0, '--model')
+        parser.add_argument(*flags, dest=option)
+
+
+def cli_overrides(args):
+    return {name: value for name in ('model_config', *OPTIONS)
+            if (value := getattr(args, name, None)) is not None}

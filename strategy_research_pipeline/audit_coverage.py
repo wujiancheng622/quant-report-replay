@@ -6,14 +6,21 @@ import re
 from v1_handoff import RULE_FIELDS, digest, inside, read_json
 
 
+PAGE_MARKER = re.compile(
+    r'^[ \t]*---[ \t]*(?:PDF[ \t]+第[ \t]*([0-9]+)[ \t]*页|PAGE[ \t]+([0-9]+))[ \t]*---[ \t]*\r?$',
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
 class MissingCoverage(ValueError):
     """Material required by local policy is missing or not verifiably complete."""
 
 
 def page_sections(text):
-    markers = list(re.finditer(r'(?m)^--- PDF 第 (\d+) 页 ---[ \t]*$',text))
-    return {int(mark[1]):text[mark.start():markers[index+1].start() if index+1<len(markers) else len(text)]
-            for index,mark in enumerate(markers)}
+    markers = list(PAGE_MARKER.finditer(text))
+    ends = [marker.start() for marker in markers[1:]] + [len(text)]
+    return {int(marker[1] or marker[2]): text[marker.start():end]
+            for marker, end in zip(markers, ends)}
 
 
 def readable_pages(text):

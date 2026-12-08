@@ -153,6 +153,7 @@ def main(argv=None):
     init.add_argument('--codex', type=Path, help='Windows native codex.exe')
     init.add_argument('--max-ticks', type=int, default=STATE_LIMIT)
     init.add_argument('--continue-after-v1-fail', action='store_true')
+    pilot.model_routing.add_cli_options(init)
     for action in ('tick', 'status', 'verify-isolation', 'submit-design', 'submit-coverage-supplement',
                    'submit-r1', 'submit-r2', 'submit-health'):
         command = sub.add_parser(action)
@@ -179,7 +180,7 @@ def main(argv=None):
             path, state = initialize(args.root, args.candidate, args.source, protected=args.protected,
                                      helper=args.helper, helper_sha=args.helper_sha256, inputs=args.replay_input,
                                      codex=args.codex, override=args.continue_after_v1_fail,
-                                     max_ticks=args.max_ticks)
+                                     max_ticks=args.max_ticks, routing_overrides=pilot.model_routing.cli_overrides(args))
             output = dict(job=str(path), **state)
         else:
             pulse = Pulse(args.job)
@@ -1214,7 +1215,7 @@ def ref_for(job, path):
 
 def initialize(root, candidate, source, *, protected=(), helper=None, helper_sha=None,
                inputs=(), codex=None, override=False, max_ticks=STATE_LIMIT,
-               extract=document_extract.build, preflight=None):
+               extract=document_extract.build, preflight=None, routing_overrides=None):
     require(bool(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', candidate)), '候选 ID 无效')
     require(type(max_ticks) is int and max_ticks > 0, 'tick 上限必须为正整数')
     root = safe_external(root)
@@ -1222,6 +1223,7 @@ def initialize(root, candidate, source, *, protected=(), helper=None, helper_sha
     job = strict_child(root, candidate)
     source = safe_external(source)
     require(source.suffix.lower() == '.pdf' and source.is_file(), 'init 需要原始 PDF')
+    routes = pilot.model_policy_defaults(routing_overrides, check_path=safe_external)
     paths = dict.fromkeys(safe_external(path) for path in (*DEFAULT_PROTECTED, *protected))
     require(all(not path.is_relative_to(root) for path in paths), '隔离根覆盖正式保护文件')
     baseline = snapshot(paths)
@@ -1252,8 +1254,7 @@ def initialize(root, candidate, source, *, protected=(), helper=None, helper_sha
     config_scan(config)
     immutable(job / CONFIG, config)
     immutable(job / 'isolation-init.json', baseline)
-    immutable(job / POLICY, dict(pilot.MODEL_DEFAULTS, protocol_version=2, provider='web',
-                                 codex_audit_effort='high'))
+    immutable(job / POLICY, dict(routes, protocol_version=2, provider='web'))
     _, waiver_sha = v4.current_waivers()
     immutable(job / WORK / v4.VERSION_FILE, dict(version=v4.VERSION, **v4.V41))
     shutil.copyfile(source, job / 'source.pdf')

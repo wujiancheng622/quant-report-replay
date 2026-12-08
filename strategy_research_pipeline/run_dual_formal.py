@@ -201,7 +201,8 @@ def work():
 def verify_provider_policy():
     path = FORMAL/'formal-provider-policy.json'
     policy = read_json(path) if path.is_file() else {}
-    runner.dual_pilot.FORMAL_MODEL_POLICY = runner.dual_pilot.validate_policy(policy, formal=True)
+    pilot = runner.dual_pilot
+    pilot.FORMAL_MODEL_POLICY = pilot.validate_policy(policy, formal=True, defaults=pilot.model_policy_defaults())
 
 
 def main():
