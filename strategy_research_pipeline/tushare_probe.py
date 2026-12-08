@@ -79,7 +79,9 @@ def pending_request(job, skip_reviewed=False):
 
 def failure_status(error):
     detail = str(error)
-    status_code = getattr(error,'http_status',None)
+    status_code = getattr(error,'http_status',getattr(error,'code',None))
+    if type(status_code) is not int:
+        status_code = None
     if status_code == 429 or re.search(r'HTTP 429|限流|频率|频次|限频|每天最多|每小时最多|rate limit',detail,re.I):
         return 'rate_limited'
     if status_code in (401,403) or re.search(r'HTTP 40[13]|权限|没有接口|token.*(?:不正确|无效)',detail,re.I):
@@ -133,6 +135,15 @@ def read_probe(job, relative, request):
     return receipt
 
 
+def empty_coverage(receipt, request):
+    proof = receipt.get('coverage')
+    params = request['params']
+    start = params.get('trade_date',params.get('start_date',params.get('start_time',params.get('start'))))
+    end = params.get('trade_date',params.get('end_date',params.get('end_time',params.get('end'))))
+    return (isinstance(proof,dict) and proof.get('verified') is True and bool(start and end)
+            and proof.get('start')==start and proof.get('end')==end)
+
+
 def run_probe(job, destination, request, reuse=False):
     receipt_path = (job/destination).resolve()
     if not receipt_path.is_relative_to(job.resolve()):
@@ -142,8 +153,11 @@ def run_probe(job, destination, request, reuse=False):
     relative = receipt_path.relative_to(job.resolve()).as_posix()
     if reuse and receipt_path.is_file():
         saved = read_probe(job, relative, request)
-        if saved.get('status') != 'ok' or type(saved.get('rows')) is not int or saved['rows'] < 1:
-            raise ValueError('只有成功且非空的回执可复用；需要重查时请使用新回执路径')
+        nonempty = saved.get('status')=='ok' and type(saved.get('rows')) is int and saved['rows']>0
+        proven_empty = (saved.get('status')=='empty' and type(saved.get('rows')) is int
+                        and saved['rows']==0 and empty_coverage(saved,request))
+        if not (nonempty or proven_empty):
+            raise ValueError('只有成功非空或有覆盖凭证的空回执可复用；重查请使用新路径')
         return dict(saved, reused=True)
     if receipt_path.exists() or data_path.exists():
         raise ValueError('此取数回执位置已有记录，请选择新路径')

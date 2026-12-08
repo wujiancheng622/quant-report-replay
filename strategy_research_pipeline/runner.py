@@ -32,6 +32,7 @@ from uuid import uuid4
 import pandas as pd
 
 import audit_coverage
+import design_v4
 import review_preflight
 from audit_evidence import TABLE_INLINE_CHARS, render_table
 from account_checks import AccountMismatch, ValuationEvidenceGap, reconcile_account
@@ -1720,6 +1721,8 @@ def archive(db, row, origin):
 def evaluate_verified(job, submission, result_path):
     manifest = read_json(submission)
     ledger = inside(job,manifest['ledger_path'])
+    root_protocol = job/'protocol.json'
+    design_v4.enforce_guards(job,ledger.parent,read_json(root_protocol) if root_protocol.is_file() else {})
     existing = read_json(result_path) if result_path.is_file() else None
     inputs = official_inputs(job,submission,ledger,existing)
     frame,dates = ledger_rows(ledger,manifest)
@@ -1846,12 +1849,15 @@ def full_research_ledger(job, protocol):
     frame,dates = ledger_rows(ledger,plan)
     if dates[0]!=pd.Timestamp(plan['planned_start']) or dates[-1]!=pd.Timestamp(plan['planned_end']):
         raise ValueError('账本尚未覆盖冻结区间的首末日，需要补完回放')
-    expected = mainland_sessions(RUNTIME/'market_calendar.json',dates[0],dates[-1])
+    frozen_days = expected_sessions(job,plan)
+    if protocol.get('design_contract_version')==design_v4.VERSION and frozen_days is None:
+        raise ValueError('v4 主账本缺程序冻结的正式交易日历')
+    expected = (frozen_days if protocol.get('design_contract_version')==design_v4.VERSION
+                else mainland_sessions(RUNTIME/'market_calendar.json',dates[0],dates[-1]))
     if not dates.equals(expected):
         missing = expected.difference(dates)
         extra = dates.difference(expected)
         raise ValueError(f'账本与后台取得的交易日历不一致，缺 {len(missing)} 日、多 {len(extra)} 日')
-    frozen_days = expected_sessions(job,plan)
     if frozen_days is not None and not dates.equals(frozen_days):
         raise ValueError('账本与事前冻结的交易日不一致')
     if (job/'replay_seal.json').is_file():
@@ -1876,11 +1882,15 @@ def verify_account(job, protocol, ledger, manifest):
 def assert_scored_book(job, submission, ledger, score):
     try:
         check_scored_inputs(job,submission,ledger,score)
+    except AccountMismatch:
+        raise
     except (OSError,ValueError,KeyError,TypeError,AttributeError) as exc:
         raise ScoreIntegrityError(str(exc)) from exc
 
 
 def check_scored_inputs(job, submission, ledger, score):
+    root_protocol = job/'protocol.json'
+    design_v4.enforce_guards(job,ledger.parent,read_json(root_protocol) if root_protocol.is_file() else {})
     if read_json(inside(job,official_score_path(job).name))!=score:
         raise ValueError('保存的正式成绩已发生变化')
     if official_inputs(job,submission,ledger,score)!=score.get('inputs'):
@@ -2081,6 +2091,8 @@ def staged_job(job, source_id, phase):
 def program_result(job):
     try:
         receipt = managed_replay.published(job)
+    except AccountMismatch:
+        raise
     except (OSError,ValueError,TypeError,KeyError,AttributeError) as exc:
         raise ResearchHandoffError(f'自动回放完成回执需要复核：{safe_text(exc)}') from exc
     return dict(status='official',reason=f'程序已完成 {receipt["rows"]} 日含费回放，等待流水线独立核账。')
@@ -2095,15 +2107,17 @@ def run_program_replay(job, source_id):
                                 creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode==managed_replay.BUSY:
         raise CandidateBusy('原 WSL 回测进程仍在运行，待接续已有执行')
+    if result.returncode==managed_replay.ACCOUNT_MISMATCH:
+        if (work/'failure.json').is_file():
+            managed_replay.replay_failure(job)
+        raise AccountMismatch('程序回放运行时守卫拦截，详见传输日志')
     if result.returncode in (-1,0xffffffff):
         raise BackendUnavailable('WSL 程序回放环境暂不可用，已封存的产物保留待续跑')
     if result.returncode:
         raise ModelError(f'程序回放传输退出 {result.returncode}，详见 {managed_replay.WORK}/transport.log')
     if (job/managed_replay.BOOK).is_dir():
         return program_result(job),None
-    failure = read_json(inside(work,'failure.json'))
-    if failure.get('request_sha256')!=digest(inside(work,'request.json')):
-        raise ResearchHandoffError('程序回放失败回执与本次请求不一致')
+    failure = managed_replay.replay_failure(job)
     return None,f'{safe_text(failure["reason"])}。执行日志 {failure["log"]}'
 
 
@@ -2121,6 +2135,7 @@ def staged_freeze(job, source_id, expected=None):
 def staged_research(db, row, job, source_id, phase, context, replay_context, feedback):
     freeze = job/'freeze_receipt.json'
     approval = ''
+    universal = False
     if DUAL_PILOT:
         market_requirements = ('\n因关键行情字段缺口返回 data_pending 或 history_short 时，先在当前候选保存 '
                                'market_data_requirement.json，字段为 field、date（YYYYMMDD）、symbols（证券代码数组）。'
@@ -2141,17 +2156,19 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
             design_work = job/'dual-design'
             preflight_path = design_work/review_preflight.FILE
             calendar_path = RUNTIME/'market_calendar.json'
-            fresh = (not (design_work/'design-contract-version.json').is_file()
-                     and not any(design_work.glob('design-*-gemini-*')))
+            universal = design_v4.enabled(job)
             facts = None
-            if preflight_path.is_file() or (fresh and calendar_path.is_file()):
+            if preflight_path.is_file() or universal:
                 try:
-                    facts = review_preflight.prepare(job,calendar_path,local_now().date())
+                    facts = review_preflight.prepare(job,calendar_path,local_now().date(),universal=universal)
                 except (OSError,ValueError,KeyError,TypeError) as exc:
                     raise dual_pilot.RecoveryHold(f'首审核证不能复用：{safe_text(exc)}') from exc
             design, design_sha, implementation_checks = dual_pilot.prepare_design(
                 job, (job/'source.txt').read_text(encoding='utf-8')+reference,
-                **({'preflight':facts} if facts is not None else {}))
+                preflight=facts,source_id=source_id)
+        except design_v4.CoveragePending as exc:
+            return dict(status='data_pending',reason=str(exc),v4_coverage_pending=True,
+                        retry_at=time.time()+DATA_RETRY_DELAY)
         except (dual_pilot.Retryable,dual_pilot.RecoveryHold):
             raise
         except dual_pilot.Pending as exc:
@@ -2159,6 +2176,15 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
         approval = ('\n已批准的 Gemini 方案指纹 ' + design_sha +
                     '。将下面 rule_contract、source_kind 和两个 planned 日期原样写入 protocol.json。'
                     '缺支撑数据时如实停下。完成冻结前不得施工。\n' + json.dumps(design, ensure_ascii=False)+reference)
+        if universal:
+            replay_context += ('\n程序已冻结 v4 协议。按 dual-design/design_spec.json 实现，并核查原文与'
+                               'execution_profiles.standard_profile() 的已冻结规则。权益资金只有明确标记 '
+                               'pay_available_before_open 或 release_available_before_open 为 true 才能当日可用。'
+                               '有运行时守卫时，把 runtime_guard_evidence.json 及其每个 issue_id 指向的'
+                               '独立拆并股覆盖与事件 JSON 加入 replay_inputs.json 的 files。'
+                               '事件 JSON 记录 status=verified、scope（指定 symbol 或 all_replay_symbols）、'
+                               'coverage_start/coverage_end 以及 events（symbol、ex_date、split_factor）。'
+                               '覆盖或事件值未经核验时不得填成已验证。')
         if facts is not None:
             handoff = ('\n本机首审核证：从当前候选目录 dual-design/review-preflight.json 及其指向的相对文件读取已验真的数据。'
                        '其行情原价用于限价、成交、份额与现金核账，复权因子用于信号。'
@@ -2174,7 +2200,20 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
             replay_context += ('\n方案评审留下的实施验证项。按已冻结规则，在现有小样本、数据覆盖或核账环节核实。'
                                '保留所用证据。如果发现正式回放缺必要输入，按既有数据门禁处理。\n'
                                + json.dumps(implementation_checks, ensure_ascii=False))
-    if not freeze.is_file():
+    if universal:
+        binding = staged_freeze(job,source_id)
+        # research_plan opens the durable Codex thread used by the staged implementation worker.
+        plan = model_run(job,'research_plan',
+            '程序已验证覆盖并冻结 protocol.json。读取原文、dual-design/design_spec.json 和'
+            '首审核证、覆盖凭证，核对冻结输入并写 evidence.md。保持协议和已批准规则原样。'
+            '仅准备实施交接，禁止写主账本、送检产物或运行回放。核对结束返回 frozen。',
+            RESEARCH_MODEL,stage='plan',proof=binding)
+        staged_freeze(job,source_id,binding)
+        if has_scoring_artifacts(job,require_handoff=False):
+            raise ResearchHandoffError('规则交接阶段意外生成了主账本')
+        if plan['status']!='frozen':
+            return plan
+    elif not freeze.is_file():
         plan = model_run(job,f'{phase}_plan',RESEARCH_RULES+context+feedback+STAGED_PLAN+approval,
                          RESEARCH_MODEL,stage='plan',proof=row['sha'])
         if has_scoring_artifacts(job,require_handoff=False):
@@ -2190,8 +2229,9 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
     # The initial implementation phase has a stable name even when a scope
     # or coverage review made the first valid freeze.
     name = 'research_implementation'
-    if phase.startswith('data_retry') or (phase=='reconstruction_review'
-                                          and (job/f'{name}_decision.json').is_file()):
+    has_implementation = (job/f'{name}_decision.json').is_file()
+    if ((phase.startswith('data_retry') and (not universal or has_implementation))
+            or (phase=='reconstruction_review' and has_implementation)):
         name = f'{phase}_implementation'
     advance = feedback if name!='research_implementation' else ''
     effort = staged_model_settings(job,name,'implement')[1] if DUAL_PILOT else IMPLEMENTATION_EFFORT
@@ -2213,6 +2253,8 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
             if out is not None:
                 return out
         except ResearchHandoffError:
+            raise
+        except AccountMismatch:
             raise
         except (OSError,ValueError,KeyError,TypeError,AttributeError) as exc:
             problem = safe_text(exc)
@@ -2265,23 +2307,27 @@ def research_result(db, row, job, origin):
     if alternative_path.is_file() and row['status']=='forecast_alternative':
         return read_json(alternative_path),False
     retry = job/'data_retry_request.json'
+    v4_pending = DUAL_PILOT and (job/'dual-design'/design_v4.PENDING).is_file()
     multi_source = DUAL_PILOT and (job/'market_data_requirement.json').is_file()
     market_receipt = job/'market_data_sources.json'
     market_recovery = read_json(market_receipt) if multi_source and market_receipt.is_file() else {}
     if (market_recovery.get('status') != 'covered' or not multi_source
             or market_recovery.get('request') != read_json(job/'market_data_requirement.json')):
         market_recovery = {}
-    forecast, probe = ({},None) if route or multi_source else forecast_start(job)
+    forecast, probe = ({},None) if route or multi_source or v4_pending else forecast_start(job)
     alternative = forecast.get('action')=='alternative'
-    if (route is None and probe is None and not multi_source and not alternative
+    if (route is None and probe is None and not multi_source and not alternative and not v4_pending
             and retry.is_file() and not has_scoring_artifacts(job)):
         probe = replay_data_request(job)
     if probe is not None and probe['status']!='recovered':
         return probe,False
     try:
-        calendar = refresh_calendar(RUNTIME/'market_calendar.json',local_now().date())
+        calendar = RUNTIME/'market_calendar.json'
+        if not v4_pending:
+            calendar = refresh_calendar(calendar,local_now().date())
     except (RuntimeError,OSError,ValueError,KeyError) as exc:
-        raise DataPending('后台交易日历暂不可刷新：'+safe_text(exc)) from exc
+        if not (DUAL_PILOT and design_v4.enabled(job) and staged_job(job,origin['id'],'research')):
+            raise DataPending('后台交易日历暂不可刷新：'+safe_text(exc)) from exc
     helper = wsl_path(HERE/'v1_handoff.py')
     command = shlex.join([WSL_PYTHON, '-B', wsl_path(HERE/'v1_handoff.py'), '--source-id', origin['id'],
                           '--require-calendar'])
@@ -2320,8 +2366,10 @@ def research_result(db, row, job, origin):
     emit(f'research {row["title"]} 同会话复现、回测和补证')
     if route is not None:
         out = turn(route['phase'],route['feedback'])
-        if route['phase']=='research' and not has_scoring_artifacts(job):
+        if route['phase']=='research' and not out.get('v4_coverage_pending') and not has_scoring_artifacts(job):
             out = reconstruct_before_stop(job,out,turn)
+    elif v4_pending:
+        out = turn('data_retry')
     elif market_recovery:
         request_id = dual_pilot.token(market_recovery['request'])[:20]
         out = turn(f'data_retry_market_{request_id}',
@@ -2350,8 +2398,10 @@ def research_result(db, row, job, origin):
             out = turn('research',feedback)
     else:
         out = turn('research')
-        if not has_scoring_artifacts(job):
+        if not out.get('v4_coverage_pending') and not has_scoring_artifacts(job):
             out = reconstruct_before_stop(job,out,turn)
+    if out.get('v4_coverage_pending'):
+        return out,False
     if has_scoring_artifacts(job):
         return out,False
     if DUAL_PILOT and out['status'] in ('data_pending','history_short','evidence_missing'):
@@ -2491,6 +2541,7 @@ def gather_v1_evidence(job, book, ledger):
 
 
 def prepare_v1(job, book, protocol, ledger, identifier, revision, reported_issue=None):
+    design_v4.enforce_guards(job,book,protocol)
     gaps, reported, observations = gather_v1_evidence(job,book,ledger)
     plan = protocol['v1_preflight']
     try:
@@ -2581,6 +2632,10 @@ def process(db, row):
         except ResearchHandoffError as exc:
             state('handoff_pending',safe_text(exc),candidate=origin['id'])
             return
+        except AccountMismatch as exc:
+            checkpoint(origin['id'],run_id,'data','blocked',safe_text(exc),job/'source.txt')
+            state('invalid_replay',safe_text(exc),candidate=origin['id'])
+            return
         except CandidateBusy:
             raise
         except (ModelError,DataPending) as exc:
@@ -2589,6 +2644,9 @@ def process(db, row):
             out, legacy = dict(status='evidence_missing',reason=safe_text(exc)),False
     proof = next(p for p in (job/'evidence.md',job/'protocol.json',job/'source.txt') if p.is_file())
     outcome, reason = out['status'], out['reason']
+    if DUAL_PILOT and out.get('v4_coverage_pending') and (job/'dual-design'/design_v4.PENDING).is_file():
+        state('data_retry',reason,candidate=origin['id'],retry_after=out['retry_at'])
+        return
     freeze_receipt = job/'freeze_receipt.json'
     has_book = has_scoring_artifacts(job)
     if DUAL_PILOT and outcome in ('data_pending','history_short') and not has_book:
@@ -2708,7 +2766,12 @@ def process(db, row):
     checkpoint(identifier,run_id,'data','pass','逐日账本与冻结范围已核对',ledger)
     if verified_resume_score is None:
         state('benchmark','核验正式账本并运行 V1',candidate=identifier)
-        v1 = evaluate_verified(job,submission,result_path)
+        try:
+            v1 = evaluate_verified(job,submission,result_path)
+        except AccountMismatch as exc:
+            checkpoint(identifier,run_id,'screen','blocked',safe_text(exc),replay_report)
+            state('invalid_replay',safe_text(exc),candidate=identifier)
+            return
     else:
         v1 = verified_resume_score
     grade = v1['screening_status']

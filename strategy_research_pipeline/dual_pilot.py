@@ -24,7 +24,7 @@ import simulation_gate
 import gemini_web
 import source_grounding
 import local_model_worker
-from v1_handoff import RULE_FIELDS, atomic_text, digest, ledger_rows, read_json, save_json
+from v1_handoff import RULE_FIELDS, atomic_text, digest, inside, ledger_rows, read_json, save_json
 
 
 CODEX = 'gpt-6.2-sol'
@@ -458,7 +458,7 @@ def verify_dispatch_receipt(path, phase, provider, binding, instruction, schema,
                 or record['provider']!=provider or record['binding']!=binding):
             raise ValueError('阶段回执身份不相符')
         answer_name = '.pending-answer.json' if staged else 'answer.json'
-        answer = runner().inside(path.parent, f"{record['attempt']}/{answer_name}")
+        answer = inside(path.parent, f"{record['attempt']}/{answer_name}")
         attempt = answer.parent
         dispatch_record = read_json(attempt/'dispatch.json')
         require_protocol(record, protocol_version)
@@ -468,7 +468,7 @@ def verify_dispatch_receipt(path, phase, provider, binding, instruction, schema,
         if record['model'] != expected_model or record['effort'] != expected_effort:
             raise ValueError('派发模型或 effort 与冻结请求不符')
         for relative, fingerprint in record.get('skills', {}).items():
-            skill = runner().inside(attempt/'.agents'/'skills', relative)
+            skill = inside(attempt/'.agents'/'skills', relative)
             if digest(skill) != fingerprint:
                 raise ValueError('阶段技能指纹不一致')
         instruction_path, schema_path = attempt/'input.txt',attempt/'schema.json'
@@ -765,6 +765,12 @@ def validate_observed_output(kind, context, value):
                 raise Pending('可复算行情声明或预热窗口格式不符')
     elif kind == 'review':
         resolve_review(value, context['prior'], grounded=context['grounded'])
+    elif kind in ('v4_design','v4_review'):
+        import design_v4
+        if kind=='v4_design':
+            design_v4.validate_design(value,context)
+        else:
+            design_v4.resolve_review(value,**context)
     elif kind == 'health':
         return summarize_health(value, **context)
     else:
@@ -1107,6 +1113,25 @@ PREFLIGHT_REVIEW = obj(findings=array(obj(**REVIEW['properties']['findings']['it
     effect={'type':'string','enum':['strategy','execution','timing','none']},
     inputs=STRING, outcome_a=STRING, outcome_b=STRING)))
 
+WINDOW_V4 = obj(start=STRING,end=STRING)
+CONTRACT_V4_DESIGN = obj(**DESIGN_WITH_EVIDENCE['properties'],
+    market_request=obj(symbols=array(STRING),warmup_sessions={'type':'integer'}))
+CONTRACT_V4_DESIGN['properties'].update(
+    execution_profile_id=STRING,paper_window=WINDOW_V4,common_data_coverage=WINDOW_V4,
+    formal_replay_window=WINDOW_V4,revision_changelog=array(obj(issue_id=STRING,change=STRING)),
+    required_fields=array(STRING),initial_capital={'type':'number'},drawdown_scope={
+        'type':'string','enum':['cn_stock_long_only','cn_equity_etf_long_only','other']})
+CONTRACT_V4_REVIEW = obj(findings=array(obj(
+    issue_id=STRING,field=STRING,evidence=STRING,impact=STRING,acceptance=STRING,
+    original_pages=array({'type':'integer'}),trigger_condition=STRING,
+    impact_level={'type':'string','enum':['core_strategy','execution_edge','timing']},
+    applicable_window={**WINDOW_V4,'type':['object','null']},evidence_source=STRING,
+    evidence_status={'type':'string','enum':['paper_conflict','core_unexecutable','verified_trigger',
+                                            'unverified_trigger','verified_not_triggered']},
+    verification_action={'type':'string','enum':['block_design','runtime_guard_halt','caveat']},
+    guard_id={'type':['string','null']},guard_params={
+        'type':'object','properties':{'symbol':STRING},'additionalProperties':False})))
+
 REVIEW_RULES = '''审查是否达到事前冻结条件。每个问题须写实际证据、对信号或成交的影响和最小整改；程序按 basis 决定是否打回。
 - information_unavailable_at_trade：草案确实依赖交易时点后形成的信息，或将时点未经核定的字段直接用于正式成交，且没有明确的可执行替代规则。
 - required_data_unavailable / history_under_six_years：证据表明必要输入无法合法取得或达不到六年，且没有已冻结的合格替代。明确指出缺哪个字段、区间或可追溯来源。仅缺哈希展示、覆盖统计、逐行账例或尚未运行小样本，不足以认定数据不可得。已知输入可用、覆盖待确认的，列入 implementation_check；如果连必要数据来源都未定义，按核心规则不可执行说明为什么。
@@ -1150,7 +1175,7 @@ def resolve_review(review, prior, *, grounded=False):
     return blockers, advisories
 
 
-def prepare_design(job, context, *, call=dispatch, preflight=None):
+def prepare_design(job, context, *, call=dispatch, preflight=None, source_id=None):
     work = job / 'dual-design'
     work.mkdir(exist_ok=True)
     source = digest(job / 'source.pdf')
@@ -1163,8 +1188,16 @@ def prepare_design(job, context, *, call=dispatch, preflight=None):
     if not version_path.is_file():
         legacy = ((work/'approved.json').is_file() or (work/'supplemental-design-repair.json').is_file()
                   or any(work.glob('design-*-gemini-*')))
-        save_json(version_path, {'version': 1 if legacy else 3 if preflight is not None else 2})
+        save_json(version_path, {'version': 1 if legacy else 4})
     version = read_json(version_path)['version']
+    if version==4:
+        import design_v4
+        try:
+            return design_v4.prepare(job,context,call,preflight,source_id,auction_policy)
+        except (OSError,ValueError,KeyError,TypeError,AttributeError) as exc:
+            raise RecoveryHold(f'v4 设计或冻结产物待核：{exc}') from exc
+    if type(version) is not int or version not in (1,2,3):
+        raise RecoveryHold('未知设计合同版本，保留原请求')
     grounded = version==3
     if grounded and preflight is None:
         raise RecoveryHold('本轮首审预核证件缺失，保留原请求')
@@ -1196,7 +1229,8 @@ def prepare_design(job, context, *, call=dispatch, preflight=None):
                 resolution_sha = approved.get('resolution_sha256')
                 checks = []
                 if resolution_sha is not None:
-                    resolution = read_expected(work / f"review-resolution-{approved['revisions']}.json", resolution_sha)
+                    relative = approved.get('resolution_path',f"review-resolution-{approved['revisions']}.json")
+                    resolution = read_expected(runner().inside(work,relative), resolution_sha)
                     if (resolution.get('binding') != review['binding'] or resolution.get('blockers')
                             or resolution.get('review_sha256') != approved['review_sha256']):
                         raise Pending('方案评审判定与批准回执不一致')
@@ -1206,11 +1240,13 @@ def prepare_design(job, context, *, call=dispatch, preflight=None):
     prior = []
     previous = None
     repair_seed = work / 'supplemental-design-repair.json'
+    phase_prefix = ''
     if repair_seed.is_file():
         seed = read_json(repair_seed)
         previous = read_expected(runner().inside(work, seed['previous_design']), seed['previous_design_sha256'])
-        if seed['source_sha256'] != source or not conforms(previous, DESIGN):
+        if seed['source_sha256'] != source or not conforms(previous, schema):
             raise Pending('指定返修的原件或上一版规格不匹配')
+        phase_prefix = f'repair-{digest(repair_seed)[:8]}-'
         prior, _ = resolve_review({'findings': seed['findings']}, [])
         if not prior:
             raise Pending('指定返修没有待解决硬伤')
@@ -1236,7 +1272,7 @@ def prepare_design(job, context, *, call=dispatch, preflight=None):
         design_contract = DESIGN_EVIDENCE_INSTRUCTIONS if version in (2,3) else ''
         options = {'validate': check_design} if check_design else {}
         design, draft = call(
-            work, f'design-{revision}', 'gemini',
+            work, f'{phase_prefix}design-{revision}', 'gemini',
             '依据原文设计一个日线研报复现。逐条写六项可执行规则、原页依据和明确日期。'
             '只允许轻量探针，禁止生成完整回放或计算全期净值进行选择。'
             + design_contract + turn_context + '\n上一版本及必须回应的问题：'
@@ -1262,7 +1298,7 @@ def prepare_design(job, context, *, call=dispatch, preflight=None):
                                                   dict(prior=prior, grounded=grounded))}
         if grounded:
             review_contract += '\n'+review_preflight.REVIEW_GUIDANCE
-        review, receipt = call(work, f'review-{revision}', 'codex',
+        review, receipt = call(work, f'{phase_prefix}review-{revision}', 'codex',
                                REVIEW_RULES + review_contract + '\n' + turn_context + '\n'
                                + json.dumps([design, prior], ensure_ascii=False) + clarification,
                                PREFLIGHT_REVIEW if grounded else REVIEW, [source, design_token], **review_options)
@@ -1301,7 +1337,7 @@ def prepare_design(job, context, *, call=dispatch, preflight=None):
             blockers = [item for item in blockers if item['basis'] != 'required_data_unavailable']
         resolution = dict(binding=[source, design_token], review_sha256=digest(receipt),
                           approved=not blockers, blockers=blockers, advisories=advisories)
-        resolution_path = work / f'review-resolution-{revision}.json'
+        resolution_path = work / f'{phase_prefix}review-resolution-{revision}.json'
         save_json(resolution_path, resolution)
         if not blockers:
             save_json(work / 'design_spec.json', design)
@@ -1318,6 +1354,8 @@ def prepare_design(job, context, *, call=dispatch, preflight=None):
                             revisions=revision, design_receipt=draft.relative_to(work).as_posix(),
                             gemini_provider=(run_model_policy(job, freeze=True)['provider']
                                              if call is dispatch else gemini_provider()))
+            if phase_prefix:
+                approved['resolution_path'] = resolution_path.name
             save_json(work / 'approved.json', approved)
             checks = [item for item in advisories if item['basis'] == 'implementation_check']
             return design, approved['design_sha256'], checks
@@ -1328,6 +1366,13 @@ def prepare_design(job, context, *, call=dispatch, preflight=None):
 
 def match_protocol(job, design):
     protocol = read_json(job / 'protocol.json')
+    import design_v4
+    if design_v4.applies(job,protocol):
+        try:
+            design_v4.match(job,protocol,design)
+        except (OSError,ValueError,KeyError,TypeError,AttributeError) as exc:
+            raise Pending(f'v4 已冻结协议与批准稿不一致：{exc}') from exc
+        return
     preflight = protocol['v1_preflight']
     if (protocol.get('rule_contract') != design['rule_contract']
             or protocol.get('source_kind') != design['source_kind']

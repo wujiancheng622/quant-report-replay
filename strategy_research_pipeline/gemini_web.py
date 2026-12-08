@@ -301,6 +301,10 @@ def reserve_for_source(source_sha):
         reserve_channels(pilot_root,source_sha,config)
 
 
+def route_kind(phase):
+    return 'design' if phase.startswith('design-') or re.fullmatch(r'repair-[0-9a-f]{8}-design-\d+',phase) else 'audit'
+
+
 def retired_routes(parent, phase):
     configured = os.environ.get('QUANT_DUAL_ROOT')
     if not configured:
@@ -310,7 +314,7 @@ def retired_routes(parent, phase):
     if not database.is_file():
         return []
     source = parent.resolve().relative_to((pilot/'runner'/'jobs').resolve()).parts[0]
-    kind = 'design' if phase.startswith('design-') else 'audit'
+    kind = route_kind(phase)
     with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=15)) as db:
         rows = db.execute('SELECT id,routes FROM lease WHERE source_sha=? AND released=1 ORDER BY rowid DESC',
                           (source,))
@@ -326,7 +330,7 @@ def route(parent, phase):
     if not relative.parts:
         raise WebPending('网页通道要求候选工作目录')
     source_sha = relative.parts[0]
-    kind = 'design' if phase.startswith('design-') else 'audit'
+    kind = route_kind(phase)
     if source_sha not in config and (rotation_enabled(pilot_root) or (pilot_root/'gemini-web-pool.json').is_file()
                                     or (pilot_root/'gemini-web-allocations.sqlite3').is_file()):
         config[source_sha] = reserve_channels(pilot_root,source_sha,config)

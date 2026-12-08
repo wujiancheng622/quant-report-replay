@@ -201,9 +201,17 @@ def draft_design(tmp_path):
                                 calculation='信号后次日撮合',expected_check='成交价等于次日开盘价',basis='独立验算')))
 
 
-def test_timing_fault_revision_and_delayed_approval(tmp_path, draft_design):
+@pytest.fixture
+def v2_draft(tmp_path,draft_design):
     work = tmp_path/'dual-design'
     work.mkdir()
+    pilot.save_json(work/'design-contract-version.json',{'version':2})
+    return draft_design
+
+
+def test_timing_fault_revision_and_delayed_approval(tmp_path, v2_draft):
+    draft_design = v2_draft
+    work = tmp_path/'dual-design'
     pilot.save_json(work/'test_timing_fault.json', {})
     timing = dict(issue_id='TIMING-01',category='timing',basis='information_unavailable_at_trade',
                   field='execution',evidence='盘后信号',impact='成交前不可知',acceptance='改次日')
@@ -234,7 +242,8 @@ def test_timing_fault_revision_and_delayed_approval(tmp_path, draft_design):
         pilot.prepare_design(tmp_path,'fixture evidence',call=fake)
 
 
-def test_advisories_advance_without_revision_and_checks_survive_restart(tmp_path, draft_design):
+def test_advisories_advance_without_revision_and_checks_survive_restart(tmp_path, v2_draft):
+    draft_design = v2_draft
     coverage = dict(issue_id='DATA-01',category='data',basis='implementation_check',field='data_availability',
                     evidence='输入已在本机，缺逐日覆盖报表',impact='需要验证覆盖',acceptance='实施阶段用小样本核对')
     caveat = dict(issue_id='TIMING-01',category='timing',basis='caveat',field='execution',
@@ -257,7 +266,8 @@ def test_advisories_advance_without_revision_and_checks_survive_restart(tmp_path
         pilot.prepare_design(tmp_path,'fixture evidence',call=fake)
 
 
-def test_unresolved_core_rule_still_stops_after_three_rounds(tmp_path, draft_design):
+def test_unresolved_core_rule_still_stops_after_three_rounds(tmp_path, v2_draft):
+    draft_design = v2_draft
     core_rule = dict(issue_id='AMBIGUITY-03',category='ambiguity',basis='rule_not_executable',field='allocation',
                      evidence='目标市值需要卖后权益，卖单需先知道目标市值',impact='无法唯一复算订单',acceptance='确定计算顺序')
     calls = []

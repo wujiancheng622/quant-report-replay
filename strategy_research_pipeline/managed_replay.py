@@ -15,6 +15,8 @@ from uuid import uuid4
 
 import pandas as pd
 
+from account_checks import AccountMismatch
+from design_v4 import enforce_guards
 from local_model_worker import finite_deadline, reclaim, try_lock, verified
 from research_turn import process_identity
 from v1_handoff import (
@@ -28,6 +30,7 @@ WORK = '.managed-replay'
 BOOK = 'managed_replay_book'
 RECEIPT = 'replay_execution.json'
 BUSY = 75
+ACCOUNT_MISMATCH = 76
 TIMEOUT_SECONDS = 14_400
 SAMPLE_FILES = ('replay_sample_plan.json','replay_sample_freeze.json','replay_sample_result.json')
 EVIDENCE_FIELDS = ('signal_timing','execution_and_cost','ledger_reconciliation')
@@ -120,7 +123,28 @@ def completed(book, request, token):
 
 def published(job):
     path = inside(job, f'{WORK}/request.json')
-    return completed(job/BOOK,read_json(path),digest(path))
+    book = job/BOOK
+    enforce_guards(job,book,read_json(inside(job,'protocol.json')))
+    return completed(book,read_json(path),digest(path))
+
+
+def replay_failure(job):
+    work = job/WORK
+    failure = read_json(inside(work,'failure.json'))
+    if failure.get('request_sha256')!=digest(inside(work,'request.json')):
+        raise ValueError('程序回放失败回执与本次请求不一致')
+    if failure.get('status')=='account_mismatch':
+        raise AccountMismatch(failure['reason'])
+    return failure
+
+
+def validate_publication(job, book, token, attempt, logfile):
+    try:
+        enforce_guards(job,book,read_json(inside(job,'protocol.json')))
+    except AccountMismatch as exc:
+        save_json(job/WORK/'failure.json',dict(status='account_mismatch',request_sha256=token,
+                  attempt=attempt,log=logfile.relative_to(job).as_posix(),reason=str(exc)),durable=True)
+        raise
 
 
 def replay(book, request, log, leases, timeout, pointer, state):
@@ -192,6 +216,7 @@ def run(job, timeout=TIMEOUT_SECONDS):
             return 0
         failure = work/'failure.json'
         if failure.is_file() and read_json(failure).get('request_sha256')==token:
+            replay_failure(job)
             if request!=request_for(job,request['source_id']):
                 raise ValueError('调度后的原文、冻结协议或回放输入发生变化')
             return 0
@@ -203,6 +228,7 @@ def run(job, timeout=TIMEOUT_SECONDS):
                 raise ValueError('回放接续记录无效')
             ready = work/name
             if previous.get('request_sha256')==token and (ready/RECEIPT).is_file():
+                validate_publication(job,ready,token,name,work/f'{name}.log')
                 if request!=request_for(job,request['source_id']):
                     raise ValueError('调度后的原文、冻结协议或回放输入发生变化')
                 completed(ready,request,token)
@@ -243,6 +269,7 @@ def run(job, timeout=TIMEOUT_SECONDS):
                                    end=str(days[-1].date()),evidence_error=evidence_error,
                                    log=logfile.relative_to(job).as_posix()))
         # Readers can only discover a sealed child book after successful completion.
+        validate_publication(job,book,token,attempt,logfile)
         book.rename(job/BOOK)
         return 0
 
@@ -259,4 +286,8 @@ if __name__=='__main__':
         sys.exit(0 if recover_only(Path.cwd(),token,attempt) else BUSY)
     if args.timeout<1:
         parser.error('回放时限必须为正秒数')
-    sys.exit(run(Path.cwd(),args.timeout))
+    try:
+        sys.exit(run(Path.cwd(),args.timeout))
+    except AccountMismatch as exc:
+        print(str(exc),file=sys.stderr)
+        sys.exit(ACCOUNT_MISMATCH)

@@ -6,6 +6,7 @@ from bisect import bisect_left
 
 import pandas as pd
 
+from execution_profiles import cash_release_session, standard_profile
 from v1_handoff import check_replay_seal, digest, inside, read_json
 
 
@@ -27,7 +28,7 @@ class ValuationEvidenceGap(ValueError):
         super().__init__(detail)
 
 
-def verify_distributions(job, spec, sealed, dates, holdings, events, supplement=None):
+def verify_distributions(job, spec, sealed, dates, holdings, events, supplement=None, *, standard=False):
     """Match expected cash rights and payments to independently rebuilt shares."""
     if supplement is None:
         name = spec.get('cash_actions')
@@ -74,6 +75,8 @@ def verify_distributions(job, spec, sealed, dates, holdings, events, supplement=
 
     expected = {}
     observed_actions = {}
+    aliases = {}
+    payment_flag = standard_profile()['cash_availability']['payment_flag'] if standard else None
     for item in actions:
         identity, symbol = item.get('id'), item.get('symbol')
         if not isinstance(identity,str) or not identity or not isinstance(symbol,str) or not symbol:
@@ -85,6 +88,12 @@ def verify_distributions(job, spec, sealed, dates, holdings, events, supplement=
                 or not math.isfinite(amount) or amount<=0):
             raise ValueError(f'{identity} 缺有效现金分配口径')
         terms = (symbol,record,ex,pay,amount)
+        if standard:
+            identity_key = (symbol,ex,record)
+            if aliases.setdefault(identity,identity_key)!=identity_key:
+                raise AccountMismatch(f'{identity} 的权益归并键存在冲突')
+            identity = identity_key
+            terms += (item.get(payment_flag) is True,)
         if identity in observed_actions:
             if observed_actions[identity]!=terms:
                 raise ValueError(f'{identity} 的权益条款存在冲突')
@@ -103,6 +112,8 @@ def verify_distributions(job, spec, sealed, dates, holdings, events, supplement=
             continue
         for kind,raw_day in (('distribution',ex),('settlement',pay)):
             day = session(raw_day)
+            if standard and kind=='settlement':
+                day = cash_release_session(dates,pay,item.get(payment_flag))
             if day is not None:
                 expected[identity,kind] = dict(day=day,symbol=symbol,sources={source},total=total)
 
@@ -112,6 +123,8 @@ def verify_distributions(job, spec, sealed, dates, holdings, events, supplement=
         identity = getattr(event,'action_id','')
         if pd.isna(identity):
             identity = ''
+        if standard and identity:
+            identity = aliases.get(identity,identity)
         options = [
             (key, action) for key,action in expected.items()
             if key[1]==event.kind and action['day']==event.date and action['symbol']==event.symbol
@@ -204,6 +217,42 @@ def verify_liquidations(job, spec, sealed, holdings, events):
     return path
 
 
+def verify_liquidation_releases(path, dates, events):
+    """Match v4 releases to the frozen liquidation recovery and opening availability."""
+    flag = standard_profile()['cash_availability']['liquidation_flag']
+    terms = {(item['date'],item['symbol']):item for item in read_json(path)}
+    settlements = events[events['kind'].eq('settlement')]
+    settled = set()
+    disposal = events[events['kind'].eq('liquidation')]
+    for (day,symbol), rows in disposal.groupby(['date','symbol']):
+        term = terms[day,symbol]
+        amount = rows['cash_delta'].sum()+rows['receivable_delta'].sum()
+        if not amount:
+            continue
+        declared = term.get('cash_release_date',day)
+        if not isinstance(declared,str) or pd.Timestamp(declared).date().isoformat()!=declared or declared<day:
+            raise AccountMismatch(f'{day} {symbol} 清算资金释放日无效')
+        release = cash_release_session(dates,declared,term.get(flag))
+        if release==day:
+            valid = agrees(rows['cash_delta'].sum(),amount) and agrees(rows['receivable_delta'].sum(),0)
+        else:
+            valid = agrees(rows['cash_delta'].sum(),0) and agrees(rows['receivable_delta'].sum(),amount)
+        if not valid:
+            raise AccountMismatch(f'{day} {symbol} 清算资金早于可用日释放')
+        if release==day or release is None:
+            continue
+        action = term.get('id',f'liquidation:{day}:{symbol}')
+        if 'action_id' not in settlements:
+            raise AccountMismatch(f'{day} {symbol} 缺清算应收的释放流水')
+        matches = settlements[settlements['action_id'].eq(action)]
+        if (len(matches)!=1 or matches.index[0] in settled or matches.iloc[0]['date']!=release
+                or matches.iloc[0]['symbol']!=symbol or matches.iloc[0]['source']!=term['source']
+                or not agrees(matches.iloc[0]['cash_delta'],amount)):
+            raise AccountMismatch(f'{day} {symbol} 清算应收的释放日期或流水不符')
+        settled.add(matches.index[0])
+    return settled
+
+
 def table(path, columns, numbers=(), nullable_numbers=()):
     if path.suffix.lower()=='.parquet':
         frame = pd.read_parquet(path)
@@ -268,6 +317,7 @@ def check_charges(fills, path, money):
 def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=None):
     """Rebuild balances from transaction quantities, charges and corporate actions."""
     sealed = check_replay_seal(job,protocol)
+    standard = protocol.get('design_contract_version')==4
     spec = read_json(inside(job,'account_evidence.json'))
     if not isinstance(spec,dict):
         raise ValueError('缺少结构化的成交与核账清单')
@@ -324,6 +374,9 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
             or (actual['price'] < actual['low']-1e-8).any() or (actual['price'] > actual['high']+1e-8).any()
             or (daily_volume_used > volume+1e-8).any()):
         raise AccountMismatch('存在停牌、价格区间或全日真实成交量不能支持的成交')
+    if standard and ((actual['quantity'].gt(0) & actual['price'].ge(actual['upper'])).any()
+                     or (actual['quantity'].lt(0) & actual['price'].le(actual['lower'])).any()):
+        raise AccountMismatch('v4 成交达到该方向的涨跌停边界')
     if 'amount' in dq:
         # Even if every remaining market share trades at the daily low/high,
         # the simulated participation must be consistent with total daily turnover.
@@ -464,16 +517,23 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
         if not all(agrees(left,right) for left,right in zip((cash,receivable,cash+receivable+market_value),reported)):
             raise AccountMismatch(f'{day} 独立重算的现金、应收或净值与主账不符')
     rights_gaps = []
+    liquidation_releases = set()
     try:
         liquidation_terms = verify_liquidations(job,spec,sealed,holdings['on_date'],events)
         if liquidation_terms is not None:
             paths['liquidation_terms'] = liquidation_terms
+            if standard:
+                liquidation_releases = verify_liquidation_releases(liquidation_terms,list(days),events)
     except AccountMismatch:
         raise
     except ValueError as exc:
         rights_gaps.append(str(exc))
     try:
-        verify_distributions(job,spec,sealed,list(days),holdings,events,cash_supplement)
+        if standard:
+            verify_distributions(job,spec,sealed,list(days),holdings,events.drop(index=list(liquidation_releases)),
+                                 cash_supplement,standard=True)
+        else:
+            verify_distributions(job,spec,sealed,list(days),holdings,events,cash_supplement)
     except AccountMismatch:
         raise
     except ValueError as exc:
