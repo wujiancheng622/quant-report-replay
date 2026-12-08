@@ -23,9 +23,7 @@ import formal_publication
 import runner
 from v1_handoff import inside, read_json, save_json
 
-PROVIDER = runner.dual_pilot.gemini_provider()
-if PROVIDER == 'web':
-    os.environ['QUANT_PILOT_DEFER_BROWSER'] = '1'
+PROVIDER = 'local'
 
 
 def verify_publication(job, row):
@@ -133,7 +131,8 @@ def work():
             PRIMARY KEY (sha,run))""")
         offline_mail = runner.FORMAL_MAIL_SINCE_NS is None
         mail_mode = '离线邮件' if offline_mail else '163 新结果通知'
-        runner.emit(f'正式 Gemini {PROVIDER} 已启动，PID {os.getpid()}，实现 {runner.IMPLEMENTATION_EFFORT}，{mail_mode}')
+        effort = runner.dual_pilot.configured_policy()['codex_impl_effort']
+        runner.emit(f'正式 Gemini {PROVIDER} 已启动，PID {os.getpid()}，实现 {effort}，{mail_mode}')
         while not (FORMAL/'STOP').exists():
             enroll(db,owned,roster,excluded)
             rows = {row['sha']:row for row in db.execute('SELECT * FROM queue') if row['sha'] in owned}
@@ -154,7 +153,7 @@ def work():
                         save_json(marker,{'source_sha256':active})
             save_json(state,{'pid':os.getpid(),'updated':datetime.now().astimezone().isoformat(),
                              'active':active,'provider':PROVIDER,'offline_email':offline_mail,
-                             'gemini_model':runner.dual_pilot.gemini_model(),'implementation_effort':runner.IMPLEMENTATION_EFFORT,
+                             'gemini_model':runner.dual_pilot.gemini_model(),'implementation_effort':effort,
                              'queue':{sha:row['status'] for sha,row in rows.items()},
                              'publication':publications,'workspace_conflicts':sorted(foreign)})
             if active and rows[active]['retry_after']<=time.time():
@@ -166,13 +165,8 @@ def work():
 
 def verify_provider_policy():
     path = FORMAL/'formal-provider-policy.json'
-    if not path.is_file():
-        return
-    policy = read_json(path)
-    if PROVIDER!=policy['provider']:
-        raise ValueError('正式流水线未启用指定通道')
-    if runner.dual_pilot.gemini_model()!=policy['gemini_model']:
-        raise ValueError('正式流水线模型与已启用的配置不符')
+    policy = read_json(path) if path.is_file() else {}
+    runner.dual_pilot.FORMAL_MODEL_POLICY = runner.dual_pilot.validate_policy(policy, formal=True)
 
 
 def main():

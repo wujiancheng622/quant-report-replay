@@ -8,11 +8,13 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import re
 import shutil
 import subprocess
 import sqlite3
 import sys
+from threading import Thread
 import time
 import uuid
 
@@ -20,6 +22,7 @@ import audit_coverage
 import simulation_gate
 import gemini_web
 import source_grounding
+import local_model_worker
 from v1_handoff import RULE_FIELDS, atomic_text, digest, ledger_rows, read_json, save_json
 
 
@@ -27,22 +30,51 @@ CODEX = 'gpt-6.2-sol'
 NEON = 'gemini-4-neon-high'
 HYDROGEN_MEDIUM = 'gemini-4-hydrogen-medium'
 GEMINI_MODELS = {NEON, 'gemini-4-hydrogen-high', HYDROGEN_MEDIUM}
+MODEL_DEFAULTS = dict(provider='local', gemini_model=NEON, gemini_effort=None,
+                      codex_model=CODEX, codex_review_effort='high',
+                      codex_impl_effort='medium', codex_audit_effort='max',
+                      allowed_gemini_models=sorted(GEMINI_MODELS), allowed_codex_models=[CODEX])
+FORMAL_MODEL_POLICY = None
+
+
+def validate_policy(values, *, formal=False):
+    policy = {**MODEL_DEFAULTS, **values}
+    if policy['provider'] not in ({'local'} if formal else {'local', 'web'}):
+        raise Pending('Gemini 执行方式与配置入口不符，未派发')
+    for who in ('gemini', 'codex'):
+        allowed = policy[f'allowed_{who}_models']
+        if (not isinstance(allowed, list) or any(not isinstance(model, str) or not model.strip()
+                                                for model in allowed)
+                or policy[f'{who}_model'] not in allowed):
+            raise Pending(f'指定 {who} 模型不在允许列表，未派发')
+    for role in ('review', 'impl', 'audit'):
+        if policy[f'codex_{role}_effort'] not in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
+            raise Pending(f'Codex {role} effort 无效，未派发')
+    effort = policy['gemini_effort']
+    if effort is not None and effort not in ('low', 'medium', 'high', 'xhigh', 'max'):
+        raise Pending('Gemini effort 无效，未派发')
+    return policy
+
+
+def configured_policy():
+    if FORMAL_MODEL_POLICY is not None:
+        return FORMAL_MODEL_POLICY
+    path = os.environ.get('QUANT_PILOT_MODEL_POLICY')
+    values = read_json(Path(path)) if path else {}
+    overrides = {field: os.environ[key] for field in MODEL_DEFAULTS if not field.startswith('allowed_')
+                 if (key := f'QUANT_PILOT_{field.upper()}') in os.environ}
+    if 'QUANT_PILOT_GEMINI_PROVIDER' in os.environ:
+        overrides['provider'] = os.environ['QUANT_PILOT_GEMINI_PROVIDER']
+    return validate_policy({**values, **overrides})
 
 
 def gemini_model():
-    if gemini_provider() == 'web':
-        return gemini_web.MODEL
-    configured = os.environ.get('QUANT_PILOT_GEMINI_MODEL', NEON)
-    if configured not in GEMINI_MODELS:
-        raise Pending('指定 Gemini 试点模型不在允许列表，未派发')
-    return configured
+    policy = configured_policy()
+    return gemini_web.MODEL if policy['provider'] == 'web' else policy['gemini_model']
 
 
 def gemini_provider():
-    provider = os.environ.get('QUANT_PILOT_GEMINI_PROVIDER', 'local')
-    if provider not in {'local', 'web'}:
-        raise Pending('Gemini 执行方式必须为 local 或 web')
-    return provider
+    return configured_policy()['provider']
 AGY = os.environ.get('QUANT_AGY_WSL_PATH','/home/wjc/.local/quant-dual-cli/agy')
 TRANSPORT = 'binary-wsl-v1'
 PROFILE = {
@@ -73,9 +105,10 @@ class Pending(RuntimeError):
 class Retryable(Pending):
     """A model or transport failure that can be retried without advancing the stage."""
 
-    def __init__(self, phase, reason):
+    def __init__(self, phase, reason, *, retry_after=None):
         super().__init__(reason)
         self.phase = phase
+        self.retry_after = retry_after
 
 
 class RecoveryHold(Pending):
@@ -130,12 +163,70 @@ def lease(path):
         try:
             msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as exc:
-            raise Pending('相同派发仍在执行') from exc
+            raise runner().CandidateBusy('相同派发正在提交') from exc
         try:
             yield
         finally:
             stream.seek(0)
             msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def dispatch_job(parent):
+    if parent.name == 'dual-audit':
+        work = parent.parent
+        return work.parent.parent if work.parent.name == 'audits' else work
+    return parent.parent if parent.name == 'dual-design' else parent
+
+
+def historical_run(job):
+    surfaces = [job, job/'dual-design', job/'dual-audit', *job.glob('audits/*/dual-audit')]
+    return any(job.glob('*_dispatch.json')) or any(
+        any(surface.glob(pattern)) for surface in surfaces for pattern in
+        ('.*-gemini-current.json', '*-*-*/receipt.json', '*-*-*/*/dispatch.json'))
+
+
+def historical_policy(job):
+    surfaces = [job, job/'dual-design', job/'dual-audit', *job.glob('audits/*/dual-audit')]
+    web = any(any(surface.glob('*-gemini-*/*/cloud.json')) for surface in surfaces)
+    models = set()
+    for surface in surfaces:
+        for path in surface.glob('*-gemini-*/*/dispatch.json'):
+            model = read_json(path).get('model')
+            if model in GEMINI_MODELS:
+                models.add(model)
+    return {**MODEL_DEFAULTS, 'protocol_version': 1, 'provider': 'web' if web else 'local',
+            'gemini_model': next(iter(models)) if len(models) == 1 else NEON}
+
+
+def run_model_policy(job, *, freeze=False, parent=None):
+    path = job/'run-model-policy.json'
+
+    def stored():
+        try:
+            policy = read_json(path)
+            if type(policy.get('protocol_version')) is not int or policy['protocol_version'] != 2:
+                raise ValueError('协议版本无效')
+            if not MODEL_DEFAULTS.keys() <= policy.keys():
+                raise ValueError('缺少冻结字段')
+            return validate_policy(policy)
+        except (OSError, ValueError, TypeError, AttributeError, Pending) as exc:
+            raise RecoveryHold(f'冻结模型配置待核：{exc}') from exc
+
+    if path.is_file():
+        return stored()
+    if historical_run(job):
+        return historical_policy(job)
+    if parent is not None and parent != job and historical_run(parent):
+        return historical_policy(parent)
+    if not freeze:
+        raise RecoveryHold('缺少运行冻结模型配置及历史派发记录')
+    policy = {**configured_policy(), 'protocol_version': 2}
+    job.mkdir(parents=True, exist_ok=True)
+    with lease(job/'.run-model-policy.lock'):
+        if path.is_file():
+            return stored()
+        save_json(path, policy, durable=True)
+    return policy
 
 
 def skill_view(work, skills):
@@ -174,17 +265,38 @@ def split_jsonl(raw):
     return result
 
 
-def decode(provider, rc, stdout, stderr, required_files=(), *, expected_model=None):
+def check_cli_diagnostics(provider, phase, stream, stderr):
+    failures = [stderr, *(json.dumps(event, ensure_ascii=False) for event in stream
+                          if (event.get('event') or event.get('type')) in
+                          ('error', 'failure', 'turn.failed', 'auth_error', 'warning')
+                          or (event.get('event') == 'result' and isinstance(event.get('result'), dict)
+                              and event['result'].get('status') != 'SUCCESS'))]
+    diagnostic = '\n'.join(failures)
+    if re.search(r'\b401\b|unauthorized|authentication (?:required|failed)|login (?:required|expired)|'
+                 r'token[_ -]expired|expired (?:access )?token|soft.denied|requires approval|'
+                 r'approval required|auto-denied', diagnostic, re.I):
+        raise RecoveryHold(f'{provider}/{phase} 登录或工具权限待核')
+    if re.search(r'\b429\b|resource.exhausted|quota|rate.limit|too many requests', diagnostic, re.I):
+        delays = re.findall(r'retry[-_ ]?after["\s]*[:=]\s*"?([0-9]{1,12})(?:\.([0-9]+))?', diagnostic, re.I)
+        retry_after = max([600, *(int(seconds) + bool(fraction.strip('0')) for seconds, fraction in delays)])
+        raise Retryable(phase, f'{provider}/{phase} 服务限流', retry_after=retry_after)
+
+
+def decode(provider, rc, stdout, stderr, required_files=(), *, expected_model=None, phase=None):
+    phase = phase or provider
+    stream = split_jsonl(stdout)
+    check_cli_diagnostics(provider, phase, stream, stderr)
+    if provider == 'gemini' and expected_model is not None:
+        actual_models = [(entry.get('init') or {}).get('model') if isinstance(entry.get('init'), dict) else None
+                         for entry in stream if entry.get('event') == 'init']
+        if any(isinstance(model, str) and model.strip() and model != expected_model for model in actual_models):
+            raise RecoveryHold('Antigravity CLI 回报的模型与指定模型不一致')
+        if actual_models != [expected_model]:
+            raise Retryable(phase, 'Gemini 缺唯一匹配指定模型的 init 事件')
     if rc or not all(path.is_file() for path in required_files):
-        raise Pending('进程失败或缺少约定产物')
+        raise Retryable(phase, '进程失败或缺少约定产物')
     if provider == 'gemini':
         try:
-            stream = split_jsonl(stdout)
-            if expected_model is not None:
-                actual_models = [entry.get('init', {}).get('model') for entry in stream
-                                 if entry.get('event')=='init']
-                if actual_models != [expected_model]:
-                    raise Pending('Antigravity CLI 回报的模型与指定模型不一致')
             events = [entry['result'] for entry in stream if entry.get('event')=='result']
             if len(events) != 1:
                 raise ValueError('缺唯一结果事件')
@@ -196,25 +308,23 @@ def decode(provider, rc, stdout, stderr, required_files=(), *, expected_model=No
             if isinstance(payload, str):
                 payload = json.loads(payload)
         except (KeyError, TypeError, ValueError) as exc:
-            raise Pending('Gemini 缺有效终态或结构化输出') from exc
+            raise Retryable(phase, 'Gemini 缺有效终态或结构化输出') from exc
     else:
-        events = split_jsonl(stdout)
+        events = stream
         sessions = [e.get('thread_id') for e in events if e.get('type') == 'thread.started']
         finals = [e for e in events if e.get('type') == 'turn.completed']
         messages = [e['item'].get('text') for e in events if e.get('type') == 'item.completed'
                     and isinstance(e.get('item'), dict) and e['item'].get('type') == 'agent_message']
         if len(sessions) != 1 or len(finals) != 1 or not messages or any(
                 e.get('type') in ('turn.failed', 'error') for e in events):
-            raise Pending('Codex 缺有效会话、完成事件或答案')
+            raise Retryable(phase, 'Codex 缺有效会话、完成事件或答案')
         session = sessions[0]
         try:
             payload = json.loads(messages[-1])
         except (TypeError, ValueError) as exc:
-            raise Pending('Codex 答案不是结构化 JSON') from exc
+            raise Retryable(phase, 'Codex 答案不是结构化 JSON') from exc
     if not isinstance(session, str) or not session or not isinstance(payload, dict):
-        raise Pending('输出缺会话身份或有效对象')
-    if re.search(r'authentication required|soft.denied|requires approval|approval required|auto-denied', stderr, re.I):
-        raise Pending('工具权限或登录未就绪')
+        raise Retryable(phase, '输出缺会话身份或有效对象')
     return session, payload
 
 
@@ -239,51 +349,82 @@ def conforms(value, schema):
     return True
 
 
-def native_command(provider, effort, work, deadline, allow_write, extras=()):
-    """Start with an empty mount namespace. Expose only runtime/auth and this attempt."""
+def native_command(provider, effort, work, deadline, allow_write, *, model=None):
     r = runner()
     local = r.wsl_path(work)
-    args = ['/usr/bin/timeout', '-k', '8s', f'{deadline}s', '/usr/bin/bwrap',
-            '--unshare-pid', '--die-with-parent', '--new-session', '--proc', '/proc', '--dev', '/dev',
-            '--tmpfs', '/tmp', '--dir', '/home/wjc', '--clearenv', '--setenv', 'HOME', '/home/wjc',
-            '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'LANG', 'C.UTF-8',
-            '--setenv', 'DBUS_SESSION_BUS_ADDRESS', 'unix:path=/run/user/1000/bus']
-    for path in ('/usr', '/bin', '/lib', '/lib64', '/etc'):
-        args += ['--ro-bind-try', path, path]
-    args += ['--ro-bind-try', '/mnt/wsl/resolv.conf', '/mnt/wsl/resolv.conf']
-    args += ['--ro-bind', local, '/work', '--chdir', '/work']
-    if allow_write:
-        args += ['--bind', f'{local}/design/demo', '/work/design/demo']
-    for host, guest in extras:
-        args += ['--ro-bind', host, guest]
     if provider == 'gemini':
-        args += ['--tmpfs', '/home/wjc/.gemini', '--dir', '/home/wjc/.gemini/antigravity-cli']
-        for path in ('/home/wjc/.gemini/antigravity-cli/antigravity-oauth-token',
-                     '/home/wjc/.local/share/keyrings', '/run/user/1000/bus'):
-            args += ['--ro-bind-try', path, path]
-        args += ['--ro-bind', AGY, '/agy', '--', '/agy', '--model', gemini_model(),
+        args = ['/usr/bin/env', 'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus',
+                 AGY, '--model', model or gemini_model(),
                  '--input-format', 'stream-json', '--output-format', 'stream-json',
-                 '--json-schema', '/work/schema.json', '--mode', 'auto' if allow_write else 'plan',
+                 '--json-schema', f'{local}/schema.json',
                  '--print-timeout', f'{deadline-10}s']
+        args += ['--dangerously-skip-permissions'] if allow_write else ['--mode', 'plan']
+        if effort is not None:
+            args += ['--effort', effort]
     else:
         runtime = '/home/wjc/.codex/packages/standalone/current/bin'
-        args += ['--ro-bind', r.WSL_CODEX, '/codex',
-                 '--ro-bind-try', f'{runtime}/codex-code-mode-host', '/codex-code-mode-host',
-                 '--ro-bind-try', f'{runtime}/codex-exec-server', '/codex-exec-server',
-                 '--dir', '/home/wjc/.codex',
-                 '--ro-bind-try', '/home/wjc/.codex/auth.json', '/home/wjc/.codex/auth.json',
-                 '--', '/codex', 'exec', '--ephemeral', '--ignore-user-config', '--skip-git-repo-check',
+        args = ['/bin/sh', '-c', 'PATH="$1:$PATH"; export PATH; shift; exec "$@"', 'local-codex',
+                 runtime, r.WSL_CODEX, 'exec', '--ephemeral', '--ignore-user-config', '--skip-git-repo-check',
                  '--disable', 'apps', '--disable', 'memories',
                  '--disable', 'plugins', '-c', 'mcp_servers={}', '-c', 'web_search="disabled"',
-                 '-c', 'approval_policy="never"', '--sandbox', 'workspace-write' if allow_write else 'read-only',
-                 '-m', CODEX, '-c', f'model_reasoning_effort="{effort}"',
-                 '--output-schema', '/work/schema.json', '--json']
-        if not allow_write:
-            args += ['--disable', 'shell_tool']
+                 '-m', model or CODEX, '-c', f'model_reasoning_effort="{effort}"',
+                 '--output-schema', f'{local}/schema.json', '--json', '-C', local]
+        if allow_write:
+            args += ['--dangerously-bypass-approvals-and-sandbox']
         else:
-            args += ['-C', '/work/design/demo']
+            args += ['--sandbox', 'read-only', '-c', 'approval_policy="never"', '--disable', 'shell_tool']
         args += ['-']
     return r.wsl_command(work, *args)
+
+
+@contextmanager
+def local_worker(parent, phase, provider, deadline):
+    """Keep the WSL lock owned while the controller checks completed attempts."""
+    r = runner()
+    command = r.wsl_command(parent, r.WSL_PYTHON, '-B', r.wsl_path(ROOT/'local_model_worker.py'),
+                            r.wsl_path(parent), phase, provider, str(deadline))
+    proc = None
+    try:
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                encoding='utf-8', creationflags=subprocess.CREATE_NO_WINDOW)
+        initial = Queue()
+        Thread(target=lambda: initial.put(proc.stdout.readline()), daemon=True).start()
+        state = json.loads(initial.get(timeout=30))
+        if state['status'] == 'busy':
+            raise r.CandidateBusy(f'{provider}/{phase} 原 WSL 阶段仍在执行', deadline=state['deadline'])
+        if state['status'] == 'hold':
+            raise RecoveryHold(state['reason'])
+        if state['status'] != 'ready':
+            raise ValueError('WSL 包装器未确认锁')
+
+        def execute(attempt, command):
+            request = dict(attempt=r.wsl_path(attempt), command=command[command.index('--exec')+1:])
+            stdout, stderr = proc.communicate(json.dumps(request) + '\n', timeout=deadline+25)
+            if proc.returncode:
+                raise Retryable(phase, f'{provider}/{phase} WSL 包装器异常退出，退出码 {proc.returncode}')
+            status = json.loads(stdout)
+            if status['status'] == 'hold':
+                raise RecoveryHold(status['reason'])
+            if status['status'] == 'launch_error':
+                raise Retryable(phase, f'{provider}/{phase} 启动失败：{status["reason"]}')
+            if status['status'] != 'finished':
+                raise ValueError('WSL 包装器缺终态')
+            return status['exit_code']
+
+        yield execute
+    except (OSError, Empty, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+        raise Retryable(phase, f'{provider}/{phase} WSL 传输失败：{exc}') from exc
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.stdin.close()
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                stream.close()
 
 
 def cli_wire(provider, instruction):
@@ -304,24 +445,36 @@ def r1_contract(provider, instruction, schema, binding):
     return instruction, schema, challenge
 
 
-def verify_dispatch_receipt(path, phase, provider, binding, instruction, schema, *, signature=None):
+def verify_dispatch_receipt(path, phase, provider, binding, instruction, schema, *,
+                            signature, protocol_version, policy, expected_model, expected_effort, staged=False):
     """Reconstruct the accepted answer from the actual input and terminal output."""
     try:
         record = read_json(path)
         recorded = record['request_sha256']
-        if (not re.fullmatch(r'[0-9a-f]{64}',recorded) or (signature and recorded!=signature)
+        if (not re.fullmatch(r'[0-9a-f]{64}',recorded) or recorded!=signature
+                or path.parent.name != f'{phase}-{provider}-{signature[:20]}'
                 or not re.fullmatch(r'[a-f0-9]{16}',record['attempt'])
                 or record['provider']!=provider or record['binding']!=binding):
             raise ValueError('阶段回执身份不相符')
-        attempt = runner().inside(path.parent,f"{record['attempt']}/answer.json").parent
+        answer_name = '.pending-answer.json' if staged else 'answer.json'
+        answer = runner().inside(path.parent, f"{record['attempt']}/{answer_name}")
+        attempt = answer.parent
         dispatch_record = read_json(attempt/'dispatch.json')
-        if any(dispatch_record.get(key)!=record.get(key) for key in ('request_sha256','model','effort','binding')):
+        require_protocol(record, protocol_version)
+        require_protocol(dispatch_record, protocol_version)
+        if any(dispatch_record.get(key)!=record.get(key) for key in ('request_sha256','model','effort','binding','skills')):
             raise ValueError('派发记录与回执不一致')
+        if record['model'] != expected_model or record['effort'] != expected_effort:
+            raise ValueError('派发模型或 effort 与冻结请求不符')
+        for relative, fingerprint in record.get('skills', {}).items():
+            skill = runner().inside(attempt/'.agents'/'skills', relative)
+            if digest(skill) != fingerprint:
+                raise ValueError('阶段技能指纹不一致')
         instruction_path, schema_path = attempt/'input.txt',attempt/'schema.json'
         if (instruction_path.read_bytes()!=instruction.encode('utf-8') or read_json(schema_path)!=schema
                 or ('schema_sha256' in record and digest(schema_path)!=record['schema_sha256'])):
             raise ValueError('冻结请求正文或合约不一致')
-        data = read_expected(attempt/'answer.json',record['answer_sha256'])
+        data = read_expected(answer, record['answer_sha256'])
         if not conforms(data,schema):
             raise ValueError('回执与冻结合约不一致')
         wire, raw, errors = ((attempt/name).read_bytes() for name in ('wire.bin','stdout.txt','stderr.txt'))
@@ -329,7 +482,9 @@ def verify_dispatch_receipt(path, phase, provider, binding, instruction, schema,
                 or ('stderr_sha256' in record and sha256(errors).hexdigest()!=record['stderr_sha256'])):
             raise ValueError('输入或原始终态指纹不一致')
         model = record['model']
-        allowed = {CODEX} if provider=='codex' else GEMINI_MODELS | {gemini_web.MODEL}
+        allowed = set(policy[f'allowed_{provider}_models'])
+        if provider == 'gemini':
+            allowed.add(gemini_web.MODEL)
         if model not in allowed:
             raise ValueError('阶段模型与职责不符')
         if model==gemini_web.MODEL:
@@ -373,12 +528,25 @@ def verify_dispatch_receipt(path, phase, provider, binding, instruction, schema,
                 raise ValueError('本地阶段输入与冻结派发正文不符')
             session, parsed = decode(provider, 0, raw.decode('utf-8',errors='replace'),
                                      errors.decode('utf-8',errors='replace'),
-                                     expected_model=model if model==HYDROGEN_MEDIUM else None)
+                                     expected_model=expected_cli_model(provider, model, protocol_version),
+                                     phase=phase)
         if parsed!=data or session!=record['session_id']:
             raise ValueError('不能从原始终态复核已接受答案')
         return data, session
     except (OSError, ValueError, KeyError, TypeError, AttributeError, gemini_web.WebPending, Pending) as exc:
         raise RecoveryHold(f'{provider}/{phase} 原始派发或回执待核：{exc}') from exc
+
+
+def require_protocol(record, expected):
+    if (expected == 1 and 'protocol_version' not in record
+            or expected == 2 and type(record.get('protocol_version')) is int
+            and record['protocol_version'] == 2):
+        return
+    raise ValueError('派发或回执的协议版本与冻结预期不符')
+
+
+def expected_cli_model(provider, model, version):
+    return model if provider == 'gemini' and (version == 2 or model == HYDROGEN_MEDIUM) else None
 
 
 def stage_location(parent, phase, who):
@@ -437,19 +605,20 @@ def legacy_stage(parent, phase, fields, is_web, *, draining=False):
     return matched[0][:2] if matched else (None,None)
 
 
+def indexed_request(record, identity, fields, is_web):
+    if record.get('identity')!=identity or record.get('fields_sha256')!=token(fields):
+        raise RecoveryHold('当前 Gemini 阶段请求已经冻结，输入或执行方式变更，保留原请求待核')
+    route = tuple(record['route']) if record['route'] is not None else None
+    seed = [*fields,route] if is_web else fields
+    expected = token(['phase-request-v1',identity,seed]) if record['version']==1 else token(seed)
+    if (record['signature']!=expected or (route is not None)!=is_web or record['version'] not in (0, 1)):
+        raise RecoveryHold('当前 Gemini 阶段索引与冻结派发身份不符')
+    return expected,route
+
+
 def stage_request(parent, phase, fields, is_web, stage_file, identity, *, draining):
-    frozen_fields = token(fields)
     if stage_file.is_file():
-        record = read_json(stage_file)
-        if record.get('identity')!=identity or record.get('fields_sha256')!=frozen_fields:
-            raise RecoveryHold('当前 Gemini 阶段请求已经冻结，输入或执行方式变更，保留原请求待核')
-        route = tuple(record['route']) if record['route'] is not None else None
-        seed = [*fields,route] if is_web else fields
-        signature = record['signature']
-        expected = token(['phase-request-v1',identity,seed]) if record['version']==1 else token(seed)
-        if signature!=expected or (route is not None)!=is_web:
-            raise RecoveryHold('当前 Gemini 阶段索引与冻结派发身份不符')
-        return signature,route
+        return indexed_request(read_json(stage_file), identity, fields, is_web)
     signature,route = legacy_stage(parent,phase,fields,is_web,draining=draining)
     version = 0 if signature else 1
     if not signature:
@@ -457,124 +626,285 @@ def stage_request(parent, phase, fields, is_web, stage_file, identity, *, draini
             raise Pending('暂停新网页派发，保留已存在任务')
         route = gemini_web.route(parent,phase) if is_web else None
         signature = token(['phase-request-v1',identity,[*fields,route] if is_web else fields])
-    save_json(stage_file,dict(version=version,identity=identity,fields_sha256=frozen_fields,
+    save_json(stage_file,dict(version=version,identity=identity,fields_sha256=token(fields),
                               signature=signature,route=route),durable=True)
     return signature,route
 
 
-def reuse_completed_grounded_review(root, phase, instruction, schema, binding, signature, validate):
-    """Reuse the original completed Codex reply if the current contract accepts it."""
-    for attempt in sorted(root.iterdir(),key=lambda path:path.stat().st_mtime_ns):
-        if not attempt.is_dir() or attempt.is_symlink() or not re.fullmatch(r'[0-9a-f]{16}',attempt.name):
+def request_fields(phase, provider, model, effort, instruction, schema, binding, skills, version):
+    transport = gemini_web.TRANSPORT if model == gemini_web.MODEL else TRANSPORT
+    fields = [transport, phase, provider, model, effort, instruction, schema, binding, list(skills)]
+    return [*fields, version] if version == 2 else fields
+
+
+def phase_settings(parent, phase, provider, instruction, schema, binding, skills, effort, policy):
+    version = policy['protocol_version']
+    if version == 2:
+        if provider == 'codex':
+            role = 'audit' if phase in ('r1', 'r2', 'health') else 'review'
+            return policy['codex_model'], policy[f'codex_{role}_effort']
+        if policy['provider'] == 'web':
+            return gemini_web.MODEL, None
+        return policy['gemini_model'], policy['gemini_effort']
+    if provider == 'codex':
+        return CODEX, effort
+    stage = parent/f'.{phase}-gemini-current.json'
+    if stage.is_file():
+        index = read_json(stage)
+        matches = []
+        for model in sorted(GEMINI_MODELS | {gemini_web.MODEL}):
+            is_web = model == gemini_web.MODEL
+            candidate_effort = None if is_web else effort
+            fields = request_fields(phase, provider, model, candidate_effort, instruction,
+                                    schema, binding, skills, version)
+            try:
+                indexed_request(index, index['identity'], fields, is_web)
+            except RecoveryHold:
+                continue
+            matches.append((model, candidate_effort))
+        if len(matches) != 1:
+            raise RecoveryHold('旧 Gemini 阶段索引无法唯一匹配原模型及请求')
+        return matches[0]
+    records = [*parent.glob(f'{phase}-gemini-*/receipt.json'),
+               *parent.glob(f'{phase}-gemini-*/*/dispatch.json'),
+               *parent.glob(f'{phase}-gemini-*/*/cloud.json')]
+    models = {read_json(path).get('model', gemini_web.MODEL) for path in records}
+    if len(models) > 1 or not models <= GEMINI_MODELS | {gemini_web.MODEL}:
+        raise RecoveryHold('旧 Gemini 阶段记录的模型不唯一或不受支持')
+    model = next(iter(models), policy['gemini_model'] if policy['provider'] == 'local' else gemini_web.MODEL)
+    return model, None if model == gemini_web.MODEL else effort
+
+
+def audit_receipt_identity(job, parent, receipt, phase, provider, instruction, schema, binding):
+    policy = run_model_policy(job, parent=parent)
+    version = policy['protocol_version']
+    effort = 'max' if provider == 'codex' else 'high'
+    model, effort = phase_settings(parent, phase, provider, instruction, schema, binding,
+                                   ('quant-overfit-gate',), effort, policy)
+    fields = request_fields(phase, provider, model, effort, instruction, schema, binding,
+                            ('quant-overfit-gate',), version)
+    stage = parent/f'.{phase}-gemini-current.json'
+    if provider == 'gemini' and stage.is_file():
+        index = read_json(stage)
+        _, identity = stage_location(parent, phase, provider)
+        signature, _ = indexed_request(index, identity or index['identity'], fields, model == gemini_web.MODEL)
+    elif model == gemini_web.MODEL:
+        clouds = list(receipt.parent.glob('*/cloud.json'))
+        if len(clouds) != 1:
+            raise RecoveryHold('网页独审缺唯一冻结路由')
+        cloud = read_json(clouds[0])
+        route = (cloud['lane'], cloud['task_url'], *([cloud['lease_id']] if 'lease_id' in cloud else []))
+        signature = token([*fields, route])
+    else:
+        signature = token(fields)
+    return dict(signature=signature, protocol_version=version, policy=policy, expected_model=model,
+                expected_effort='medium' if version == 1 and model == HYDROGEN_MEDIUM else effort)
+
+
+def verify_audit_receipt(job, output, proof, phase, provider, instruction, schema, binding):
+    try:
+        receipt = runner().inside(output, proof['file'])
+        read_expected(receipt, proof['sha256'])
+        identity = audit_receipt_identity(job, output, receipt, phase, provider, instruction, schema, binding)
+    except RecoveryHold:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, Pending) as exc:
+        raise RecoveryHold(f'{provider}/{phase} 独审回执身份待核：{exc}') from exc
+    return verify_dispatch_receipt(receipt, phase, provider, binding, instruction, schema, **identity)
+
+
+def validate_attempt_output(attempt, phase, provider, model, version, schema, exit_code, *,
+                            challenge, check_files, expected_findings, validate, web_result=None):
+    required = tuple(attempt/name for name in check_files)
+    if web_result is None:
+        session, data = decode(provider, exit_code,
+                               (attempt/'stdout.txt').read_text(encoding='utf-8', errors='replace'),
+                               (attempt/'stderr.txt').read_text(encoding='utf-8', errors='replace'),
+                               required, expected_model=expected_cli_model(provider, model, version),
+                               phase=phase)
+    else:
+        session, data = web_result
+        if any(not path.is_file() for path in required):
+            raise Pending('网页生成需要的本机文件未落盘')
+    if not conforms(data, schema):
+        raise Pending('结果与本次契约不一致')
+    if challenge is not None and data['evidence_tail'] != challenge:
+        raise Pending('证据结束码不匹配，疑似传输截断')
+    if phase == 'r1' and 'checks' in schema['properties'] and not runner().complete_audit_record(data):
+        raise Pending('独审没有提交各出现一次的完整 22 项')
+    if expected_findings and sorted(item['finding_id'] for item in data['verdicts']) != sorted(expected_findings):
+        raise Pending('质证条目遗漏、重复或越界')
+    if schema == HEALTH and sorted(item['id'] for item in data['items']) != list(HEALTH_ITEMS):
+        raise Pending('体检没有提交各出现一次的完整 16 项')
+    if validate is not None:
+        validate(data)
+    return session, data
+
+
+def exit_proof(attempt):
+    meta = read_json(attempt/'exit_meta.json')
+    if (type(meta['exit_code']) is not int or not local_model_worker.finite_deadline(meta['finished_at'])
+            or any(digest(attempt/f'{stream}.txt') != meta[f'{stream}_sha256']
+                   for stream in ('stdout', 'stderr'))):
+        raise ValueError('WSL 退出证明与日志指纹不一致')
+    return meta['exit_code']
+
+
+def reuse_completed_attempt(root, phase, provider, instruction, schema, dispatch_record,
+                            receipt_options, validation):
+    version = receipt_options['protocol_version']
+    for attempt in sorted(root.iterdir()):
+        if not attempt.is_dir() or attempt.is_symlink() or not re.fullmatch(r'[0-9a-f]{16}', attempt.name):
             continue
-        failure = attempt/'failure.json'
-        dispatch_path = attempt/'dispatch.json'
         try:
-            if not failure.is_file() or read_json(failure).get('exit_code')!=0:
+            record = read_json(attempt/'dispatch.json')
+            require_protocol(record, version)
+            if (any(record.get(key) != value or key not in record for key, value in dispatch_record.items())
+                    or (attempt/'input.txt').read_bytes() != instruction.encode('utf-8')
+                    or (attempt/'wire.bin').read_bytes() != cli_wire(provider, instruction)
+                    or (attempt/'schema.json').read_bytes() !=
+                       (json.dumps(schema, indent=2, ensure_ascii=False) + '\n')
+                       .replace('\n', os.linesep).encode('utf-8')):
                 continue
-            record = read_json(dispatch_path)
-            wire = attempt/'wire.bin'
-            stdout,stderr = attempt/'stdout.txt',attempt/'stderr.txt'
-            if (record['request_sha256']!=signature or record['binding']!=binding
-                    or wire.read_bytes()!=cli_wire('codex',instruction)
-                    or (attempt/'input.txt').read_bytes()!=instruction.encode('utf-8')
-                    or read_json(attempt/'schema.json')!=schema):
+            failure, meta = attempt/'failure.json', attempt/'exit_meta.json'
+            old_review = (version == 1 and provider == 'codex' and phase.startswith('review-')
+                          and schema == PREFLIGHT_REVIEW and not meta.exists()
+                          and failure.is_file() and read_json(failure).get('exit_code') == 0)
+            if not old_review and (failure.exists() or exit_proof(attempt) != 0):
                 continue
-            session,data = decode('codex',0,stdout.read_text(encoding='utf-8'),stderr.read_text(encoding='utf-8'))
-            if not conforms(data,schema):
-                continue
-            if validate is not None:
-                validate(data)
-        except (OSError,ValueError,KeyError,TypeError,Pending):
+            session, data = validate_attempt_output(attempt, phase, provider, record['model'], version,
+                                                    schema, 0, **validation)
+        except RecoveryHold:
+            raise
+        except Retryable as exc:
+            if exc.retry_after is not None:
+                raise
             continue
-        answer = attempt/'answer.json'
-        save_json(answer,data)
-        path = root/'receipt.json'
-        save_json(path,dict(request_sha256=signature,provider='codex',model=record['model'],
-            effort=record['effort'],binding=binding,session_id=session,attempt=attempt.name,skills=record['skills'],
-            transport=TRANSPORT,cloud=None,wire_sha256=digest(wire),output_sha256=digest(stdout),
-            stderr_sha256=digest(stderr),schema_sha256=digest(attempt/'schema.json'),answer_sha256=digest(answer)),
-            durable=True)
-        accepted,_ = verify_dispatch_receipt(path,phase,'codex',binding,instruction,schema,signature=signature)
-        return accepted,path
+        except (OSError, ValueError, KeyError, TypeError, Pending):
+            continue
+        return attempt, record, session, data
     return None
 
 
+def commit_attempt(root, attempt, phase, provider, instruction, schema, record, session, data,
+                   receipt_options, *, cloud=None):
+    receipt = root/'receipt.json'
+    binding = record['binding']
+    answer = attempt/'answer.json'
+    staged_answer, staged_receipt = attempt/'.pending-answer.json', root/'.pending-receipt.json'
+    save_json(staged_answer, data, durable=True)
+    try:
+        save_json(staged_receipt, dict(record, provider=provider, session_id=session, attempt=attempt.name,
+                  transport=gemini_web.TRANSPORT if cloud is not None else TRANSPORT, cloud=cloud,
+                  wire_sha256=digest(attempt/'wire.bin'), output_sha256=digest(attempt/'stdout.txt'),
+                  stderr_sha256=digest(attempt/'stderr.txt'), schema_sha256=digest(attempt/'schema.json'),
+                  answer_sha256=digest(staged_answer),
+                  **({'cloud_sha256': digest(attempt/'cloud.json')} if cloud is not None else {})), durable=True)
+        accepted, _ = verify_dispatch_receipt(staged_receipt, phase, provider, binding, instruction, schema,
+                                             staged=True, **receipt_options)
+        staged_answer.replace(answer)
+        staged_receipt.replace(receipt)
+        return accepted, receipt
+    finally:
+        staged_answer.unlink(missing_ok=True)
+        staged_receipt.unlink(missing_ok=True)
+
+
 def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='high',
-             skills=(), allow_write=False, deadline=900, check_files=(), expected_findings=(), validate=None):
+             skills=(), allow_write=False, deadline=None, check_files=(), expected_findings=(), validate=None):
+    challenge = None
+    if phase == 'r1':
+        instruction, schema, challenge = r1_contract(provider, instruction, schema, binding)
+        if provider == 'gemini' and len(instruction.encode('utf-8')) > 160_000:
+            raise Pending('证据超过实测的无截断传输预算，需使用清单化分段或试点轻量投影')
+    draining = os.environ.get('QUANT_PILOT_NO_NEW_WEB_DISPATCH') == '1'
+    job = dispatch_job(parent)
+    if draining and not historical_run(job) and not (job/'run-model-policy.json').is_file():
+        if configured_policy()['provider'] == 'web' and provider == 'gemini':
+            raise Pending('本次仅观察原网页任务，禁止新派发')
+    policy = run_model_policy(job, freeze=True, parent=parent)
+    version = policy['protocol_version']
+    model, effort = phase_settings(parent, phase, provider, instruction, schema, binding, skills, effort, policy)
+    is_web = provider == 'gemini' and model == gemini_web.MODEL
+    draining = draining and is_web
+    if deadline is None:
+        deadline = 3600 if provider == 'codex' and effort == 'max' else 900
     if provider == 'codex' and effort == 'max':
         configured = os.environ.get('QUANT_PILOT_AUDIT_TIMEOUT_SECONDS')
         if configured is not None:
             if not configured.isascii() or not configured.isdecimal() or not 60 <= int(configured) <= 3600:
                 raise Pending('Codex Max 超时配置应为 60–3600 秒')
             deadline = int(configured)
-    challenge = None
-    if phase == 'r1':
-        instruction, schema, challenge = r1_contract(provider,instruction,schema,binding)
-        if provider == 'gemini' and len(instruction.encode('utf-8'))>160_000:
-            raise Pending('证据超过实测的无截断传输预算，需使用清单化分段或试点轻量投影')
-    model = gemini_model() if provider == 'gemini' else CODEX
-    is_web = provider == 'gemini' and model == gemini_web.MODEL
-    transport = gemini_web.TRANSPORT if is_web else TRANSPORT
-    if is_web:
-        effort = None
-    recorded_effort = 'medium' if model==HYDROGEN_MEDIUM else effort
-    sig_fields = [transport, phase, provider, model, effort, instruction, schema, binding, list(skills)]
-    stage_file, identity = stage_location(parent,phase,provider)
-    draining = is_web and os.environ.get('QUANT_PILOT_NO_NEW_WEB_DISPATCH')=='1'
+    fields = request_fields(phase, provider, model, effort, instruction, schema, binding, skills, version)
+    stage_file, identity = stage_location(parent, phase, provider)
+    legacy_index = parent/f'.{phase}-gemini-current.json'
+    if provider == 'gemini' and stage_file is None and legacy_index.is_file():
+        stage_file, identity = legacy_index, read_json(legacy_index)['identity']
     if stage_file and not draining:
-        parent.mkdir(parents=True,exist_ok=True)
-    stage_lock = lease(stage_file.with_suffix('.lock')) if stage_file else nullcontext()
+        parent.mkdir(parents=True, exist_ok=True)
     try:
-        with stage_lock:
+        with lease(stage_file.with_suffix('.lock')) if stage_file else nullcontext():
             if stage_file:
-                signature,route = stage_request(parent,phase,sig_fields,is_web,stage_file,identity,draining=draining)
+                signature, route = stage_request(parent, phase, fields, is_web, stage_file, identity, draining=draining)
             else:
-                route = gemini_web.route(parent,phase) if is_web else None
-                signature = token([*sig_fields,route] if is_web else sig_fields)
+                route = gemini_web.route(parent, phase) if is_web else None
+                signature = token([*fields, route] if is_web else fields)
     except (gemini_web.WebPending, KeyError, OSError, ValueError, sqlite3.Error) as exc:
-        if isinstance(exc,gemini_web.WebUncertain):
+        if isinstance(exc, gemini_web.WebUncertain):
             raise RecoveryHold(str(exc)) from exc
         raise Pending(f'模型阶段身份或网页通道未就绪：{exc}') from exc
-    retired = is_web and route in gemini_web.retired_routes(parent,phase)
-    root = parent / f'{phase}-{provider}-{signature[:20]}'
-    attempt = root / signature[:16]
-    if draining and not (root/'receipt.json').is_file() and not (
+
+    root = parent/f'{phase}-{provider}-{signature[:20]}'
+    receipt = root/'receipt.json'
+    attempt = root/signature[:16]
+    retired = is_web and route in gemini_web.retired_routes(parent, phase)
+    if draining and not receipt.is_file() and not (
             (attempt/'cloud.json').is_file() and any((attempt/name).is_file() for name in
-            ('browser-click-intent.json','browser-start.json','gmail-attempt.json','gmail.json'))):
+            ('browser-click-intent.json', 'browser-start.json', 'gmail-attempt.json', 'gmail.json'))):
         raise Pending('本次仅观察原网页任务，禁止新派发')
+
     root.mkdir(parents=True, exist_ok=True)
-    with lease(root / 'dispatch.lock'):
-        receipt_path = root / 'receipt.json'
-        if receipt_path.is_file():
-            result,_ = verify_dispatch_receipt(receipt_path,phase,provider,binding,instruction,schema,signature=signature)
-            if is_web and len(route)==3 and not retired:
-                gemini_web.track_request(route[2], signature, finished=True)
-            return result, receipt_path
-        if retired:
-            raise RecoveryHold('已释放网页工位的请求不可重复派发')
-        if provider=='codex' and phase.startswith('review-') and schema==PREFLIGHT_REVIEW:
-            recovered = reuse_completed_grounded_review(root,phase,instruction,schema,binding,signature,validate)
-            if recovered is not None:
-                return recovered
-        attempt = root / (signature[:16] if is_web else uuid.uuid4().hex[:16])
+    lock = root/'dispatch.lock'
+    validation = dict(challenge=challenge, check_files=check_files,
+                      expected_findings=expected_findings, validate=validate)
+    wire = cli_wire(provider, instruction)
+    recorded_effort = 'medium' if version == 1 and model == HYDROGEN_MEDIUM else effort
+    receipt_options = dict(signature=signature, protocol_version=version, policy=policy,
+                           expected_model=model, expected_effort=recorded_effort)
+    record = dict(request_sha256=signature, model=model, effort=recorded_effort, binding=binding)
+    if version == 2:
+        record['protocol_version'] = 2
+
+    def accepted():
+        data, _ = verify_dispatch_receipt(receipt, phase, provider, binding, instruction, schema,
+                                          **receipt_options)
+        if is_web and len(route) == 3 and not retired:
+            gemini_web.track_request(route[2], signature, finished=True)
+        return data, receipt
+
+    def prepare(attempt):
         attempt.mkdir(exist_ok=is_web)
         if allow_write and not is_web:
-            (attempt / 'design' / 'demo').mkdir(parents=True)
+            (attempt/'design'/'demo').mkdir(parents=True)
         skill_files = skill_view(attempt, skills)
-        save_json(attempt / 'schema.json', schema)
-        (attempt / 'input.txt').write_bytes(instruction.encode('utf-8'))
-        save_json(attempt / 'dispatch.json', dict(
-            request_sha256=signature, model=model, effort=recorded_effort, binding=binding, skills=skill_files))
-        wire = cli_wire(provider,instruction)
-        out_path, errors_path = attempt/'stdout.txt', attempt/'stderr.txt'
-        cloud = None
-        if is_web:
+        save_json(attempt/'schema.json', schema)
+        (attempt/'input.txt').write_bytes(instruction.encode('utf-8'))
+        saved = dict(record, skills=skill_files)
+        save_json(attempt/'dispatch.json', saved)
+        return saved
+
+    if is_web:
+        with lease(lock):
+            if receipt.is_file():
+                return accepted()
+            if retired:
+                raise RecoveryHold('已释放网页工位的请求不可重复派发')
+            saved = prepare(attempt)
             try:
-                arguments = dict(defer_browser=route[1]==gemini_web.BROWSER_FRESH
-                                 and os.environ.get('QUANT_PILOT_DEFER_BROWSER')=='1')
+                arguments = dict(defer_browser=route[1] == gemini_web.BROWSER_FRESH
+                                 and os.environ.get('QUANT_PILOT_DEFER_BROWSER') == '1')
                 if stage_file:
-                    arguments.update(freeze_input=True,require_input=True)
+                    arguments.update(freeze_input=True, require_input=True)
                 session, data, cloud = gemini_web.execute(attempt, phase, schema, signature, instruction,
                                                          max(1200, deadline), route, **arguments)
             except gemini_web.BrowserWaiting as exc:
@@ -585,59 +915,61 @@ def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='h
                 raise Retryable(phase, f'网页 Task/{phase}：{exc}') from exc
             except (gemini_web.WebPending, OSError, ValueError, KeyError) as exc:
                 raise Pending(f'网页 Task/{phase}：{exc}，见 {attempt}') from exc
-            errors_path.touch(exist_ok=True)
-            exit_code = None
-        else:
-            (attempt/'wire.bin').write_bytes(wire)
+            (attempt/'stderr.txt').touch(exist_ok=True)
             try:
-                with out_path.open('wb') as output, errors_path.open('wb') as errors:
-                    proc = subprocess.run(native_command(provider, effort, attempt, deadline, allow_write),
-                                          input=wire, stdout=output, stderr=errors,
-                                          timeout=deadline+35, creationflags=subprocess.CREATE_NO_WINDOW)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise Retryable(phase, f'{provider}/{phase} 启动失败或超时') from exc
-            exit_code = proc.returncode
-        try:
-            if not is_web:
-                session, data = decode(provider, exit_code,
-                                       out_path.read_text(encoding='utf-8',errors='replace'),
-                                       errors_path.read_text(encoding='utf-8',errors='replace'),
-                                       tuple(attempt / name for name in check_files),
-                                       expected_model=model if model==HYDROGEN_MEDIUM else None)
-            elif any(not (attempt / name).is_file() for name in check_files):
-                raise Pending('网页生成需要的本机文件未落盘')
-            if not conforms(data, schema):
-                raise Pending('结果与本次契约不一致')
-            if challenge is not None and data['evidence_tail'] != challenge:
-                raise Pending('证据结束码不匹配，疑似传输截断')
-            if phase == 'r1' and 'checks' in schema['properties'] and not runner().complete_audit_record(data):
-                raise Pending('独审没有提交各出现一次的完整 22 项')
-            if expected_findings and sorted(item['finding_id'] for item in data['verdicts']) != sorted(expected_findings):
-                raise Pending('质证条目遗漏、重复或越界')
-            if schema == HEALTH and sorted(item['id'] for item in data['items']) != list(HEALTH_ITEMS):
-                raise Pending('体检没有提交各出现一次的完整 16 项')
-            if validate is not None:
-                validate(data)
-        except Pending as exc:
-            save_json(attempt / 'failure.json', dict(reason=str(exc), exit_code=exit_code))
-            if is_web:
+                validate_attempt_output(attempt, phase, provider, model, version, schema, None,
+                                        web_result=(session, data), **validation)
+            except (RecoveryHold, Retryable):
+                raise
+            except Pending as exc:
+                save_json(attempt/'failure.json', dict(reason=str(exc), exit_code=None))
                 if (route[1] == gemini_web.BROWSER_FRESH
                         and gemini_web.browser_output_pending(attempt, max(1200, deadline))):
                     raise BrowserWait(f'{provider}/{phase}：{exc}，等待原网页文档更正') from exc
-                raise Pending(f'{provider}/{phase}：{exc}，见 {attempt}') from exc
-            raise Retryable(phase, f'{provider}/{phase}：{exc}，见 {attempt}') from exc
-        save_json(attempt / 'answer.json', data)
-        save_json(receipt_path, dict(request_sha256=signature, provider=provider, model=model, effort=recorded_effort,
-                                    binding=binding, session_id=session, attempt=attempt.name, skills=skill_files,
-                                    transport=transport, cloud=cloud, wire_sha256=digest(attempt/'wire.bin'),
-                                    output_sha256=digest(out_path),stderr_sha256=digest(errors_path),
-                                    schema_sha256=digest(attempt/'schema.json'),
-                                    answer_sha256=digest(attempt/'answer.json'),
-                                    **({'cloud_sha256':digest(attempt/'cloud.json')} if is_web else {})),durable=True)
-        accepted,_ = verify_dispatch_receipt(receipt_path,phase,provider,binding,instruction,schema,signature=signature)
-        if is_web and len(route)==3:
-            gemini_web.track_request(route[2], signature, finished=True)
-        return accepted, receipt_path
+                raise
+            result = commit_attempt(root, attempt, phase, provider, instruction, schema, saved,
+                                    session, data, receipt_options, cloud=cloud)
+            if len(route) == 3:
+                gemini_web.track_request(route[2], signature, finished=True)
+            return result
+
+    if receipt.is_file():
+        return accepted()
+    with local_worker(parent, phase, provider, deadline) as execute:
+        if receipt.is_file():
+            return accepted()
+        recovered = reuse_completed_attempt(root, phase, provider, instruction, schema, record,
+                                            receipt_options, validation)
+        if recovered is None:
+            attempt = root/uuid.uuid4().hex[:16]
+            saved = prepare(attempt)
+            (attempt/'wire.bin').write_bytes(wire)
+            command = native_command(provider, effort if version == 2 or provider == 'codex' else None,
+                                     attempt, deadline, allow_write, model=model)
+            exit_code = None
+            try:
+                exit_code = execute(attempt, command)
+                if exit_proof(attempt) != exit_code:
+                    raise Retryable(phase, 'WSL 退出码与退出证明不一致')
+                session, data = validate_attempt_output(attempt, phase, provider, model, version, schema,
+                                                        exit_code, **validation)
+            except (RecoveryHold, runner().CandidateBusy):
+                raise
+            except Retryable as exc:
+                # A transport error can occur after Linux has finished. Leave such output recoverable.
+                if exit_code is not None:
+                    save_json(attempt/'failure.json', dict(reason=str(exc), exit_code=exit_code))
+                raise
+            except (Pending, OSError, ValueError, KeyError, TypeError) as exc:
+                save_json(attempt/'failure.json', dict(reason=str(exc), exit_code=exit_code))
+                raise Retryable(phase, f'{provider}/{phase}：{exc}，见 {attempt}') from exc
+        else:
+            attempt, saved, session, data = recovered
+        with lease(lock):
+            if receipt.is_file():
+                return accepted()
+            return commit_attempt(root, attempt, phase, provider, instruction, schema, saved,
+                                  session, data, receipt_options)
 
 
 RULE = obj(kind={'type': 'string', 'enum': ['paper', 'assumption', 'mixed']}, rule=STRING, basis=STRING)
@@ -794,7 +1126,8 @@ def prepare_design(job, context, *, call=dispatch, preflight=None):
             if origin['answer_sha256'] != approved['design_sha256']:
                 raise Pending('历史方案稿与批准稿指纹不一致')
             route_provider = 'web' if origin.get('transport') == gemini_web.TRANSPORT else 'local'
-        if approved['source_sha256'] == source and route_provider == gemini_provider():
+        policy = run_model_policy(job, freeze=True) if call is dispatch else configured_policy()
+        if approved['source_sha256'] == source and route_provider == policy['provider']:
             design = read_expected(work / 'design_spec.json', approved['design_sha256'])
             review = read_expected(work / approved['review_receipt'], approved['review_sha256'])
             if review.get('binding') == [source, token(design)]:
@@ -923,7 +1256,8 @@ def prepare_design(job, context, *, call=dispatch, preflight=None):
                             review_sha256=digest(receipt), review_receipt=receipt.relative_to(work).as_posix(),
                             resolution_sha256=digest(resolution_path),
                             revisions=revision, design_receipt=draft.relative_to(work).as_posix(),
-                            gemini_provider=gemini_provider())
+                            gemini_provider=(run_model_policy(job, freeze=True)['provider']
+                                             if call is dispatch else gemini_provider()))
             save_json(work / 'approved.json', approved)
             checks = [item for item in advisories if item['basis'] == 'implementation_check']
             return design, approved['design_sha256'], checks
@@ -941,9 +1275,9 @@ def match_protocol(job, design):
         raise Pending('已冻结协议与批准的 Gemini 规格不一致，禁止施工')
 
 def pair(parent, phase, prompt, schema, binding, *, skills=(), call=dispatch, validate=None):
+    if call is dispatch:
+        run_model_policy(dispatch_job(parent), freeze=True, parent=parent)
     results, failures = {}, {}
-    browser_wait = None
-    retry = False
     wait_file = parent/f'{phase}-waiting-browser.json'
     identity = token(binding)
     options = {'validate': validate} if validate else {}
@@ -958,24 +1292,31 @@ def pair(parent, phase, prompt, schema, binding, *, skills=(), call=dispatch, va
         for who, task in tasks.items():
             try:
                 results[who] = task.result()
-            except BrowserWait as exc:
-                browser_wait = exc
-            except RecoveryHold:
-                raise
-            except Pending as exc:
-                retry |= isinstance(exc, Retryable)
-                failures[who] = str(exc)
+            except (runner().CandidateBusy, BrowserWait, Pending) as exc:
+                failures[who] = exc
     if failures:
-        save_json(parent / f'{phase}_pending.json', failures)
-        reason = '独立回执未齐备：' + json.dumps(failures, ensure_ascii=False)
-        if browser_wait is not None:
-            save_json(wait_file, {'binding': identity})
-            raise BrowserWait(f'{browser_wait}；{reason}')
-        if retry:
-            raise Retryable(phase, reason)
+        details = {who: str(exc) for who, exc in failures.items()}
+        save_json(parent / f'{phase}_pending.json', details)
+        reason = '独立回执未齐备：' + json.dumps(details, ensure_ascii=False)
+        errors = tuple(failures.values())
+        for exc in errors:
+            if isinstance(exc, RecoveryHold):
+                raise exc
+        busy = [exc for exc in errors if isinstance(exc, runner().CandidateBusy)]
+        if busy:
+            latest = max((exc.deadline for exc in busy if local_model_worker.finite_deadline(exc.deadline)),
+                         default=None)
+            raise runner().CandidateBusy(reason, deadline=latest)
+        for exc in errors:
+            if isinstance(exc, BrowserWait):
+                if len(errors) > 1:
+                    save_json(wait_file, {'binding': identity})
+                raise exc
+        retries = [exc for exc in errors if isinstance(exc, Retryable)]
+        if retries:
+            delay = max((exc.retry_after for exc in retries if exc.retry_after is not None), default=None)
+            raise Retryable(phase, reason, retry_after=delay)
         raise Pending(reason)
-    if browser_wait is not None:
-        raise browser_wait
     (parent / f'{phase}_pending.json').unlink(missing_ok=True)
     return results
 
@@ -1104,10 +1445,8 @@ def verify_facts(job, ledger, score, output, facts):
     sessions = []
     for who in ('codex','gemini'):
         proof = facts['r1'][who]
-        receipt = r.inside(output,proof['file'])
-        read_expected(receipt,proof['sha256'])
         instruction,schema,challenge = r1_contract(who,packet,r.AUDIT_SCHEMA,binding)
-        answer,session = verify_dispatch_receipt(receipt,'r1',who,binding,instruction,schema)
+        answer,session = verify_audit_receipt(job, output, proof, 'r1', who, instruction, schema, binding)
         if answer.get('evidence_tail')!=challenge or not r.complete_audit_record(answer):
             raise RecoveryHold('原始独审缺该轮完整 22 项或证据结束码')
         reports[who] = answer
@@ -1120,10 +1459,9 @@ def verify_facts(job, ledger, score, output, facts):
     cross = {}
     for who in ('gemini','codex') if conflicts else ():
         proof = facts['r2'][who]
-        receipt = r.inside(output,proof['file'])
-        read_expected(receipt,proof['sha256'])
         instruction = r2_instruction(packet,conflicts,cross.get('gemini'))
-        cross[who],_ = verify_dispatch_receipt(receipt,'r2',who,[binding,token(conflicts)],instruction,CROSS)
+        cross_binding = [binding, token(conflicts)]
+        cross[who],_ = verify_audit_receipt(job, output, proof, 'r2', who, instruction, CROSS, cross_binding)
     computed = adjudicate(reports, {who: r.simulation_from_evidence(job,ledger,score,output,answer,artifacts)
                                     for who, answer in reports.items()}, conflicts, cross, artifacts)
     # Decisions returned in memory and reloaded from JSON must verify identically.

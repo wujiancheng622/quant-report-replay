@@ -16,6 +16,7 @@ import formal_publication as publication
 import gemini_web as web
 import runner
 from v1_handoff import digest, read_json, save_json
+from test_dual_pilot import fake_worker
 
 
 def create_job(base, row):
@@ -173,7 +174,7 @@ def test_armed_phase_never_implicit_redispatches(cloud_fixture,monkeypatch):
         fixture.start(contract=pilot.obj(other=pilot.STRING))
     with monkeypatch.context() as changed:
         changed.setenv('QUANT_PILOT_GEMINI_PROVIDER','local')
-        with pytest.raises(pilot.RecoveryHold):
+        with pytest.raises(pilot.BrowserWait):
             fixture.start()
     monkeypatch.setenv('QUANT_PILOT_NO_NEW_WEB_DISPATCH','1')
     with pytest.raises(pilot.BrowserWait):
@@ -288,15 +289,15 @@ def test_oversized_required_page_holds_before_any_model_call(audit_fixture,monke
     assert not (f.output/'facts.json').exists()
 
 
-def test_r2_loss_blocks_reverification_and_recovers_exact_bytes(audit_fixture,monkeypatch):
+@pytest.mark.parametrize('legacy', (False, True))
+def test_r2_loss_blocks_reverification_and_recovers_exact_bytes(audit_fixture,monkeypatch,legacy):
     f = audit_fixture
     monkeypatch.setenv('QUANT_PILOT_GEMINI_PROVIDER','local')
-    monkeypatch.setattr(pilot,'native_command',lambda who,effort,work,*args:[who,work])
+    if legacy:
+        save_json(f.job/'previous_dispatch.json', {})
     ref = dict(file='protocol.json',location='field:rule_contract')
     called = []
-    def respond(command,*,input,stdout,**kwargs):
-        who, work = command
-        phase = work.parent.name.split('-')[0]
+    def respond(who, phase, work, wire, stdout, stderr):
         called.append((who,phase))
         if phase=='r1':
             binding = read_json(work/'dispatch.json')['binding']
@@ -319,12 +320,14 @@ def test_r2_loss_blocks_reverification_and_recovers_exact_bytes(audit_fixture,mo
         if who=='gemini':
             events = [dict(event='result',result=dict(status='SUCCESS',conversation_id=session,
                                                      structured_output=value))]
+            if not legacy:
+                events.insert(0, dict(event='init', init=dict(model=pilot.NEON)))
         else:
             events = [dict(type='thread.started',thread_id=session),dict(type='item.completed',
                       item=dict(type='agent_message',text=json.dumps(value))),dict(type='turn.completed')]
         stdout.write(''.join(json.dumps(event)+'\n' for event in events).encode())
-        return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(pilot.subprocess,'run',respond)
+        return 0
+    fake_worker(monkeypatch, respond)
     simulate = runner.simulation_from_evidence
     def with_note(*args):
         result = simulate(*args)
@@ -345,6 +348,24 @@ def test_r2_loss_blocks_reverification_and_recovers_exact_bytes(audit_fixture,mo
         pilot.verify_facts(f.job,f.ledger,f.score,f.output,facts)
     stdout.write_bytes(original)
     assert pilot.verify_facts(f.job,f.ledger,f.score,f.output,facts)['status']=='passed' and len(called)==4
+    if not legacy:
+        for phase in ('r1', 'r2'):
+            proof = facts[phase]['gemini']
+            receipt = f.output/proof['file']
+            record = read_json(receipt)
+            dispatch = receipt.parent/record['attempt']/'dispatch.json'
+            issued = read_json(dispatch)
+            for edited, edited_dispatch in ((record, dict(issued, protocol_version=1)),
+                                             ({k:v for k,v in record.items() if k != 'protocol_version'},
+                                              {k:v for k,v in issued.items() if k != 'protocol_version'})):
+                save_json(receipt, edited)
+                save_json(dispatch, edited_dispatch)
+                proof['sha256'] = digest(receipt)
+                with pytest.raises(pilot.RecoveryHold, match='协议版本'):
+                    pilot.verify_facts(f.job,f.ledger,f.score,f.output,facts)
+            save_json(receipt, record)
+            save_json(dispatch, issued)
+            proof['sha256'] = digest(receipt)
 
 
 def test_automatic_wait_stops_without_releasing_original_request(tmp_path,monkeypatch):

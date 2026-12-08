@@ -725,6 +725,10 @@ class BackendUnavailable(ModelError):
 class CandidateBusy(ModelError):
     """The previous controller's WSL turn or replay still owns this candidate."""
 
+    def __init__(self, message, *, deadline=None):
+        super().__init__(message)
+        self.deadline = deadline
+
 
 class ResearchRecoveryHold(RuntimeError):
     """A durable runner stopped waiting but retained the original request."""
@@ -874,6 +878,8 @@ def staged_response(job, phase, instruction, command, model, effort, schema, pro
                     errors += appended_log_tail(stderr,receipt['stderr_offset'])
             if not (job/'evidence.md').is_file() and 'blocked by policy' in (output+errors).lower():
                 raise ExecutionPolicyBlocked('WSL 研究会话的文件命令被执行策略拒绝，原文保留待继续')
+            if DUAL_PILOT:
+                dual_pilot.check_cli_diagnostics('codex',phase,dual_pilot.split_jsonl(output),errors)
             raise model_failure(phase,model,result.returncode,output,errors,True)
         answer = research_turn.cached(job,phase,token)
         MODEL_SERVICE_LAST_OK = time.monotonic()
@@ -883,6 +889,23 @@ def staged_response(job, phase, instruction, command, model, effort, schema, pro
         raise ModelError(f'{phase} 缺少与本次派发匹配的结构化结果')
     save_json(job/f'{phase}_decision.json',answer)
     return answer
+
+
+def staged_model_settings(job, phase, stage):
+    policy = dual_pilot.run_model_policy(job, freeze=True)
+    effort = policy['codex_impl_effort' if stage in ('implement','repair') else 'codex_review_effort']
+    model = policy['codex_model']
+    if policy['protocol_version'] == 1:
+        dispatch = research_turn.paths(job,phase)[3]
+        if dispatch.is_file():
+            try:
+                previous = read_json(dispatch)
+                model, effort = previous.get('model',model), previous.get('effort',effort)
+                if not isinstance(model,str) or not model or not isinstance(effort,str) or not effort:
+                    raise ValueError('旧派发模型或 effort 无效')
+            except (OSError,ValueError,TypeError,AttributeError) as exc:
+                raise dual_pilot.RecoveryHold(f'原研究派发配置待核：{exc}') from exc
+    return model, effort
 
 
 def model_run(job, phase, instruction, model, audit=False, source_only=False, *, stage=None, proof=None):
@@ -947,15 +970,21 @@ def model_run(job, phase, instruction, model, audit=False, source_only=False, *,
                 tools=shlex.join([WSL_PYTHON,'-B',wsl_path(HERE/'research_tools.py')]),
                 probe=shlex.join([WSL_PYTHON,'-B',wsl_path(HERE/'tushare_probe.py')]))
         effort = AUDIT_EFFORT if audit else IMPLEMENTATION_EFFORT if stage in ('implement','repair') else RESEARCH_EFFORT
+        if DUAL_PILOT and stage is not None:
+            model, effort = staged_model_settings(job,phase,stage)
         command += ['exec','--skip-git-repo-check',
-                   '--disable','memories','--disable','apps','-c','approval_policy="never"',
-                   '--sandbox','read-only' if audit or source_only else 'workspace-write',
+                   '--disable','memories','--disable','apps',
                    '-m',model,'-c',f'model_reasoning_effort="{effort}"','--json',
                    '--output-schema',path_arg(schema),'-o',path_arg(final),'-C',path_arg(surface)]
+        if DUAL_PILOT and stage is not None and research:
+            command += ['--dangerously-bypass-approvals-and-sandbox']
+        else:
+            command += ['-c','approval_policy="never"',
+                        '--sandbox','read-only' if audit or source_only else 'workspace-write']
         if audit or source_only:
             command += ['--ephemeral','--ignore-user-config','--disable','shell_tool','--disable','plugins',
                         '--disable','remote_plugin','-c','mcp_servers={}','-c','web_search="disabled"']
-        else:
+        elif not (DUAL_PILOT and stage is not None):
             command += ['-c','sandbox_workspace_write.network_access=true','-c','web_search="live"']
         if audit:
             command += ['-c',f'model_context_window={AUDIT_CONTEXT_WINDOW}']
@@ -1530,9 +1559,7 @@ def relay(record, result, protocol, job, verdict='初审通过'):
             raise
         except (dual_pilot.BrowserWait, dual_pilot.Retryable) as exc:
             save_json(output/'notification_pending.json', dict(reason=str(exc)))
-            if isinstance(exc, dual_pilot.BrowserWait):
-                raise
-            raise dual_pilot.Retryable('summary', str(exc)) from exc
+            raise
         except dual_pilot.Pending as exc:
             save_json(output/'notification_pending.json', dict(reason=str(exc)))
             if facts['status'] == 'passed' and not health.is_file():
@@ -2164,7 +2191,8 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
                                           and (job/f'{name}_decision.json').is_file()):
         name = f'{phase}_implementation'
     advance = feedback if name!='research_implementation' else ''
-    update(db,row['sha'],status='replay',detail=f'已冻结，同一会话用 {IMPLEMENTATION_EFFORT} 实现及核对小样本',candidate=source_id)
+    effort = staged_model_settings(job,name,'implement')[1] if DUAL_PILOT else IMPLEMENTATION_EFFORT
+    update(db,row['sha'],status='replay',detail=f'已冻结，同一会话用 {effort} 实现及核对小样本',candidate=source_id)
     summarize(db)
     emit(f'replay {row["title"]} 冻结方案已交给同会话实现')
     reuse = ('\n本试点可直接使用 reproduction_reference.json 列明的已核市场输入与独立小样本。'
@@ -2790,7 +2818,7 @@ def run_independent_audit(job, submission, ledger, v1, audit_dir):
                 raise
             except (dual_pilot.Pending, dual_pilot.BrowserWait, subprocess.SubprocessError) as exc:
                 save_json(output/'health_pending.json', dict(reason=str(exc)))
-                if isinstance(exc, dual_pilot.BrowserWait):
+                if isinstance(exc, (dual_pilot.BrowserWait, dual_pilot.Retryable)):
                     raise
                 raise dual_pilot.Retryable('health', str(exc)) from exc
             (output/'health_pending.json').unlink(missing_ok=True)
@@ -2984,7 +3012,7 @@ def retry_model_handoff(db, row, exc):
     # A summary has a separate time window and a deterministic fallback.
     if attempts <= 3 or exc.phase == 'summary':
         update(db,row['sha'],status='model_wait',detail=safe_text(exc),
-               retry_after=time.time()+min(60*attempts,300))
+               retry_after=time.time()+max(min(60*attempts,300),exc.retry_after or 0))
         return
     status = ('postprocess_hold' if exc.phase == 'health' else
               'audit_uncertain' if exc.phase in ('r1','r2') else 'handoff_pending')
@@ -2999,7 +3027,7 @@ def hold_recovery(db, row, reason):
     update(db,row['sha'],status='recovery_hold',detail=safe_text(reason),retry_after=0)
 
 
-def bounded_wait(db, row, reason, status, delay, *, now=None):
+def bounded_wait(db, row, reason, status, delay, *, now=None, busy_deadline=None):
     if not DUAL_PILOT:
         update(db,row['sha'],status=status,detail=safe_text(reason),retry_after=time.time()+delay)
         return
@@ -3023,6 +3051,8 @@ def bounded_wait(db, row, reason, status, delay, *, now=None):
     if 'deadline' not in state or advanced:
         state = dict(first_wait=now,deadline=now+HANDOFF_WAIT_SECONDS,
                      progress={**old_progress,**progress})
+    if type(busy_deadline) in (int,float) and math.isfinite(busy_deadline):
+        state['deadline'] = max(state['deadline'],busy_deadline+120)
     if now>=state['deadline']:
         hold_recovery(db,row,f'自动等待达到阶段总期限，保留同一任务：{safe_text(reason)}')
         return
@@ -3050,7 +3080,7 @@ def process_candidate(row, source_only):
             return 'backend_wait'
         except CandidateBusy as exc:
             current = db.execute('SELECT * FROM queue WHERE sha=?',(row['sha'],)).fetchone()
-            bounded_wait(db,current,exc,'fault',30)
+            bounded_wait(db,current,exc,'fault',30,busy_deadline=exc.deadline)
             summarize(db)
             emit(f'候选前次运行仍在收尾 {row["title"]} {safe_text(exc)}')
         except SourceUnavailable as exc:

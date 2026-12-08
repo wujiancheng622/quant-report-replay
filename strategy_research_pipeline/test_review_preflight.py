@@ -76,6 +76,7 @@ def test_preflight_preserves_old_receipts_and_rejects_changed_input(tmp_path):
         p.prepare(job,cal,date(2020,2,1))
 
 def test_completed_grounded_review_is_rechecked_without_respawn(tmp_path,monkeypatch):
+    from contextlib import nullcontext
     import json
     d = dual_pilot
     phase, instruction, binding = 'review-1','fixed evidence',['source','design']
@@ -98,6 +99,7 @@ def test_completed_grounded_review_is_rechecked_without_respawn(tmp_path,monkeyp
     (attempt/'stdout.txt').write_text('\n'.join(map(json.dumps,events)),encoding='utf-8')
     (attempt/'stderr.txt').touch()
     monkeypatch.setattr(d,'native_command',lambda *a:pytest.fail('existing terminal output was not checked'))
+    monkeypatch.setattr(d,'local_worker',lambda *a:nullcontext())
     got,receipt=d.dispatch(tmp_path,phase,'codex',instruction,schema,binding,
                            validate=lambda value:d.resolve_review(value,[],grounded=True))
     assert got==reply and receipt==root/'receipt.json' and (attempt/'failure.json').exists()

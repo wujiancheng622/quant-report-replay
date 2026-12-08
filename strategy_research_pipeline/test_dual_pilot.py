@@ -1,5 +1,6 @@
 """Fault injection for the pilot. No billable model calls or production files."""
 from copy import deepcopy
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import subprocess
@@ -16,6 +17,21 @@ import runner
 def response(status='SUCCESS'):
     return json.dumps({'event':'result', 'result':{'conversation_id':'unique',
                        'structured_output':{'answer':'ready'}, 'status':status}})
+
+
+def fake_worker(monkeypatch, respond):
+    @contextmanager
+    def worker(parent, phase, provider, deadline):
+        def execute(work, command):
+            wire = (work/'wire.bin').read_bytes()
+            with (work/'stdout.txt').open('wb') as stdout, (work/'stderr.txt').open('wb') as stderr:
+                code = respond(provider, phase, work, wire, stdout, stderr)
+            pilot.save_json(work/'exit_meta.json', dict(
+                exit_code=code, finished_at=1, stdout_sha256=pilot.digest(work/'stdout.txt'),
+                stderr_sha256=pilot.digest(work/'stderr.txt')))
+            return code
+        yield execute
+    monkeypatch.setattr(pilot, 'local_worker', worker)
 
 
 def test_evidence_digest_stable_across_text_boundaries(tmp_path):
@@ -94,15 +110,15 @@ def test_terminal_and_required_product(tmp_path):
 def test_terminal_with_truncated_evidence_is_rejected(tmp_path, monkeypatch, received_tail):
     monkeypatch.setenv('QUANT_PILOT_GEMINI_PROVIDER','local')
     binding = {'evidence_sha256':'synthetic'}
-    def simulate(command, *, input, stdout, stderr, **kwargs):
-        assert b'evidence_tail' in input
+    def simulate(who, phase, work, wire, stdout, stderr):
+        assert b'evidence_tail' in wire
         marker = pilot.token(['evidence-tail',binding])[:20] if received_tail else 'not received'
         payload = dict(conversation_id='fixture',status='SUCCESS',
                        structured_output=dict(answer='READY',evidence_tail=marker))
-        stdout.write(json.dumps(dict(event='result',result=payload)).encode())
-        return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(pilot,'native_command',lambda *args: ['fixture'])
-    monkeypatch.setattr(pilot.subprocess,'run',simulate)
+        events = [dict(event='init', init=dict(model=pilot.NEON)), dict(event='result', result=payload)]
+        stdout.write('\n'.join(map(json.dumps, events)).encode())
+        return 0
+    fake_worker(monkeypatch, simulate)
     if received_tail:
         value, receipt = pilot.dispatch(tmp_path,'r1','gemini','fixture',pilot.obj(answer=pilot.STRING),binding)
         assert value['evidence_tail'] == pilot.token(['evidence-tail',binding])[:20]
@@ -153,7 +169,7 @@ def test_review_derives_blocker_category_from_basis_and_preserves_raw_label():
 
 def test_review_resume_refuses_new_web_dispatch(tmp_path,monkeypatch):
     monkeypatch.setenv('QUANT_PILOT_NO_NEW_WEB_DISPATCH','1')
-    monkeypatch.setattr(pilot,'gemini_model',lambda:pilot.gemini_web.MODEL)
+    monkeypatch.setenv('QUANT_PILOT_GEMINI_PROVIDER','web')
     monkeypatch.setattr(pilot.gemini_web,'route',lambda *a:('lane',pilot.gemini_web.BROWSER_FRESH,'lease'))
     with pytest.raises(pilot.Pending,match='禁止新派发'):
         pilot.dispatch(tmp_path,'design-2','gemini','unknown draft',pilot.DESIGN,[])
