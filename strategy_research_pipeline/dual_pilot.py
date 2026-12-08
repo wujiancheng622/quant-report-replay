@@ -22,6 +22,7 @@ import uuid
 import audit_coverage
 import simulation_gate
 import gemini_web
+from copy import deepcopy
 import source_grounding
 import local_model_worker
 from v1_handoff import RULE_FIELDS, atomic_text, digest, inside, ledger_rows, read_json, save_json
@@ -765,12 +766,14 @@ def validate_observed_output(kind, context, value):
                 raise Pending('可复算行情声明或预热窗口格式不符')
     elif kind == 'review':
         resolve_review(value, context['prior'], grounded=context['grounded'])
-    elif kind in ('v4_design','v4_review'):
+    elif kind in ('v4_design', 'v4_review', 'v4.1_review'):
         import design_v4
         if kind=='v4_design':
             design_v4.validate_design(value,context)
-        else:
+        elif kind=='v4_review':
             design_v4.resolve_review(value,**context)
+        else:
+            design_v4.validate_v41_review(value,context['pages'])
     elif kind == 'health':
         return summarize_health(value, **context)
     else:
@@ -1132,6 +1135,17 @@ CONTRACT_V4_REVIEW = obj(findings=array(obj(
     guard_id={'type':['string','null']},guard_params={
         'type':'object','properties':{'symbol':STRING},'additionalProperties':False})))
 
+CONTRACT_V4_1_REVIEW = obj(findings=array(obj(
+    **deepcopy(CONTRACT_V4_REVIEW['properties']['findings']['items']['properties']),
+    rule_id=STRING, uses_synthetic_only={'type': 'boolean'})))
+CONTRACT_V4_1_DESIGN = deepcopy(CONTRACT_V4_DESIGN)
+CONTRACT_V4_1_DESIGN['properties'].update(
+    execution=dict(type='object', additionalProperties=False, properties={
+        key: {'type': 'boolean'} for key in source_grounding.AUCTION_REQUIRED_FLAGS}),
+    data_dependencies=array(obj(field=STRING, required={'type': 'boolean'})))
+CONTRACT_V4_1_ARBITRATION = obj(rulings=array(obj(
+    issue_id=STRING, decision={'type': 'string', 'enum': ['block', 'caveat']}, reason=STRING)))
+
 REVIEW_RULES = '''审查是否达到事前冻结条件。每个问题须写实际证据、对信号或成交的影响和最小整改；程序按 basis 决定是否打回。
 - information_unavailable_at_trade：草案确实依赖交易时点后形成的信息，或将时点未经核定的字段直接用于正式成交，且没有明确的可执行替代规则。
 - required_data_unavailable / history_under_six_years：证据表明必要输入无法合法取得或达不到六年，且没有已冻结的合格替代。明确指出缺哪个字段、区间或可追溯来源。仅缺哈希展示、覆盖统计、逐行账例或尚未运行小样本，不足以认定数据不可得。已知输入可用、覆盖待确认的，列入 implementation_check；如果连必要数据来源都未定义，按核心规则不可执行说明为什么。
@@ -1179,7 +1193,6 @@ def prepare_design(job, context, *, call=dispatch, preflight=None, source_id=Non
     work = job / 'dual-design'
     work.mkdir(exist_ok=True)
     source = digest(job / 'source.pdf')
-    auction_policy = source_grounding.execution_policy(job,os.environ.get('QUANT_DUAL_ROOT'))['opening_auction_price']
     grounding_prompt = work/'source-grounding-prompt.json'
     if not grounding_prompt.is_file():
         save_json(grounding_prompt,dict(enabled=not any(work.glob('design-*-gemini-*'))))
@@ -1188,8 +1201,12 @@ def prepare_design(job, context, *, call=dispatch, preflight=None, source_id=Non
     if not version_path.is_file():
         legacy = ((work/'approved.json').is_file() or (work/'supplemental-design-repair.json').is_file()
                   or any(work.glob('design-*-gemini-*')))
-        save_json(version_path, {'version': 1 if legacy else 4})
-    version = read_json(version_path)['version']
+        save_json(version_path, {'version': 1} if legacy else {
+            'version': 4, 'contract_version': 'v4.1', 'adjudication_version': 2}, durable=True)
+    marker = read_json(version_path)
+    version = marker['version']
+    auction_policy = source_grounding.execution_policy(job,os.environ.get('QUANT_DUAL_ROOT'),
+        legacy=version!=4 or marker.get('adjudication_version')!=2)['opening_auction_price']
     if version==4:
         import design_v4
         try:
@@ -1223,7 +1240,7 @@ def prepare_design(job, context, *, call=dispatch, preflight=None, source_id=Non
             design = read_expected(work / 'design_spec.json', approved['design_sha256'])
             review = read_expected(work / approved['review_receipt'], approved['review_sha256'])
             if review.get('binding') == [source, token(design)]:
-                if (not auction_policy['blocking_allowed'] and source_grounding.ungrounded_auction_rule(
+                if (not auction_policy['blocking_allowed'] and source_grounding.legacy_ungrounded_auction_rule(
                         design['rule_contract']['execution']['rule'])):
                     raise Pending('需纠正已批准稿：09:25 竞价硬门槛缺少原文执行证据或用户授权')
                 resolution_sha = approved.get('resolution_sha256')
@@ -1318,7 +1335,7 @@ def prepare_design(job, context, *, call=dispatch, preflight=None, source_id=Non
                         field='planned_start / planned_end',evidence=f'{code} 已核实区间须介于 {first} 与 {window["last"]}（含适用预热）。',
                         impact='当前计划包含无共同可交易行情的时点，无法按同一规则冻结。',
                         acceptance='仅按事前可得行情修正日期，保留信号与参数。'))
-        if (not auction_policy['blocking_allowed'] and source_grounding.ungrounded_auction_rule(
+        if (not auction_policy['blocking_allowed'] and source_grounding.legacy_ungrounded_auction_rule(
                 design['rule_contract']['execution']['rule'])):
             blockers.append(dict(issue_id='SOURCE-EXEC-AUCTION',category='ambiguity',basis='rule_not_executable',
                                  field='rule_contract.execution.auction_requirement',

@@ -1,13 +1,17 @@
 """Independent cash, position and NAV reconciliation for an exchange cash account."""
 
 from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date
 import math
 from bisect import bisect_left
+from pathlib import Path
+import re
 
 import pandas as pd
 
 from execution_profiles import cash_release_session, standard_profile
-from v1_handoff import check_replay_seal, digest, inside, read_json
+from v1_handoff import check_replay_seal, digest, expected_sessions, inside, read_json
 
 
 class AccountMismatch(ValueError):
@@ -251,6 +255,170 @@ def verify_liquidation_releases(path, dates, events):
             raise AccountMismatch(f'{day} {symbol} 清算应收的释放日期或流水不符')
         settled.add(matches.index[0])
     return settled
+
+
+@dataclass(frozen=True)
+class GuardReplay:
+    book: Path
+    sealed: dict
+    spec: dict
+    sessions: list
+    positions: dict
+    opening_positions: dict
+    fills: dict
+    events: pd.DataFrame
+
+    @classmethod
+    def read(cls, book, protocol, sealed):
+        spec = read_json(inside(book, 'account_evidence.json'))
+        paths = {key: inside(book, spec[key]) for key in ('positions', 'fills', 'events')}
+        if len(set(paths.values())) != len(paths) or any(
+                path.relative_to(book.resolve()).as_posix() in sealed for path in paths.values()):
+            raise AccountMismatch('运行时守卫须使用独立的回放持仓、成交和权益输出')
+        sessions = expected_sessions(book, protocol['v1_preflight']).strftime('%Y-%m-%d').tolist()
+        positions = table(paths['positions'], ('date', 'symbol', 'quantity', 'mark'), ('quantity', 'mark'))
+        fills = table(paths['fills'], ('date', 'symbol', 'quantity'), ('quantity',))
+        money = ('quantity', 'cash_delta', 'receivable_delta')
+        events = table(paths['events'], ('date', 'symbol', 'kind', 'source', *money), money)
+        if (positions.duplicated(['date', 'symbol']).any()
+                or (positions[['quantity', 'mark']]<=0).any().any()
+                or any(not frame['date'].isin(sessions).all() for frame in (positions, fills, events))):
+            raise AccountMismatch('运行时守卫发现持仓值无效、重复或账本日期越出封存日历')
+        close = {day: {row.symbol: (row.quantity, row.mark) for row in group.itertuples(index=False)}
+                 for day,group in positions.groupby('date')}
+        opening = {today: close.get(previous, {}) for previous,today in zip(sessions, sessions[1:])}
+        by_symbol = {key: rows['quantity'].tolist() for key,rows in fills.groupby(['date','symbol'])}
+        return cls(book, sealed, spec, sessions, close, opening, by_symbol, events)
+
+    def is_held(self, day, symbol):
+        return (symbol in self.positions.get(day, {}) or symbol in self.opening_positions.get(day, {})
+                or any(qty>0 for qty in self.fills.get((day, symbol), ())))
+
+    def source(self, name):
+        path = inside(self.book, name)
+        if path.relative_to(self.book.resolve()).as_posix() not in self.sealed:
+            raise AccountMismatch(f'运行时守卫依据未封存：{name}')
+        return path
+
+    def held_events(self, rows, day_field, window, params):
+        seen = set()
+        symbol_scope = params.get('symbol')
+        sessions = set(self.sessions)
+        for row in rows:
+            day = date.fromisoformat(row[day_field]).isoformat()
+            symbol = row['symbol']
+            key = day,symbol,row.get('record_date') if day_field=='ex_date' else None
+            if (day!=row[day_field] or not re.fullmatch(r'\d{6}\.(SH|SZ|BJ)', symbol)
+                    or symbol_scope and symbol!=symbol_scope or key in seen):
+                raise AccountMismatch('独立事件表的标的、日期、作用域或归并键无效')
+            seen.add(key)
+            if window['start']<=day<=window['end']:
+                if day not in sessions:
+                    raise AccountMismatch(f'{day} {symbol} 事件日期缺对应交易日')
+                if self.is_held(day, symbol):
+                    self.source(row['source'])
+                    yield day,symbol,row
+
+
+def verify_suspended_guard(replay, rows, window, params):
+    selected = list(replay.held_events(rows, 'ex_date', window, params))
+    if not selected:
+        return
+    quotes = table(replay.source(replay.spec['quotes']), ('date','symbol','suspended','close'),
+                   ('suspended','close'), nullable_numbers=('suspended','close'))
+    if quotes.duplicated(['date','symbol']).any():
+        raise AccountMismatch('封存停牌行情存在重复标的日期')
+    quotes = quotes.set_index(['date','symbol'])
+    for day,symbol,row in selected:
+        if (day,symbol) not in quotes.index or quotes.loc[(day,symbol),'suspended'] not in (0,1):
+            raise AccountMismatch(f'{day} {symbol} 公司行为缺封存停牌状态')
+        quote = quotes.loc[(day,symbol)]
+        if quote['suspended']==0:
+            continue
+        reference = row['reference_source']
+        price = row['reference_price']
+        replay.source(reference)
+        close = replay.positions.get(day, {}).get(symbol)
+        before = replay.opening_positions.get(day, {}).get(symbol, (0,0))[0]
+        events = replay.events
+        shares = events.loc[events['date'].eq(day) & events['symbol'].eq(symbol)
+                            & events['kind'].eq('share_change'), 'quantity'].sum()
+        if (type(price) not in (int,float) or not math.isfinite(price) or price<=0
+                or quote.get('reference_source')!=reference or not agrees(quote['close'], price, 1e-7)
+                or close is None or not agrees(close[1], price, 1e-7)):
+            raise AccountMismatch(f'{day} {symbol} 停牌公司行为缺一致的封存参考价')
+        verify_suspended_postings(replay, day, symbol, row)
+        if (replay.fills.get((day,symbol)) or not agrees(close[0], before+shares, 1e-7)):
+            raise AccountMismatch(f'{day} {symbol} 停牌持仓未归并同日权益股数或存在停牌成交')
+
+
+def verify_suspended_postings(replay, day, symbol, row):
+    record = date.fromisoformat(row['record_date']).isoformat()
+    eligible = replay.positions.get(record, {}).get(symbol, (0,0))[0]
+    factor,cash = row.get('share_factor',1),row.get('cash_per_share',0)
+    identity = row['id']
+    if (record!=row['record_date'] or not record<day or record not in replay.sessions
+            or not isinstance(identity,str) or not identity.strip()
+            or type(factor) not in (int,float) or not math.isfinite(factor) or factor<=0
+            or type(cash) not in (int,float) or not math.isfinite(cash) or cash<0
+            or factor==1 and cash==0):
+        raise AccountMismatch(f'{day} {symbol} 缺可复算的封存权益条款或登记日持仓')
+    events = replay.events
+    relevant = events[events['date'].eq(day) & events['symbol'].eq(symbol)
+                      & events['kind'].isin(('distribution','share_change'))]
+    if 'action_id' not in relevant:
+        if eligible or not relevant.empty:
+            raise AccountMismatch(f'{day} {symbol} 权益流水缺归并编号')
+        return
+    matched = relevant[relevant['action_id'].eq(identity)]
+    distribution = matched[matched['kind'].eq('distribution')]
+    shares = matched[matched['kind'].eq('share_change')]
+    if (not matched['source'].eq(row['source']).all()
+            or len(distribution)!=int(eligible>0 and cash>0) or len(shares)!=int(eligible>0 and factor!=1)
+            or not agrees(distribution['cash_delta'].sum()+distribution['receivable_delta'].sum(),
+                          round(eligible*cash,2))
+            or not agrees(shares['quantity'].sum(), eligible*(factor-1), 1e-7)
+            or not distribution['quantity'].eq(0).all()
+            or not shares[['cash_delta', 'receivable_delta']].eq(0).all().all()):
+        raise AccountMismatch(f'{day} {symbol} 缺同日归并权益流水或权益金额、股数不符')
+
+
+def verify_delist_guard(replay, rows, window, params):
+    selected = list(replay.held_events(rows, 'date', window, params))
+    if not selected:
+        return
+    name = replay.spec.get('liquidation_terms')
+    if not name:
+        raise AccountMismatch('持仓触发退市，缺封存清算回收条款')
+    path = replay.source(name)
+    terms = {(row['date'], row['symbol']): row for row in read_json(path)}
+    events = replay.events
+    verified = []
+    for day,symbol,_ in selected:
+        disposal = events[events['date'].eq(day) & events['symbol'].eq(symbol)
+                          & events['kind'].eq('liquidation')]
+        term = terms.get((day,symbol))
+        if term is None:
+            raise AccountMismatch(f'{day} {symbol} 缺封存清算回收条款')
+        before = replay.opening_positions.get(day, {}).get(symbol, (0,0))[0]
+        delivered = events[events['date'].eq(day) & events['symbol'].eq(symbol)
+                           & events['kind'].eq('share_change')]['quantity'].sum()
+        quantity = before+sum(replay.fills.get((day,symbol), ()))+delivered
+        if (disposal.empty or symbol in replay.positions.get(day, {}) or quantity<=0
+                or not disposal['source'].eq(term['source']).all()
+                or not disposal['quantity'].lt(0).all()
+                or not disposal[['cash_delta', 'receivable_delta']].ge(0).all().all()
+                or not agrees(-disposal['quantity'].sum(),quantity,1e-7)):
+            raise AccountMismatch(f'{day} {symbol} 缺对应的 liquidation 冲销或股数不符')
+        verified.extend(disposal.index)
+    scoped = events[events['kind'].ne('liquidation') | events.index.isin(verified)]
+    holdings = {day: {symbol: info[0] for symbol,info in replay.positions.get(day, {}).items()}
+                for day in replay.sessions}
+    try:
+        verify_liquidations(replay.book, replay.spec, {'files': replay.sealed}, holdings, scoped)
+        verify_liquidation_releases(path, replay.sessions, scoped)
+    except ValueError as exc:
+        raise AccountMismatch(str(exc)) from exc
 
 
 def table(path, columns, numbers=(), nullable_numbers=()):

@@ -1,11 +1,14 @@
 """Frozen execution defaults and the controlled runtime guard registry."""
 
 from bisect import bisect_left, bisect_right
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
 from hashlib import sha256
 import json
 import math
 import re
+from types import MappingProxyType
 
 
 PROFILE_ID = 'cn_daily_standard_v1'
@@ -29,6 +32,8 @@ _PROFILE = '''{
 EXECUTION_PROFILE_SHA256 = sha256(_PROFILE.encode('utf-8')).hexdigest()
 BINDING_FIELDS = ('execution_profile_id', 'execution_profile_sha256', 'formal_replay_window', 'runtime_guards')
 SPLIT_GUARD = 'unsupported_split_factor_halt'
+SUSPENDED_ACTION_GUARD = 'suspended_same_day_corp_action_halt'
+DELIST_GUARD = 'delist_liquidation_unverified_halt'
 
 
 def standard_profile():
@@ -40,24 +45,33 @@ def cash_release_session(sessions, day, available_before_open):
     return sessions[offset] if offset < len(sessions) else None
 
 
-def validate_guard(guard_id, params):
-    if guard_id != SPLIT_GUARD:
-        raise ValueError(f'未知运行时守卫 {guard_id}')
+def validate_symbol_params(guard_id, params):
     if (not isinstance(params, dict) or set(params) - {'symbol'}
             or 'symbol' in params and (not isinstance(params['symbol'], str)
                                        or not re.fullmatch(r'\d{6}\.(SH|SZ|BJ)', params['symbol']))):
         raise ValueError(f'{guard_id} 的参数无效')
 
 
-def check_split_evidence(evidence, window, params):
-    """Require a continuous pre-replay data receipt for the scope of this guard."""
+def validate_guard(guard_id, params, *, legacy=False):
+    if guard_id not in GUARD_REGISTRY or legacy and guard_id != SPLIT_GUARD:
+        raise ValueError(f'未知运行时守卫 {guard_id}')
+    GUARD_REGISTRY[guard_id].validate_params(guard_id, params)
+
+
+def covered_events(evidence, window, params, guard_id):
     symbol = params.get('symbol')
     if (evidence['status'] != 'verified' or evidence['scope'] != (symbol or 'all_replay_symbols')
             or date.fromisoformat(evidence['coverage_start']) > date.fromisoformat(window['start'])
             or date.fromisoformat(evidence['coverage_end']) < date.fromisoformat(window['end'])
             or not isinstance(evidence['events'], list)):
-        raise ValueError(f'{SPLIT_GUARD} 缺完整适用范围的拆并股证据')
-    for row in evidence['events']:
+        raise ValueError(f'{guard_id} 缺完整适用范围的事件证据')
+    return evidence['events']
+
+
+def check_split_evidence(evidence, window, params, *, replay=None):
+    """Require a continuous pre-replay data receipt for the scope of this guard."""
+    symbol = params.get('symbol')
+    for row in covered_events(evidence, window, params, SPLIT_GUARD):
         day = date.fromisoformat(row['ex_date']).isoformat()
         code, factor = row['symbol'], row['split_factor']
         if (not re.fullmatch(r'\d{6}\.(SH|SZ|BJ)', code) or symbol and code != symbol
@@ -65,3 +79,27 @@ def check_split_evidence(evidence, window, params):
             raise ValueError(f'{SPLIT_GUARD} 拆并股数据无效')
         if window['start'] <= day <= window['end'] and factor != 1:
             raise ValueError(f'{SPLIT_GUARD} 命中 {code} {day} split_factor={factor}')
+
+
+def check_suspended_actions(evidence, window, params, *, replay):
+    from account_checks import verify_suspended_guard
+    verify_suspended_guard(replay, covered_events(evidence, window, params, SUSPENDED_ACTION_GUARD), window, params)
+
+
+def check_delist_events(evidence, window, params, *, replay):
+    from account_checks import verify_delist_guard
+    verify_delist_guard(replay, covered_events(evidence, window, params, DELIST_GUARD), window, params)
+
+
+@dataclass(frozen=True)
+class RuntimeGuard:
+    validate_params: Callable
+    verify: Callable
+    needs_replay_account: bool = False
+
+
+GUARD_REGISTRY = MappingProxyType({
+    SPLIT_GUARD: RuntimeGuard(validate_symbol_params, check_split_evidence),
+    SUSPENDED_ACTION_GUARD: RuntimeGuard(validate_symbol_params, check_suspended_actions, True),
+    DELIST_GUARD: RuntimeGuard(validate_symbol_params, check_delist_events, True),
+})

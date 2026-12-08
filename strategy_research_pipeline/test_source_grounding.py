@@ -40,6 +40,25 @@ def test_disclosure_and_imposed_auction_are_distinguished():
     assert grounding.ungrounded_auction_rule('开盘成交必须使用真实的09:25集合竞价成交价。')
 
 
+def test_auction_missing_data_halt_and_open_price_comparison():
+    halt = '09:25集合竞价逐笔数据缺失则中止正式回放'
+    compare = '必须区分日线开盘价与09:25集合竞价价差，成交使用日线开盘价'
+    assert grounding.ungrounded_auction_rule(halt)
+    assert grounding.auction_anchors([('page',halt)])
+    assert not grounding.ungrounded_auction_rule(compare)
+    assert not grounding.auction_anchors([('page',compare)])
+
+
+def test_structured_auction_requirements():
+    assert grounding.ungrounded_auction_rule({'execution':{'auction_matching_required':True}})
+    assert grounding.ungrounded_auction_rule({
+        'data_dependencies':[{'field':'opening_auction_ticks','required':True}]})
+    assert not grounding.ungrounded_auction_rule({
+        'execution':{'opening_auction_required':False},
+        'data_dependencies':[{'field':'opening_auction_ticks','required':False},
+                             {'field':'open','required':True}]})
+
+
 def test_auction_absent_from_source_is_not_a_missing_data_probe(tmp_path):
     (tmp_path/'source.pdf').write_bytes(b'original')
     save_json(tmp_path/market_data_sources.REQUEST,

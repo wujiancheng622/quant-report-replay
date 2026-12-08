@@ -19,7 +19,7 @@ def sentences(text):
     return re.split(r'[。；;！？]|(?<=[.!?])\s+', text)
 
 
-def auction_anchors(pages):
+def auction_anchors(pages, *, legacy=False):
     anchors = []
     for name,text in pages:
         for clause in sentences(text):
@@ -27,6 +27,11 @@ def auction_anchors(pages):
             if marker is None:
                 continue
             window = clause[max(0,marker.start()-65):marker.end()+65]
+            if not legacy and not DEFINITION.search(window) and MISSING_HALT.search(window) and not NEGATED.search(window):
+                anchors.append(dict(page=name, quote=window.strip()))
+                continue
+            if not legacy and COMPARISON.search(window) and not ungrounded_auction_rule(window):
+                continue
             if (re.search(ACTION,window,re.I) and not DEFINITION.search(window)
                     and not NEGATED.search(window) and (IMPOSED.search(window)
                     or re.search(rf'{ACTION}[^。；]{{0,18}}(?:在|at\s+the\s+){AUCTION}',window,re.I))):
@@ -34,7 +39,10 @@ def auction_anchors(pages):
     return anchors[:8]
 
 
-def execution_policy(job, trusted_root):
+def execution_policy(job, trusted_root, *, legacy=None):
+    if legacy is None:
+        marker = job/'dual-design'/'design-contract-version.json'
+        legacy = not marker.is_file() or read_json(marker).get('contract_version')!='v4.1'
     source = job/'source.pdf'
     source_sha = digest(source)
     bundle = job/'document'
@@ -46,7 +54,7 @@ def execution_policy(job, trusted_root):
             path = bundle/name
             if path.is_file() and digest(path) == manifest.get('artifacts',{}).get(name):
                 pages.append(path)
-    anchors = auction_anchors((p.name,p.read_text(encoding='utf-8-sig')) for p in pages)
+    anchors = auction_anchors(((p.name,p.read_text(encoding='utf-8-sig')) for p in pages), legacy=legacy)
     # An operator-approved study restriction belongs to the isolated root,
     # outside the writable candidate, and binds to the exact source PDF.
     config = Path(trusted_root)/'approved-execution-data.json' if trusted_root else None
@@ -59,5 +67,50 @@ def execution_policy(job, trusted_root):
     return policy
 
 
-def ungrounded_auction_rule(text):
+def legacy_ungrounded_auction_rule(text):
     return any(IMPOSED.search(clause) and not NEGATED.search(clause) for clause in sentences(text))
+
+
+AUCTION_REQUIRED_FLAGS = ('opening_auction_required', 'opening_auction_ticks_required',
+                          'auction_ticks_required', 'auction_matching_required')
+AUCTION_DATA = r'(?:逐笔|撮合|盘口|行情|价格|数据|tick\w*|match\w*|price|data)'
+MISSING_HALT = re.compile(
+    rf'{AUCTION}[^。；;]{{0,32}}{AUCTION_DATA}[^。；;]{{0,24}}'
+    r'(?:缺失|缺少|不可用|missing|unavailable)[^。；;]{0,24}(?:中止|停止|禁止|阻断|拒绝|halt|abort)', re.I)
+COMPARISON = re.compile(r'区分|比较|对比|价差|distinguish|compar\w*', re.I)
+
+
+def ungrounded_auction_rule(rule):
+    if isinstance(rule, dict):
+        if any(rule.get(key) is True for key in AUCTION_REQUIRED_FLAGS):
+            return True
+        if (rule.get('required') is True and
+                rule.get('field') in ('opening_auction_price', 'opening_auction_ticks', 'auction_matching')):
+            return True
+        return any(ungrounded_auction_rule(rule[key]) for key in
+                   ('rule', 'execution', 'data_dependencies', 'opening_auction_required',
+                    'opening_auction', 'opening_auction_ticks', 'auction_matching') if key in rule) or any(
+                    isinstance(rule.get(key), dict) and rule[key].get('required') is True
+                    for key in ('opening_auction', 'opening_auction_price',
+                                'opening_auction_ticks', 'auction_matching'))
+    if isinstance(rule, list):
+        return any(map(ungrounded_auction_rule, rule))
+    if not isinstance(rule, str):
+        return False
+    for clause in sentences(rule):
+        # A comparison can share a sentence with the actual execution rule.
+        for part in re.split(r'[，,]', clause):
+            if not NEGATED.search(part) and (MISSING_HALT.search(part)
+                    or not COMPARISON.search(part) and IMPOSED.search(part)):
+                return True
+        if MISSING_HALT.search(clause) and not NEGATED.search(clause):
+            return True
+    return False
+
+
+def design_auction_requirement(design):
+    execution = design.get('rule_contract', {}).get('execution', {})
+    return {key: value for key, value in (
+        ('rule_contract.execution', execution), ('execution', design.get('execution')),
+        ('data_dependencies', design.get('data_dependencies')))
+        if ungrounded_auction_rule(value)}

@@ -1,0 +1,12 @@
+[
+  {
+    "rule_id": "DAILY_PROXY_NO_AUCTION",
+    "scope": "rule_contract.execution",
+    "reason": "原文无竞价成交依赖时，允许用未复权日线开盘价并披露近似口径。"
+  },
+  {
+    "rule_id": "STANDARD_PROFILE_COVERED",
+    "scope": "cn_daily_standard_v1",
+    "reason": "冻结执行底座已定义的细则可直接引用。"
+  }
+]

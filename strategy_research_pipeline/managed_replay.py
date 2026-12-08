@@ -124,8 +124,9 @@ def completed(book, request, token):
 def published(job):
     path = inside(job, f'{WORK}/request.json')
     book = job/BOOK
+    receipt = completed(book,read_json(path),digest(path))
     enforce_guards(job,book,read_json(inside(job,'protocol.json')))
-    return completed(book,read_json(path),digest(path))
+    return receipt
 
 
 def replay_failure(job):

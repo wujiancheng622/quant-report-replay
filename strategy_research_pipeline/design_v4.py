@@ -6,8 +6,9 @@ import json
 import re
 
 import dual_pilot as pilot
+import quant_gate
 from execution_profiles import (
-    BINDING_FIELDS, EXECUTION_PROFILE_SHA256, PROFILE_ID, check_split_evidence,
+    BINDING_FIELDS, EXECUTION_PROFILE_SHA256, GUARD_REGISTRY, PROFILE_ID,
     standard_profile, validate_guard,
 )
 import review_preflight as market
@@ -19,6 +20,8 @@ from v1_handoff import (
 
 
 VERSION = 4
+V41 = dict(contract_version='v4.1', adjudication_version=2)
+V41_BINDINGS = (*V41, 'prior_resolution_ref', 'arbitration_receipt', 'waivers_sha256', 'waived_findings')
 VERSION_FILE = 'design-contract-version.json'
 PENDING = 'pending_approval.json'
 CALENDAR = f'{market.FOLDER}/formal-sessions.json'
@@ -32,6 +35,17 @@ FIRST_REVIEW = '''首审一次核查六类：选股范围、信号、调仓时�
 INCREMENTAL_REVIEW = '''仅核查上一轮未关闭编号和 revision_changelog 中改动引入的冲突。
 原问题沿用编号，说明新增证据；新问题使用从未出现的编号。勿重审未改段落。
 照录沿用的观察项与守卫，使本轮裁决完整签署。只有新证实无需该守卫时才更新证据状态。'''
+V41_REVIEW = '''首审核查选股范围、信号、调仓时序、分配、成交核账、数据可用性。复审仅核查给定改动及未关闭项。
+填写 rule_id 和 uses_synthetic_only。只有完全构造且无独立触发证据时才填 true。
+红线 DATA-LOOKAHEAD、PAPER-FORMULA-CONFLICT、OUTSIDE-DAILY-SCOPE、LEDGER-MISMATCH、HISTORY-UNDER-6Y
+及确证冲突、实际触发、核心不可执行始终阻断。其余硬规则 CORE-RULE-MISSING、VERIFIED-DATA-TRIGGER、
+UNGROUNDED-AUCTION-GATE；已覆盖权衡可用 DAILY_PROXY_NO_AUCTION、STANDARD_PROFILE_COVERED。
+无法归类填 UNCOVERED。守卫仅用 unsupported_split_factor_halt、suspended_same_day_corp_action_halt、
+delist_liquidation_unverified_halt；参数为空或仅含 symbol。无对应守卫时填 null 和空对象。
+沿用同一问题编号及证据，具体说明新增依据。SOURCE-EXEC-AUCTION 为程序保留编号。'''
+ARBITRATION_PROMPT = '''仅裁定给定未归类问题，每个编号恰好一个裁定。只使用所给方案、原文和已核证据。
+有可定位证据表明规则不可执行或改变正式回放结果时填 block，否则填 caveat。说明理由。
+不得增加问题、修改方案或给出命令。'''
 
 
 class CoveragePending(pilot.Pending):
@@ -67,7 +81,8 @@ def valid_window(window):
 
 
 def validate_design(design, context):
-    if not pilot.conforms(design,pilot.CONTRACT_V4_DESIGN):
+    schema = pilot.CONTRACT_V4_1_DESIGN if context.get('adjudication_version') == 2 else pilot.CONTRACT_V4_DESIGN
+    if not pilot.conforms(design,schema):
         raise pilot.Pending('v4 设计结构无效')
     pilot.validate_design({key:design[key] for key in pilot.DESIGN_WITH_EVIDENCE['properties']},
                           set(context['pages']))
@@ -98,7 +113,16 @@ def issue_identity(issue):
             for key in ('field','impact_level','trigger_condition')]
 
 
-def resolve_review(review, *, pages, seen_ids=None, carry=()):
+def resolve_review(review, *, pages, seen_ids=None, carry=(), adjudication_version=None,
+                   contract_version=None, design=None, auction_blocking_allowed=True,
+                   waivers=None, arbitration=None):
+    if adjudication_version == 2 or contract_version == 'v4.1':
+        if contract_version not in (None, 'v4.1') or adjudication_version not in (None, 2):
+            raise pilot.RecoveryHold('量化裁决版本不一致')
+        return resolve_v41(review, pages, seen_ids or {}, carry, design or {}, auction_blocking_allowed,
+                           waivers if waivers is not None else current_waivers()[0], arbitration)
+    if contract_version not in (None, 'v4') or adjudication_version not in (None, 1):
+        raise pilot.RecoveryHold('未知量化裁决版本')
     if not pilot.conforms(review,pilot.CONTRACT_V4_REVIEW):
         raise pilot.Pending('v4 评审结构无效')
     seen = dict(seen_ids or {})
@@ -133,7 +157,7 @@ def resolve_review(review, *, pages, seen_ids=None, carry=()):
             blockers.append(issue)
         elif status=='unverified_trigger' and issue['impact_level']=='execution_edge':
             try:
-                validate_guard(issue['guard_id'],issue['guard_params'])
+                validate_guard(issue['guard_id'],issue['guard_params'],legacy=True)
             except ValueError as exc:
                 raise pilot.Pending(str(exc)) from exc
             guards.append(dict(guard_id=issue['guard_id'],guard_params=issue['guard_params'],
@@ -146,6 +170,145 @@ def resolve_review(review, *, pages, seen_ids=None, carry=()):
         raise pilot.Pending('增量评审缺沿用的观察项或守卫编号')
     decision = 'RETURN' if blockers else 'APPROVE_WITH_CAVEATS' if advisories else 'APPROVE'
     return dict(decision=decision,blockers=blockers,advisories=advisories,runtime_guards=guards,seen_ids=seen)
+
+
+def current_waivers():
+    try:
+        return quant_gate.load_waivers()
+    except quant_gate.WaiverError as exc:
+        raise pilot.RecoveryHold(str(exc)) from exc
+
+
+def review_contract(work):
+    marker = read_json(inside(work, VERSION_FILE))
+    if marker == {'version': VERSION, **V41}:
+        return V41
+    if marker == {'version': VERSION}:
+        return dict(contract_version='v4', adjudication_version=1)
+    raise pilot.RecoveryHold('设计合同版本缺失或不一致')
+
+
+def validate_v41_review(review, pages):
+    if not pilot.conforms(review, pilot.CONTRACT_V4_1_REVIEW):
+        raise pilot.Pending('v4.1 评审结构无效')
+    numbers = {'SOURCE-EXEC-AUCTION'}
+    for issue in review['findings']:
+        number = issue['issue_id']
+        cited = issue['original_pages']
+        window = issue['applicable_window']
+        if (number in numbers or number != number.strip() or not all(issue[key].strip() for key in
+                ('issue_id', 'field', 'rule_id', 'trigger_condition', 'evidence_source',
+                 'evidence', 'impact', 'acceptance')) or issue['rule_id'] != issue['rule_id'].strip()
+                or set(cited)-set(pages) or len(cited)!=len(set(cited))
+                or issue['evidence_status']=='paper_conflict' and not cited
+                or window is not None and not valid_window(window)):
+            raise pilot.Pending('v4.1 评审缺有效编号、原页或触发证据')
+        numbers.add(number)
+        if issue['guard_id'] is not None or issue['guard_params']:
+            try:
+                validate_guard(issue['guard_id'], issue['guard_params'])
+            except ValueError as exc:
+                raise pilot.Pending(str(exc)) from exc
+
+
+def auction_finding(design):
+    requirement = source_grounding.design_auction_requirement(design)
+    if not requirement:
+        return None
+    return dict(issue_id='SOURCE-EXEC-AUCTION', rule_id='UNGROUNDED-AUCTION-GATE',
+                field='rule_contract.execution.auction_requirement', uses_synthetic_only=False,
+                evidence_status='verified_trigger', impact_level='execution_edge',
+                evidence_source='程序核查草案及竞价原文授权',
+                evidence=json.dumps(requirement, ensure_ascii=False, sort_keys=True),
+                trigger_condition='草案要求竞价数据且原文或授权无对应硬门槛',
+                impact='正式日线回放被阻断', acceptance='移除无原文或授权依据的竞价数据硬门槛',
+                original_pages=[], applicable_window=None, verification_action='block_design',
+                guard_id=None, guard_params={})
+
+
+def arbitration_rulings(answer, candidates):
+    if not pilot.conforms(answer, pilot.CONTRACT_V4_1_ARBITRATION):
+        raise pilot.RecoveryHold('v4.1 仲裁回执结构无效')
+    rulings = {row['issue_id']: row for row in answer['rulings']}
+    if (len(rulings)!=len(answer['rulings']) or set(rulings)!={row['issue_id'] for row in candidates}
+            or any(not row['reason'].strip() for row in rulings.values())):
+        raise pilot.RecoveryHold('v4.1 仲裁回执未逐项覆盖待裁决编号')
+    return rulings
+
+
+def resolve_v41(review, pages, seen, carry, design, auction_allowed, waivers, arbitration):
+    validate_v41_review(review, pages)
+    findings = list(review['findings'])
+    if not auction_allowed:
+        injected = auction_finding(design)
+        if injected and not any(
+                row['field'] == injected['field']
+                and (quant_gate.redline(row) or row['evidence_status'] in quant_gate.STRONG_EVIDENCE)
+                for row in findings):
+            findings.append(injected)
+    if set(carry)-{issue['issue_id'] for issue in findings}:
+        raise pilot.Pending('增量评审缺沿用的观察项或守卫编号')
+
+    profile = design.get('execution_profile_id', PROFILE_ID)
+    verdict = quant_gate.evaluate_design_gate([], waivers=waivers)
+    verdict['contradiction_filtered'] = []
+    seen = dict(seen)
+    identities = {}
+    for number,row in seen.items():
+        identities.setdefault(tuple(row['identity']), set()).add(number)
+    for issue in findings:
+        number = issue['issue_id']
+        identity = issue_identity(issue)
+        old = seen.get(number)
+        evidence = [' '.join(issue[key].split()) for key in ('evidence_source', 'evidence')]
+        evidence.append(sorted(issue['original_pages']))
+        redline = quant_gate.redline(issue)
+        strong = issue['evidence_status'] in quant_gate.STRONG_EVIDENCE
+        routed = quant_gate.evaluate_design_gate([issue], waivers=waivers, execution_profile_id=profile)
+        buckets = {key: routed[key] for key in ('blockers', 'waived', 'runtime_guards', 'filtered_noise',
+                                               'needs_arbitration', 'advisories') if routed[key]}
+        same_evidence = old is not None and old['evidence']==evidence
+        escalating = 'blockers' in buckets or 'needs_arbitration' in buckets
+        reclassified = (old is not None and old['identity'][::2]==identity[::2]
+                        and (redline or strong or same_evidence and escalating))
+        if not reclassified and (old is not None and old['identity']!=identity
+                or number not in identities.get(tuple(identity), {number})):
+            raise pilot.Pending(f'跨轮问题编号复用或改号：{number}')
+        if same_evidence:
+            prior_buckets = old['buckets']
+            if escalating and 'blockers' in prior_buckets:
+                raise pilot.RecoveryHold(f'跨轮阻塞项无新增证据：{number}')
+            if escalating and not (redline or strong) and 'needs_arbitration' not in prior_buckets:
+                verdict['contradiction_filtered'].append(number)
+                buckets = prior_buckets
+                identity = old['identity']
+            elif 'runtime_guards' in prior_buckets and not (redline or strong):
+                if prior_buckets['runtime_guards'] != buckets.get('runtime_guards'):
+                    raise pilot.Pending(f'无新增证据却改变守卫：{number}')
+        identities.setdefault(tuple(identity), set()).add(number)
+        seen[number] = dict(identity=identity, evidence=evidence, buckets=buckets)
+        for key, rows in buckets.items():
+            verdict[key].extend(rows)
+        verdict['consistency_violations'].extend(routed['consistency_violations'])
+
+    if arbitration is not None:
+        candidates = verdict['needs_arbitration']
+        if verdict['blockers'] or not candidates:
+            raise pilot.RecoveryHold('v4.1 决议绑定了意外的仲裁回执')
+        rulings = arbitration_rulings(arbitration, candidates)
+        for issue in candidates:
+            number = issue['issue_id']
+            ruling = rulings[number]
+            row = dict(issue, arbitration_reason=ruling['reason'])
+            key = 'blockers' if ruling['decision']=='block' else 'advisories'
+            if key == 'advisories':
+                row.update(basis='implementation_check', verification_action='caveat')
+            verdict[key].append(row)
+            seen[number]['buckets'] = {key: [row]}
+        verdict['needs_arbitration'] = []
+    verdict['seen_ids'] = seen
+    verdict['decision'] = quant_gate.decision_for(verdict)
+    return verdict
 
 
 def pages_for(job, context=''):
@@ -165,28 +328,124 @@ def immutable_json(path, value):
 def signed_review(job, approval, proposed):
     """Reconstruct the accepted Codex answer instead of trusting copies of its guards."""
     work = job/'dual-design'
+    versions = review_contract(work)
+    if versions == V41:
+        try:
+            return signed_v41(job, approval, proposed)
+        except pilot.RecoveryHold:
+            raise
+        except (pilot.Pending, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise pilot.RecoveryHold(f'v4.1 裁决签名待核：{exc}') from exc
+    if any(approval.get(key, value)!=value for key, value in versions.items()):
+        raise ValueError('v4 批准记录的合同或裁决版本不一致')
     binding = [digest(inside(job,'source.pdf')),pilot.token(proposed)]
     phase = approval['review_phase']
     if not re.fullmatch(r'(?:repair-[0-9a-f]{8}-)?review-[0-2]',phase):
         raise ValueError('v4 裁决阶段身份无效')
-    receipt = inside(work,approval['review_receipt'])
-    record = pilot.read_expected(receipt,approval['review_sha256'])
-    if not re.fullmatch(r'[0-9a-f]{16}',record['attempt']):
-        raise ValueError('v4 裁决尝试身份无效')
-    instruction = inside(receipt.parent,f"{record['attempt']}/input.txt").read_bytes().decode('utf-8')
-    policy = pilot.run_model_policy(job)
-    schema = pilot.CONTRACT_V4_REVIEW
-    model,effort = pilot.phase_settings(work,phase,'codex',instruction,schema,binding,(),'high',policy)
-    version = policy['protocol_version']
-    signature = pilot.token(pilot.request_fields(phase,'codex',model,effort,instruction,schema,binding,(),version))
-    review,_ = pilot.verify_dispatch_receipt(receipt,phase,'codex',binding,instruction,schema,
-        signature=signature,protocol_version=version,policy=policy,expected_model=model,expected_effort=effort)
+    review,_ = confirmed_response(job, phase, approval['review_receipt'], approval['review_sha256'],
+                                  pilot.CONTRACT_V4_REVIEW, binding)
     resolution = pilot.read_expected(inside(work,approval['resolution_path']),approval['resolution_sha256'])
     actual = resolve_review(review,pages=pages_for(job))
     if (resolution['binding']!=binding or resolution['review_sha256']!=approval['review_sha256']
             or actual['blockers'] or resolution['blockers']
             or any(resolution[key]!=actual[key] for key in ('decision','advisories','runtime_guards'))):
         raise ValueError('签名裁决与批准记录不一致')
+    return actual
+
+
+def confirmed_response(job, phase, receipt_path, sha256, schema, binding):
+    work = job/'dual-design'
+    receipt = inside(work, receipt_path)
+    record = pilot.read_expected(receipt, sha256)
+    if not re.fullmatch(r'[0-9a-f]{16}',record['attempt']):
+        raise ValueError('v4 裁决尝试身份无效')
+    instruction = inside(receipt.parent,f"{record['attempt']}/input.txt").read_bytes().decode('utf-8')
+    policy = pilot.run_model_policy(job)
+    model,effort = pilot.phase_settings(work,phase,'codex',instruction,schema,binding,(),'high',policy)
+    version = policy['protocol_version']
+    signature = pilot.token(pilot.request_fields(phase,'codex',model,effort,instruction,schema,binding,(),version))
+    review,_ = pilot.verify_dispatch_receipt(receipt,phase,'codex',binding,instruction,schema,
+        signature=signature,protocol_version=version,policy=policy,expected_model=model,expected_effort=effort)
+    return review,signature
+
+
+def v41_binding(source, design, prior_ref, waiver_sha, auction_allowed):
+    return [source, pilot.token(design), V41, prior_ref, waiver_sha, auction_allowed]
+
+
+def arbitration_binding(binding, review_sha, candidates):
+    return [*binding, review_sha, pilot.token(candidates)]
+
+
+def v41_validation(pages, design, prior, waivers, auction_allowed):
+    carry = [issue['issue_id'] for key in ('advisories', 'waived', 'filtered_noise')
+             for issue in prior.get(key, ())]
+    return dict(**V41, pages=pages, design=design, seen_ids=prior.get('seen_ids'), carry=carry,
+                waivers=waivers, auction_blocking_allowed=auction_allowed)
+
+
+def reconstruct_v41(job, reference, revision, waivers, waiver_sha):
+    work = job/'dual-design'
+    path = f'review-resolution-{revision}.json'
+    if reference['path']!=path:
+        raise pilot.RecoveryHold('v4.1 前轮或本轮决议路径不匹配')
+    resolution = pilot.read_expected(inside(work, path), reference['sha256'])
+    if (any(resolution[key]!=value for key,value in V41.items())
+            or resolution['waivers_sha256']!=waiver_sha):
+        raise pilot.RecoveryHold('v4.1 裁决版本或量化豁免指纹改变')
+    prior_ref = resolution['prior_resolution_ref']
+    if revision:
+        _,prior = reconstruct_v41(job, prior_ref, revision-1, waivers, waiver_sha)
+        if prior['decision']!='RETURN':
+            raise pilot.RecoveryHold('v4.1 前轮缺返修裁决')
+    else:
+        if prior_ref is not None:
+            raise pilot.RecoveryHold('v4.1 首轮不得引用前轮决议')
+        prior = {}
+    phase = f'review-{revision}'
+    proposal = f'proposal-{revision}.json'
+    if resolution['review_phase']!=phase or resolution['proposal_path']!=proposal:
+        raise pilot.RecoveryHold('v4.1 决议中的评审阶段或方案路径无效')
+    design = pilot.read_expected(inside(work, proposal), resolution['proposal_sha256'])
+    auction_allowed = resolution['auction_blocking_allowed']
+    if type(auction_allowed) is not bool:
+        raise pilot.RecoveryHold('v4.1 竞价授权状态无效')
+    binding = v41_binding(digest(inside(job, 'source.pdf')), design, prior_ref, waiver_sha, auction_allowed)
+    review_sha = resolution['review_sha256']
+    review,_ = confirmed_response(job, phase, resolution['review_receipt'], review_sha,
+                                  pilot.CONTRACT_V4_1_REVIEW, binding)
+    validation = v41_validation(pages_for(job), design, prior, waivers, auction_allowed)
+    actual = resolve_review(review, **validation)
+    arbitration = resolution['arbitration_receipt']
+    if actual['decision']=='NEEDS_ARBITRATION':
+        if not arbitration:
+            raise pilot.RecoveryHold('v4.1 裁决缺必要仲裁回执')
+        arb_binding = arbitration_binding(binding, review_sha, actual['needs_arbitration'])
+        answer,signature = confirmed_response(job, f'arbitrate-{revision}', arbitration['path'],
+            arbitration['sha256'], pilot.CONTRACT_V4_1_ARBITRATION, arb_binding)
+        if arbitration['request_sha256']!=signature or arbitration['answer']!=answer:
+            raise pilot.RecoveryHold('v4.1 仲裁请求指纹或裁定答复不一致')
+        actual = resolve_review(review, **validation, arbitration=answer)
+    elif arbitration is not None:
+        raise pilot.RecoveryHold('v4.1 决议绑定了意外的仲裁回执')
+    if (resolution['binding']!=binding or resolution['waived_findings']!=actual['waived']
+            or any(resolution[key]!=value for key,value in actual.items())):
+        raise pilot.RecoveryHold('v4.1 重算裁决与签名记录不一致')
+    return resolution,actual
+
+
+def signed_v41(job, approval, proposed):
+    waivers,waiver_sha = current_waivers()
+    revision = approval['revisions']
+    if type(revision) is not int or revision not in range(3):
+        raise pilot.RecoveryHold('v4.1 批准轮次无效')
+    resolution,actual = reconstruct_v41(job, dict(path=approval['resolution_path'],
+        sha256=approval['resolution_sha256']), revision, waivers, waiver_sha)
+    keys = (*V41_BINDINGS, 'review_phase', 'review_receipt', 'review_sha256', 'proposal_path', 'proposal_sha256')
+    if (any(approval[key]!=resolution[key] for key in keys)
+            or resolution['binding'][1]!=pilot.token(proposed)
+            or actual['decision'] not in ('APPROVE', 'APPROVE_WITH_CAVEATS')):
+        raise pilot.RecoveryHold('v4.1 批准记录与签名裁决不一致')
     return actual
 
 
@@ -217,6 +476,8 @@ def protocol_for(job, design, approval, source_id):
         ledger_market='CN',currency='CNY',drawdown_scope=design.get('drawdown_scope','other'),
         rule_contract=design['rule_contract'],v1_preflight=plan,
         approval_review_sha256=approval['review_sha256'],**{key:approval[key] for key in BINDING_FIELDS})
+    if approval.get('contract_version')=='v4.1':
+        protocol.update(V41)
     if uses_proxy:
         path = job/f'{market.FOLDER}/approved-proxy-evidence.json'
         if not path.is_file():
@@ -229,6 +490,8 @@ def protocol_for(job, design, approval, source_id):
 
 def finish(job, preflight, source_id, pending):
     work = job/'dual-design'
+    if review_contract(work)==V41 and read_json(inside(work, PENDING))!=pending:
+        raise pilot.RecoveryHold('v4.1 续办的待批准记录与落盘裁决不一致')
     proposed,verdict = approval_evidence(job,pending)
     try:
         windows = market.formal_windows(job,preflight,proposed,pilot.token(proposed))
@@ -268,10 +531,15 @@ def prepare(job, context, call, preflight, source_id, auction_policy):
     work = job/'dual-design'
     if preflight is None or not source_id:
         raise pilot.RecoveryHold('v4 首审核证或候选身份缺失')
+    v41 = review_contract(work)==V41
     if (work/APPROVAL).is_file():
         approved = read_json(work/APPROVAL)
         design = pilot.read_expected(work/'design_spec.json',approved['design_sha256'])
         verdict = match(job,check_research_freeze(job,source_id),design)
+        if v41 and (work/PENDING).is_file():
+            pending = read_json(work/PENDING)
+            if any(pending[key]!=approved[key] for key in (*V41_BINDINGS, 'resolution_sha256')):
+                raise pilot.RecoveryHold('v4.1 待批准与批准记录的量化裁决绑定不一致')
         (work/PENDING).unlink(missing_ok=True)
         (work/'coverage_pending.json').unlink(missing_ok=True)
         return design,approved['design_sha256'],verdict['advisories']
@@ -282,8 +550,13 @@ def prepare(job, context, call, preflight, source_id, auction_policy):
     initial = digest(inside(work,market.FILE))
     pages = pages_for(job,context)
     prior,carry,seen,previous,prefix = [],[],{},None,''
+    prior_ref,prior_verdict = None,{}
+    if v41:
+        waivers,waiver_sha = current_waivers()
     seed_path = work/'supplemental-design-repair.json'
     if seed_path.is_file():
+        if v41:
+            raise pilot.RecoveryHold('v4.1 增量评审须由已签名的本轮流水线前轮裁决续接')
         seed = read_json(seed_path)
         previous = pilot.read_expected(inside(work,seed['previous_design']),seed['previous_design_sha256'])
         if seed['source_sha256']!=source or not pilot.conforms(previous,pilot.CONTRACT_V4_DESIGN):
@@ -306,17 +579,25 @@ def prepare(job, context, call, preflight, source_id, auction_policy):
         '按实际资产填写 drawdown_scope。planned 日期只是建议，正式窗口由程序按已核覆盖生成。'
         '禁止全量探测、净值回放和调参。\n'
         + json.dumps(dict(execution_profile_id=PROFILE_ID,profile=profile,preflight=projection),ensure_ascii=False))
+    if v41:
+        design_context += ('\n若确需竞价数据，明确在 execution 声明对应 required 布尔标志，'
+                           '或在 data_dependencies 逐项声明 field 和 required。')
     for revision in range(3):
         phase = f'{prefix}design-{revision}'
         validation = dict(pages=pages,prior=prior)
+        if v41:
+            validation.update(V41)
         design, draft = call(work,phase,'gemini',context+'\n'+design_context+
             '\n上一版、未关闭硬伤和历史问题编号：'+json.dumps([previous,prior,seen],ensure_ascii=False),
-            pilot.CONTRACT_V4_DESIGN,[source,initial,revision,pilot.token(prior)],allow_write=True,
+            pilot.CONTRACT_V4_1_DESIGN if v41 else pilot.CONTRACT_V4_DESIGN,
+            [source,initial,revision,pilot.token(prior)],allow_write=True,
             validate=partial(pilot.validate_observed_output,'v4_design',validation))
         validate_design(design,validation)
         binding = [source,pilot.token(design)]
         phase = f'{prefix}review-{revision}'
         feedback = FIRST_REVIEW if previous is None else INCREMENTAL_REVIEW
+        if v41:
+            feedback = V41_REVIEW if previous is None else INCREMENTAL_REVIEW+'\n'+V41_REVIEW
         review_context = context+'\n'+feedback+'\n'+design_context+'\n'
         if not auction_policy['blocking_allowed']:
             review_context += '程序未核证 09:25 竞价硬要求；核查草案是否额外引入该硬门槛。\n'
@@ -325,39 +606,87 @@ def prepare(job, context, call, preflight, source_id, auction_policy):
         review_context += json.dumps(dict(design=design,previous=previous,changed=changed,
                                           prior=prior,carry=carry,seen_ids=seen,pages=pages),ensure_ascii=False)
         validation = dict(pages=pages,seen_ids=seen,carry=[issue['issue_id'] for issue in carry])
-        review,receipt = call(work,phase,'codex',review_context,pilot.CONTRACT_V4_REVIEW,binding,
-            validate=partial(pilot.validate_observed_output,'v4_review',validation))
+        schema = pilot.CONTRACT_V4_REVIEW
+        review_check = partial(pilot.validate_observed_output,'v4_review',validation)
+        if v41:
+            schema = pilot.CONTRACT_V4_1_REVIEW
+            binding = v41_binding(source, design, prior_ref, waiver_sha, auction_policy['blocking_allowed'])
+            validation = v41_validation(pages, design, prior_verdict, waivers, auction_policy['blocking_allowed'])
+            review_check = partial(pilot.validate_observed_output,'v4.1_review',dict(pages=pages))
+        review,receipt = call(work,phase,'codex',review_context,schema,binding,validate=review_check)
         if read_json(receipt)['binding']!=binding:
             raise pilot.Pending('拒绝错版 v4 方案评审回执')
         verdict = resolve_review(review,**validation)
-        if (not auction_policy['blocking_allowed'] and source_grounding.ungrounded_auction_rule(
+        if (not v41 and not auction_policy['blocking_allowed'] and source_grounding.legacy_ungrounded_auction_rule(
                 design['rule_contract']['execution']['rule'])):
             if not any(issue['field']=='rule_contract.execution.auction_requirement' for issue in verdict['blockers']):
                 raise pilot.Pending('需纠正竞价硬门槛，缺少原文执行证据或用户授权')
         resolution = work/f'{prefix}review-resolution-{revision}.json'
-        immutable_json(resolution,dict(verdict,binding=binding,review_sha256=digest(receipt)))
+        proposal = work/f'{prefix}proposal-{revision}.json'
+        review_sha = digest(receipt)
+        review_path = receipt.relative_to(work).as_posix()
+        bindings = {}
+        if v41:
+            arbitration = None
+            if verdict['decision']=='NEEDS_ARBITRATION':
+                arbitration,verdict = arbitrate(job, call, context, phase, design, binding, review_sha,
+                                                review, verdict, validation)
+            bindings = dict(**V41, prior_resolution_ref=prior_ref, arbitration_receipt=arbitration,
+                            waivers_sha256=waiver_sha, waived_findings=verdict['waived'])
+            immutable_json(proposal,design)
+            immutable_json(resolution,dict(verdict, **bindings, binding=binding, review_sha256=review_sha,
+                review_phase=phase, review_receipt=review_path, proposal_path=proposal.name,
+                proposal_sha256=digest(proposal), auction_blocking_allowed=auction_policy['blocking_allowed']))
+            prior_ref = dict(path=resolution.name, sha256=digest(resolution))
+            prior_verdict = verdict
+        else:
+            immutable_json(resolution,dict(verdict,binding=binding,review_sha256=review_sha))
         if not verdict['blockers']:
-            proposal = work/f'{prefix}proposal-{revision}.json'
             immutable_json(proposal,design)
             pending = dict(source_sha256=source,preflight_sha256=initial,proposal_path=proposal.name,
-                proposal_sha256=digest(proposal),review_phase=phase,review_sha256=digest(receipt),
-                review_receipt=receipt.relative_to(work).as_posix(),resolution_path=resolution.name,
+                proposal_sha256=digest(proposal),review_phase=phase,review_sha256=review_sha,
+                review_receipt=review_path,resolution_path=resolution.name,
                 resolution_sha256=digest(resolution),design_receipt=draft.relative_to(work).as_posix(),
-                revisions=revision)
-            approval_evidence(job,pending)
+                revisions=revision,**bindings)
+            if not v41:
+                approval_evidence(job,pending)
             immutable_json(work/PENDING,pending)
             return finish(job,preflight,source_id,pending)
         previous,prior,carry,seen = design,verdict['blockers'],verdict['advisories'],verdict['seen_ids']
+        if v41:
+            carry = [*carry, *verdict['waived'], *verdict['filtered_noise']]
     remaining = '、'.join(item['issue_id'] for item in prior)
     raise pilot.Pending(f'三轮方案评审后仍有硬伤（{remaining}），未冻结方案')
 
 
+def arbitrate(job, call, context, phase, design, binding, review_sha, review, verdict, validation):
+    work = job/'dual-design'
+    phase = phase.replace('review-', 'arbitrate-', 1)
+    candidates = verdict['needs_arbitration']
+    arb_binding = arbitration_binding(binding, review_sha, candidates)
+    source = job/'source.txt'
+    text = source.read_text(encoding='utf-8-sig') if source.is_file() else context
+    parts = re.split(r'^--- PDF 第 (\d+) 页 ---\s*$',text,flags=re.M)
+    cited = {str(page) for issue in candidates for page in issue['original_pages']}
+    excerpts = {page: content.strip() for page,content in zip(parts[1::2],parts[2::2]) if page in cited}
+    instruction = ARBITRATION_PROMPT+'\n'+json.dumps(
+        dict(design=design, findings=candidates, original_pages=excerpts), ensure_ascii=False)
+    schema = pilot.CONTRACT_V4_1_ARBITRATION
+    _,receipt = call(work,phase,'codex',instruction,schema,arb_binding)
+    path,sha256 = receipt.relative_to(work).as_posix(),digest(receipt)
+    answer,signature = confirmed_response(job,phase,path,sha256,schema,arb_binding)
+    final = resolve_review(review, **validation, arbitration=answer)
+    return dict(path=path, sha256=sha256, request_sha256=signature, answer=answer),final
+
+
 def match(job, protocol, design=None):
     work = job/'dual-design'
-    if (read_json(inside(work,VERSION_FILE))!={'version':VERSION}
-            or protocol.get('design_contract_version')!=VERSION):
+    versions = review_contract(work)
+    if protocol.get('design_contract_version')!=VERSION:
         raise ValueError('v4 设计合同版本缺失或不一致')
     approved = read_json(inside(work,APPROVAL))
+    if versions==V41 and any(protocol.get(key)!=value for key,value in versions.items()):
+        raise pilot.RecoveryHold('v4.1 冻结协议评审版本不一致')
     proposed,verdict = approval_evidence(job,approved)
     final = pilot.read_expected(inside(work,'design_spec.json'),approved['design_sha256'])
     if design is not None and final!=design:
@@ -381,7 +710,7 @@ def match(job, protocol, design=None):
 
 
 def enforce_guards(job, book, protocol):
-    from account_checks import AccountMismatch
+    from account_checks import AccountMismatch, GuardReplay
 
     try:
         if not applies(job,protocol):
@@ -399,6 +728,7 @@ def enforce_guards(job, book, protocol):
         if set(evidence)!={guard['issue_id'] for guard in guards}:
             raise ValueError('守卫核验清单与签名裁决不一致')
         form = protocol['formal_replay_window']
+        replay = None
         for guard in guards:
             guard_id,params = guard['guard_id'],guard['guard_params']
             validate_guard(guard_id,params)
@@ -408,6 +738,9 @@ def enforce_guards(job, book, protocol):
             if name==GUARD_EVIDENCE or name not in seal:
                 raise ValueError(f'{guard_id} 缺独立且已封存的事件覆盖')
             if window['start']<=window['end']:
-                check_split_evidence(read_json(inside(book,name)),window,params)
+                definition = GUARD_REGISTRY[guard_id]
+                if definition.needs_replay_account and replay is None:
+                    replay = GuardReplay.read(book, protocol, seal)
+                definition.verify(read_json(inside(book,name)), window, params, replay=replay)
     except (OSError,ValueError,KeyError,TypeError,AttributeError,pilot.Pending) as exc:
         raise AccountMismatch(f'v4 运行时守卫拦截：{exc}') from exc

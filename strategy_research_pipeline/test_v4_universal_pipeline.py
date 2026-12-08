@@ -105,8 +105,15 @@ def models(design,findings,calls):
     return call
 
 
+def use_legacy_v4(job):
+    work = job/'dual-design'
+    work.mkdir(exist_ok=True)
+    save_json(work/v4.VERSION_FILE, {'version': 4})
+
+
 def prepare(candidate,findings=()):
     job,calendar,days = candidate
+    use_legacy_v4(job)
     facts = market.prepare(job,calendar,date(2026,7,6),universal=True)
     calls = []
     reply = models(proposal(),list(findings),calls)
@@ -305,6 +312,7 @@ def test_interrupted_final_approval_reuses_durable_protocol(candidate,monkeypatc
 
 def test_runner_queues_same_candidate_as_data_retry_and_resumes_its_signed_design(candidate,monkeypatch):
     job,calendar,days = candidate
+    use_legacy_v4(job)
     calls = []
     offline_models = models(proposal(),[],calls)
     orig_prepare = pilot.prepare_design
@@ -525,6 +533,7 @@ def test_program_verdict_and_cross_round_issue_identity():
 
 def test_v4_incremental_review_uses_changelog_and_preserves_prior_advisory(candidate):
     job,calendar,days = candidate
+    use_legacy_v4(job)
     facts = market.prepare(job,calendar,date(2026,7,6),universal=True)
     original = proposal()
     fixed = deepcopy(original)

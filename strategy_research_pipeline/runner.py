@@ -2185,6 +2185,15 @@ def staged_research(db, row, job, source_id, phase, context, replay_context, fee
                                '事件 JSON 记录 status=verified、scope（指定 symbol 或 all_replay_symbols）、'
                                'coverage_start/coverage_end 以及 events（symbol、ex_date、split_factor）。'
                                '覆盖或事件值未经核验时不得填成已验证。')
+            if design_v4.review_contract(job/'dual-design')==design_v4.V41:
+                replay_context += (
+                    '\nv4.1 的每个守卫按签名 guard_id 使用独立封存的覆盖证据。'
+                    '停牌公司行为的 events 列 symbol、ex_date、record_date、id、source、reference_price、'
+                    'reference_source 及 share_factor 和/或 cash_per_share。'
+                    '停牌行情须封存 suspended、close 和对应 reference_source，同日归并流水以 action_id 对应 id。'
+                    '退市覆盖的 events 列 symbol、date、source，另封存 liquidation_terms 及其原始公告。'
+                    'account_evidence.json 提供 quotes、liquidation_terms、positions、fills 和 events 路径。'
+                    '持仓、成交和权益流水是回放输出。守卫将这些输出与独立封存输入求交。')
         if facts is not None:
             handoff = ('\n本机首审核证：从当前候选目录 dual-design/review-preflight.json 及其指向的相对文件读取已验真的数据。'
                        '其行情原价用于限价、成交、份额与现金核账，复权因子用于信号。'
