@@ -103,3 +103,18 @@ GUARD_REGISTRY = MappingProxyType({
     SUSPENDED_ACTION_GUARD: RuntimeGuard(validate_symbol_params, check_suspended_actions, True),
     DELIST_GUARD: RuntimeGuard(validate_symbol_params, check_delist_events, True),
 })
+
+
+NON_FATAL_EDGE_POLICIES = MappingProxyType({
+    'policy_version': 'cn_a_share_non_fatal_edges_v1',
+    'principle': '仅对硬红线（未来函数/前视泄露、资金持仓错账、核心行情整段缺失）硬中止；以下常见A股极小边界一律按确定性交易所规则自动处理并写入 non_fatal_edge_warnings.json 留痕，绝不中断主回测与V1筛选。',
+    'suspended_same_day_corp_action': '停牌且同日除权除息时，优先用当日官方涨跌停中值 (upper+lower)/2，否则按 (最近有效收盘价 - 每股现金分红) / (1 + 送转比例) 估算除权参考价作为当日盯市估值，留痕放行。',
+    'suspended_or_unpriced_held_mark': '持仓股停牌或个别交易日缺收盘价时，沿用最近有效估值（若发生除权则用除权参考价），留痕放行。',
+    'fractional_stock_distribution': '送转股出现小数零股时按整数向下取整 (ROUND_DOWN) 入账，余数留痕放行。',
+    'delisting_without_sealed_recovery': '持仓退市缺清算回执时，按最后有效收盘价（或保守0回收告警）平仓结算并留痕放行。',
+    'non_material_gap_on_held': '单只持仓个别非关键辅助字段缺失时记录告警并继续，不中断整组回测。',
+})
+
+
+def non_fatal_edge_policies():
+    return dict(NON_FATAL_EDGE_POLICIES)
