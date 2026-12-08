@@ -10,7 +10,7 @@ import re
 
 import pandas as pd
 
-from execution_profiles import cash_release_session, standard_profile
+from execution_profiles import PROFILE_ID, cash_release_session, standard_profile
 from v1_handoff import check_replay_seal, digest, expected_sessions, inside, read_json
 
 
@@ -485,7 +485,9 @@ def check_charges(fills, path, money):
 def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=None):
     """Rebuild balances from transaction quantities, charges and corporate actions."""
     sealed = check_replay_seal(job,protocol)
-    standard = protocol.get('design_contract_version')==4
+    standard = (protocol.get('design_contract_version')==4
+                or (protocol.get('smooth_contract_version')==42
+                    and protocol.get('execution_profile_id')==PROFILE_ID))
     spec = read_json(inside(job,'account_evidence.json'))
     if not isinstance(spec,dict):
         raise ValueError('缺少结构化的成交与核账清单')
