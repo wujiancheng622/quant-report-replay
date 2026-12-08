@@ -38,6 +38,7 @@ S4 = 'S4_DUAL_AUDIT_READY'
 STATE = 'pipeline_state.json'
 ACTIVE = (S1, S2, S3, S4)
 OUTPUTS = ('ledger.csv', 'trades.csv', 'positions.csv', 'account_evidence.json')
+CACHE_DIRECTORIES = frozenset({'.deps', '.tmp', '__pycache__', '.pytest_cache', '.pip-cache'})
 SECRET = re.compile(
     r'(?i)\b(?:sk-[\w-]{12,}|xox[a-z]-[\w-]{12,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]+)'
     r'|(?:bearer\s+|(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password)'
@@ -272,7 +273,7 @@ def mount_inputs(job, config):
 
 
 def verify_mounted(work, mounted):
-    if any(handoff.digest(child(work, name, file=True)) != token for name, token in mounted.items()):
+    if any(handoff.digest(delivery_file(work, name)) != token for name, token in mounted.items()):
         raise ValueError('只读数据、源文或配置指纹变动')
 
 
@@ -282,6 +283,39 @@ def validate_tree(work):
             path = child(work, (Path(parent)/name).relative_to(work))
             if name in files:
                 plain_file(path)
+        directories[:] = [name for name in directories if os.path.normcase(name) not in CACHE_DIRECTORIES]
+
+
+def delivery_file(work, name):
+    path = child(work, name, file=True)
+    # Resolve filesystem aliases as well as screening the spelling in the manifest.
+    for relative in (path.relative_to(work), path.resolve().relative_to(work.resolve())):
+        if any(os.path.normcase(part) in CACHE_DIRECTORIES for part in relative.parts[:-1]):
+            raise ValueError(f'交付清单不能引用缓存目录：{name}')
+    return path
+
+
+def verify_replay_input_paths(work):
+    # Fingerprints alone cannot detect hard links or in-tree symlinks.
+    manifest = json_object(child(work, 'replay_inputs.json', file=True))
+    seal = json_object(child(work, 'replay_seal.json', file=True))
+    protocol = json_object(child(work, 'protocol.json', file=True))
+    freeze = json_object(child(work, 'freeze_receipt.json', file=True))
+    names = [manifest['entrypoint'], *manifest['files'], *seal['files'], *freeze.get('proxy_files', {})]
+    plan = protocol['v1_preflight']
+    if plan.get('calendar_path'):
+        names.append(plan['calendar_path'])
+    if handoff.declared_proxy_use(protocol):
+        names.extend(handoff.proxy_approval(protocol)['files'])
+    sample_plan = child(work, 'replay_sample_plan.json')
+    if sample_plan.is_file():
+        for case in json_object(sample_plan)['cases']:
+            names.extend(case['source'].get('files', []))
+    sample_freeze = child(work, 'replay_sample_freeze.json')
+    if sample_freeze.is_file():
+        names.extend(json_object(sample_freeze)['references'])
+    for name in dict.fromkeys(names):
+        delivery_file(work, name)
 
 
 def session_prompt(job, work):
@@ -368,6 +402,7 @@ def ready(work, candidate, mounted):
     columns = json_object(child(work, 'data_columns_checked.json', file=True))
     if not columns:
         raise ValueError('缺数据列与单位的核对结果')
+    verify_replay_input_paths(work)
     protocol = handoff.check_research_freeze(work, candidate)
     if (protocol.get('execution_profile_id') != execution_profiles.PROFILE_ID
             or protocol.get('smooth_contract_version') != 42 or 'design_contract_version' in protocol
@@ -498,14 +533,14 @@ def verify_outputs(work, sealed):
     if spec['fills'] != 'trades.csv' or spec['positions'] != 'positions.csv':
         raise ValueError('核账必须使用正式 trades.csv 和 positions.csv')
     for key in ('quotes', 'fee_schedule'):
-        relative = child(work, spec[key], file=True).relative_to(work).as_posix()
+        relative = delivery_file(work, spec[key]).relative_to(work).as_posix()
         if relative not in sealed:
             raise ValueError(f'{key} 缺正式回放前封存的输入指纹')
     names = {*OUTPUTS, *(spec[key] for key in ('events', 'quotes', 'fee_schedule'))}
     for key in ('cash_actions', 'liquidation_terms'):
         if spec.get(key):
             names.add(spec[key])
-    return {name: handoff.digest(child(work, name, file=True)) for name in sorted(names)}
+    return {name: handoff.digest(delivery_file(work, name)) for name in sorted(names)}
 
 
 def live_replay(job, work, config):
@@ -526,6 +561,7 @@ def replay_and_score(job, config, state):
     request = json_object(child(job, 'implementation.json', file=True))
     validate_tree(work)
     verify_mounted(work, mounted)
+    verify_replay_input_paths(work)
     if managed_replay.request_for(work, job.name) != request:
         raise ValueError('主回放前封存指纹不一致')
 
@@ -541,6 +577,7 @@ def replay_and_score(job, config, state):
             live_replay(job, work, config)
     validate_tree(work)
     verify_mounted(work, mounted)
+    verify_replay_input_paths(work)
     if managed_replay.request_for(work, job.name) != request:
         raise ValueError('主回放期间源文、代码或数据变化')
     outputs = verify_outputs(work, request['files'])

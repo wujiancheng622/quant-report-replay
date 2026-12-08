@@ -52,9 +52,10 @@ def initialize(tmp_path, fields, source=SOURCE):
     return job
 
 
-def implement_book(work, candidate, *, growth, gap_capital=None, suspended=True, paper_execution=False):
+def implement_book(work, candidate, *, growth, gap_capital=None, suspended=True, paper_execution=False,
+                   extra_inputs=(), calendar_path='calendar.json'):
     plan = dict(planned_start='2018-01-02', planned_end='2025-05-23',
-                calendar_path='calendar.json', ledger_path='ledger.csv',
+                calendar_path=calendar_path, ledger_path='ledger.csv',
                 date_column='date', equity_column='equity',
                 initial_capital=gap_capital or 10000, cost_profile='test fee schedule', proxy_used=False,
                 ledger_market='CN')
@@ -66,7 +67,7 @@ def implement_book(work, candidate, *, growth, gap_capital=None, suspended=True,
                                   rule='test fixture rule', basis='fixture')
                         for key in smooth.handoff.RULE_FIELDS}))
     days = list(pd.bdate_range(plan['planned_start'], plan['planned_end']).strftime('%Y-%m-%d'))
-    save(work/'calendar.json', days)
+    save(work/calendar_path, days)
     smooth.handoff.seal_research(work, candidate, require_calendar=True)
     save(work/'data_columns_checked.json', {'fixture.parquet': {'trade_date': 'YYYYMMDD'}})
     write(work/'replay_strategy.py', '''
@@ -111,7 +112,7 @@ Path(args.sample_output).write_text(json.dumps({
     save(work/'cash_actions.json', dict(coverage=[dict(symbol=SYMBOL, start=days[0], end=days[-1],
         source='data/fixture.parquet')], actions=actions))
     names = ['replay_strategy.py', 'quotes.parquet', 'fee_schedule.csv', 'cash_actions.json',
-             'data/fixture.parquet', 'data_columns_checked.json']
+             'data/fixture.parquet', 'data_columns_checked.json', *extra_inputs]
     save(work/'replay_inputs.json', dict(entrypoint=names[0], execution=smooth.managed_replay.POLICY, files=names))
     smooth.handoff.freeze_sample(work, candidate)
     smooth.handoff.seal_replay(work, candidate)
@@ -242,6 +243,62 @@ def test_live_cli_cold_start_reaches_stage2_and_accepts_fetched_data(tmp_path, m
     assert 'data/fixture.parquet' in smooth.json_object(job/'implementation.json')['files']
     assert 'data/fixture.parquet' not in smooth.json_object(job/'mounted_inputs.json')
     assert not list(data.iterdir())
+
+
+@pytest.fixture
+def stage2_workspace(tmp_path):
+    job = initialize(tmp_path, ['calendar'])
+    assert smooth.tick(job)['state'] == smooth.S2
+    work, mounted = smooth.mount_inputs(job, smooth.json_object(job/'config.json'))
+    return work, job.name, mounted
+
+
+@pytest.mark.parametrize('directory', ['.deps', '.tmp', 'scratch/__pycache__', '.pytest_cache', '.pip-cache'])
+def test_stage2_ignores_unlisted_cached_hardlinks(tmp_path, stage2_workspace, directory):
+    work, candidate, mounted = stage2_workspace
+    implement_book(work, candidate, growth=0)
+    original = tmp_path/'dependency.whl'
+    write(original, 'fixture wheel')
+    cache = work/directory
+    cache.mkdir(parents=True)
+    os.link(original, cache/original.name)
+
+    request = smooth.ready(work, candidate, mounted)
+    assert request['argv'] == ['-B', 'replay_strategy.py']
+    assert f'{directory}/{original.name}' not in request['files']
+
+
+@pytest.mark.parametrize('name', ['notes.txt', 'replay_strategy.py', '.deps/dependency.whl'])
+def test_stage2_rejects_hardlinks_in_workspace_or_sealed_inputs(tmp_path, stage2_workspace, name):
+    work, candidate, mounted = stage2_workspace
+    target = work/name
+    target.parent.mkdir(exist_ok=True)
+    extra_inputs = [name] if name.startswith('.deps/') else []
+    if name != 'replay_strategy.py':
+        write(target, 'fixture contents')
+    implement_book(work, candidate, growth=0, extra_inputs=extra_inputs)
+    original = tmp_path/target.name
+    target.rename(original)
+    os.link(original, target)
+
+    # Replacing a file with a hard link to the same bytes preserves every digest.
+    smooth.managed_replay.request_for(work, candidate)
+    with pytest.raises(ValueError, match=f'硬链接：{target.name}'):
+        smooth.ready(work, candidate, mounted)
+
+
+@pytest.mark.parametrize('reference', ['manifest', 'protocol'])
+def test_stage2_rejects_cache_paths_even_with_matching_seals(stage2_workspace, reference):
+    work, candidate, mounted = stage2_workspace
+    (work/'.tmp').mkdir()
+    write(work/'.tmp/dependency.whl', 'fixture wheel')
+    options = (dict(extra_inputs=['.tmp/dependency.whl']) if reference == 'manifest'
+               else dict(calendar_path='.tmp/calendar.json'))
+    implement_book(work, candidate, growth=0, **options)
+
+    smooth.managed_replay.request_for(work, candidate)
+    with pytest.raises(ValueError, match='交付清单不能引用缓存目录'):
+        smooth.ready(work, candidate, mounted)
 
 
 def test_non_live_still_requires_seed_parquet(tmp_path):
