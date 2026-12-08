@@ -1,0 +1,234 @@
+{
+  "schema_version": "data_source_capability_profile_v1",
+  "verified_at": "2026-12-08",
+  "verification_scope": "Live read-only probes against QMT 127.0.0.1:8002 (14 endpoints), Tushare Pro 5000-point account (77 APIs), and FtShare Free tier (168-item 3-source acceptance matrix from 2026-11-16 + live 2026-12-08 spot check). Trading ports 8001/8003 untouched; zero secrets stored.",
+  "sources": {
+    "qmt_8002": {
+      "name": "QMT Local Read-Only Market Gateway (port 8002)",
+      "endpoint": "http://127.0.0.1:8002",
+      "read_only": true,
+      "forbidden_ports": [8001, 8003],
+      "tier": "券商版 QMT (xtquant.xtdata 本地只读封装)",
+      "live_status": "verified_ok",
+      "verified_endpoints": [
+        "GET /health (role=market, connected=true, write_ready=false)",
+        "GET /api/v1/market_data (period=1d/1m/5m, dividend_type=none/front/back, stock/etf/index/cb)",
+        "POST /api/v1/market_data/batch",
+        "GET /api/v1/tick (query: stock_code; returns 5-level askPrice/bidPrice/askVol/bidVol)",
+        "GET /api/v1/sectors (33 sectors: 沪深A股/上证A股/深证A股/科创板/创业板/沪深ETF/沪深300/中证500/中证1000等)",
+        "GET /api/v1/sector_stocks (query: sector_name; e.g. 沪深A股=5225只)",
+        "GET /api/v1/instrument (PreClose/UpStopPrice/DownStopPrice/OpenDate/ExpireDate)",
+        "GET /api/v1/trading_calendar",
+        "GET /api/v1/trading_dates",
+        "GET /api/v1/dividends (30 rows sample for 000001.SZ)",
+        "GET /api/v1/financial/tables (8 tables: ASHAREBALANCESHEET, ASHAREINCOME, ASHARECASHFLOW, PERSHAREINDEX, CAPITALSTRUCTURE, SHAREHOLDER, TOP10HOLDER, TOP10FLOWHOLDER)",
+        "GET /api/v1/financial/status (5230 A-share local DAT files, newest mtime 2026-11-17)",
+        "POST /api/v1/financial/query (body: codes, tables, start_time, end_time, as_of; supports PIT as_of)",
+        "POST /api/v1/data/download"
+      ],
+      "broker_qmt_xtdata_limitations": [
+        "板块列表(如沪深A股)仅含当前存续标的，不含完整历史退市股，单独用作历史股票池会引入幸存者偏差",
+        "不提供历史每日市值/换手率/PE-PB估值面板、历史每日涨跌停价全市场表、中信/申万历史行业变动、两融/资金流/龙虎榜/一致预期",
+        "历史行情与财务需先触发本地下载落盘再读取；财务DAT文件需定期增量更新"
+      ]
+    },
+    "tushare_5000": {
+      "name": "Tushare Pro (付费 5000 积分套餐)",
+      "official_docs": "https://tushare.pro/document/1?doc_id=290",
+      "tier": "5000+ 积分 (500次/分钟，常规数据无每日总量上限)",
+      "live_status": "verified_ok",
+      "live_probe_counts": {
+        "total_tested": 77,
+        "ok_with_rows": 73,
+        "ok_empty": 1,
+        "permission_denied_40203": 3
+      },
+      "verified_ok_apis": [
+        "trade_cal", "stock_basic (L/D/P)", "namechange", "stock_company", "new_share",
+        "daily", "weekly", "monthly", "adj_factor", "daily_basic", "stk_limit", "suspend_d", "bak_daily", "stk_factor", "stk_factor_pro",
+        "income", "balancesheet", "cashflow", "fina_indicator", "dividend", "forecast", "express", "fina_audit", "fina_mainbz", "disclosure_date",
+        "index_classify (SW2021)", "index_member_all", "ci_index_member", "sw_daily", "ci_daily",
+        "index_basic", "index_daily", "index_weight", "index_dailybasic",
+        "fund_basic", "etf_basic", "fund_daily", "fund_adj", "fund_nav", "fund_div", "fund_share", "fund_portfolio",
+        "cb_basic", "cb_daily", "cb_issue", "cb_call", "cb_rate", "cb_share",
+        "margin", "margin_detail", "moneyflow", "moneyflow_hsgt", "hk_hold", "top_list", "top_inst",
+        "stk_holdernumber", "top10_holders", "top10_floatholders", "repurchase", "share_float", "pledge_stat",
+        "fut_basic", "fut_daily", "opt_basic", "shibor"
+      ],
+      "quota_or_trial_caveat_apis": [
+        "stk_mins (实测有返回，但官方属独立付费2000元/年权限，5000积分存在每日试用限额，批量分钟线应改用 QMT 8002)",
+        "cyq_perf / cyq_chips / broker_recommend / report_rc (实测有返回，但官方属10000积分特色数据档，存在每日试用限额)",
+        "hk_daily / us_daily (实测有返回，但美股日线官方属独立付费2000元/年权限，批量拉取受试用限额约束)"
+      ],
+      "verified_denied_40203_apis": [
+        "cb_price_chg (可转债转股价变动 — 官方独立权限 500元/年)",
+        "stk_auction (当日集合竞价 — 官方独立权限 500元/年)",
+        "yc_cb (中债国债收益率曲线 — 权限不足)"
+      ],
+      "official_paid_addons_not_included": [
+        "历史分钟全量(2000元/年)", "实时分钟(1000元/月)", "盘中实时日线/ETF实时参考IOPV",
+        "新闻资讯(1000元/年)", "公告全文与PDF(1000元/年)", "盘前股本(500元/年)",
+        "上证e互动/深证互动易(500元/年)", "券商研报全文库(500元/年)", "政策法规库(1000元/年)"
+      ]
+    },
+    "ftshare_free": {
+      "name": "FtShare 免费版 (market.ft.tech)",
+      "official_docs": "https://market.ft.tech/gateway/doc/",
+      "local_evidence": "D:\\src\\qmt_gate\\docs\\test-evidence\\ftshare-20261116\\三源168项核验矩阵.json",
+      "tier": "免费版 (168项全量免费接口清单)",
+      "live_status": "verified_ok_with_caveats",
+      "catalog_summary": {
+        "total_free_items": 168,
+        "http_200_count": 167,
+        "http_403_count": 1,
+        "http_403_items": ["定期报告列表 (/api/v2/market/data/announcements/periodic-reports)"],
+        "acceptance_breakdown": {
+          "限定用途通过": 19,
+          "局部对照，暂缓准入": 25,
+          "待准确性验收": 110,
+          "存在已知问题，暂缓准入": 13,
+          "免费账号不可用": 1
+        }
+      },
+      "approved_limited_use_19": [
+        "股票K线(不复权四价)", "股票复权因子(共同末日归一 ex_adj_factor)", "标的昨收价",
+        "交易日历(内地)", "股票分红记录(已实施现金分红复核)", "股票列表",
+        "ETFK线(已核实覆盖)", "ETF复权因子", "基金净值明细", "指数K线(固定后缀已核实窗口)",
+        "东方财富个股估值(收盘价/PE_TTM)", "CPI", "PMI", "PPI", "LPR", "SHIBOR日度利率", "SHIBOR报价日度",
+        "可转债历史K线", "可转债列表"
+      ],
+      "known_issues_do_not_use_as_primary": [
+        "A股现金流量表(不作为历史PIT财务主源)",
+        "申万行业日度指标(PE/PB加权口径差异)",
+        "融资融券明细及汇总(偿还额未通过)",
+        "股票IPO(PE与发行量口径差异)",
+        "期货合约历史K线(高低量仓与夜盘交易日偏差)",
+        "2016-12部分ETF存在缺口；000300.SH与000300.CSI早期窗口有差异"
+      ]
+    }
+  },
+  "quant_domains": {
+    "cn_trading_calendar": {
+      "status": "supported",
+      "primary": "tushare_5000:trade_cal",
+      "backup": ["qmt_8002:/api/v1/trading_calendar", "ftshare_free:time/trading-calendar"]
+    },
+    "a_share_universe_with_delisted": {
+      "status": "supported",
+      "primary": "tushare_5000:stock_basic(L/D/P)+namechange",
+      "backup": [],
+      "caveat": "QMT 8002 仅含当前存续5225只，严禁单用作历史无幸存者偏差股票池"
+    },
+    "a_share_daily_ohlcv_and_adj": {
+      "status": "supported",
+      "primary": "tushare_5000:daily+adj_factor",
+      "backup": ["qmt_8002:/api/v1/market_data", "ftshare_free:股票K线+股票复权因子"]
+    },
+    "a_share_daily_market_cap_turnover_valuation": {
+      "status": "supported",
+      "primary": "tushare_5000:daily_basic",
+      "backup": ["ftshare_free:东方财富个股估值(仅抽样核验)"]
+    },
+    "a_share_suspension_and_price_limits": {
+      "status": "supported",
+      "primary": "tushare_5000:suspend_d+stk_limit",
+      "backup": ["qmt_8002:suspendFlag+instrument(当日涨跌停)"]
+    },
+    "a_share_corporate_actions_dividends": {
+      "status": "supported",
+      "primary": "tushare_5000:dividend+adj_factor",
+      "backup": ["qmt_8002:/api/v1/dividends", "ftshare_free:stock-dividends"]
+    },
+    "a_share_pit_financial_statements": {
+      "status": "supported",
+      "primary": "tushare_5000:income+balancesheet+cashflow+fina_indicator(含ann_date/f_ann_date)",
+      "backup": ["qmt_8002:/api/v1/financial/query(5230只本地DAT，支持as_of)"],
+      "caveat": "FtShare 财务表不可作为历史PIT主源"
+    },
+    "a_share_industry_sw2021_history": {
+      "status": "supported",
+      "primary": "tushare_5000:index_classify(SW2021)+index_member_all+sw_daily",
+      "backup": ["ftshare_free:sw-industry/constituent-history(待准确性验收)"]
+    },
+    "a_share_industry_citic_history": {
+      "status": "supported",
+      "primary": "tushare_5000:ci_index_member+ci_daily",
+      "backup": []
+    },
+    "cn_index_daily_and_constituent_weights": {
+      "status": "supported",
+      "primary": "tushare_5000:index_daily+index_weight+index_dailybasic",
+      "backup": ["qmt_8002:/api/v1/market_data", "ftshare_free:指数K线"]
+    },
+    "cn_etf_and_fund_daily_nav_adj": {
+      "status": "supported",
+      "primary": "tushare_5000:etf_basic+fund_daily+fund_adj+fund_nav+fund_div",
+      "backup": ["qmt_8002:/api/v1/market_data", "ftshare_free:ETFK线+ETF复权因子+基金净值明细"]
+    },
+    "cn_convertible_bond_daily_and_terms": {
+      "status": "supported",
+      "primary": "tushare_5000:cb_basic+cb_daily+cb_issue+cb_call+cb_rate+cb_share",
+      "backup": ["qmt_8002:/api/v1/market_data", "ftshare_free:可转债历史K线+可转债列表"],
+      "caveat": "转股价历史变动 cb_price_chg 无权限(40203)"
+    },
+    "a_share_intraday_1m_5m_and_live_tick": {
+      "status": "supported",
+      "primary": "qmt_8002:/api/v1/market_data(1m/5m)+/api/v1/tick",
+      "backup": [],
+      "caveat": "Tushare stk_mins 属独立付费权限，批量分钟线必须走 QMT 8002"
+    },
+    "a_share_margin_moneyflow_toplist_holders": {
+      "status": "supported",
+      "primary": "tushare_5000:margin+margin_detail+moneyflow+moneyflow_hsgt+hk_hold+top_list+top_inst+top10_holders+repurchase+share_float+pledge_stat",
+      "backup": []
+    },
+    "cn_macro_rates": {
+      "status": "supported",
+      "primary": "tushare_5000:shibor",
+      "backup": ["ftshare_free:CPI/PMI/PPI/LPR/SHIBOR"],
+      "caveat": "中债国债收益率曲线 yc_cb 无权限(40203)"
+    },
+    "a_share_call_auction_history": {
+      "status": "unsupported",
+      "reason": "Tushare stk_auction 返回 40203(独立付费500元/年)；QMT 8002 与 FtShare 无全市场历史集合竞价库"
+    },
+    "cb_conversion_price_change_history": {
+      "status": "unsupported",
+      "reason": "Tushare cb_price_chg 返回 40203(独立付费500元/年)"
+    },
+    "cn_gov_bond_yield_curve_yc_cb": {
+      "status": "unsupported",
+      "reason": "Tushare yc_cb 返回 40203"
+    },
+    "sellside_consensus_analyst_estimates_bulk": {
+      "status": "partial_quota_limited",
+      "reason": "Tushare report_rc/broker_recommend 属10000积分特色数据，5000积分仅少量试用，不支持全市场历史一致预期面板"
+    },
+    "news_announcements_pdf_nlp_corpus": {
+      "status": "unsupported",
+      "reason": "Tushare 新闻/公告/研报全文为独立付费；FtShare 定期报告列表返回 403"
+    },
+    "level2_orderbook_tick_history": {
+      "status": "unsupported",
+      "reason": "仅 QMT 8002 提供盘中实时5档快照，无全市场历史L2逐笔委托/逐笔成交通道"
+    }
+  },
+  "west_cashflow_v2_field_check": {
+    "all_supported": true,
+    "covered_count": 11,
+    "total_count": 11,
+    "fields": {
+      "calendar/CN": "supported -> tushare_5000:trade_cal (backup: qmt_8002)",
+      "a_share_universe": "supported -> tushare_5000:stock_basic(L/D/P)+namechange",
+      "a_share_daily_ohlcv": "supported -> tushare_5000:daily (backup: qmt_8002)",
+      "a_share_turnover": "supported -> tushare_5000:daily_basic(turnover_rate/amount)",
+      "a_share_suspension": "supported -> tushare_5000:suspend_d",
+      "a_share_price_limits": "supported -> tushare_5000:stk_limit",
+      "a_share_corporate_actions": "supported -> tushare_5000:adj_factor+dividend (backup: qmt_8002:/api/v1/dividends)",
+      "a_share_daily_market_cap": "supported -> tushare_5000:daily_basic(total_mv/circ_mv)",
+      "pit_financial_cashflow_balance_sheet_income": "supported -> tushare_5000:cashflow+balancesheet+income+fina_indicator (backup: qmt_8002:/api/v1/financial/query)",
+      "pit_dividend_4y_history": "supported -> tushare_5000:dividend",
+      "industry_classification_history": "supported -> tushare_5000:ci_index_member(中信历史) + index_member_all(申万2021历史)"
+    }
+  }
+}
