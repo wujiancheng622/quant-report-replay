@@ -991,7 +991,7 @@ def replay_prompt(job):
         'Audit evidence must include locatable signal timing, execution and reconciliations. '
         'Do not synthesize missing raw data or guard receipts. Map each signed guard issue to its supplied '
         'guard event receipt in runtime_guard_evidence.json and include these inputs in replay_inputs.json. '
-        'Declare blocked if the required independent inputs are missing.\n'
+        'You MUST write the complete runnable Python replay entrypoint, replay_inputs.json, replay_sample_plan.json, and independent sample expectation files in this session, test --micro-sample, and return status=replay_ready. NEVER return status=blocked merely because you stopped before writing the code—only return blocked if a specific required raw data file or field is provably missing or corrupt.\n'
         + runner.REPLAY_SAMPLE_GUIDE + '\n'
         + runner.REPLAY_EVIDENCE + '\n'
         + json.dumps(protocol, ensure_ascii=False) + '\n'
