@@ -123,7 +123,7 @@ def finish_orphan(job, phase, request, lease):
     if not dispatch.is_file():
         return BUSY
     record = read_json(dispatch)
-    if (record.get('request_sha256')!=request['request_sha256'] or record.get('status')!='running'
+    if (record.get('request_sha256')!=request['request_sha256'] or record.get('status') not in ('running','timed_out')
             or 'deadline' not in record or time()<record['deadline']):
         return BUSY
     supervisor = record.get('supervisor')
@@ -143,6 +143,21 @@ def finish_orphan(job, phase, request, lease):
         return WAIT_EXPIRED
     signal_group(child,signal.SIGKILL)
     return BUSY
+
+
+def recover_only(job, phase, token):
+    """Revisit the original lease without launching another turn."""
+    import fcntl
+
+    try:
+        with (job/'.research_turn.lock').open('rb') as lease:
+            try:
+                fcntl.flock(lease,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return finish_orphan(job,phase,{'request_sha256':token},lease)
+    except FileNotFoundError:
+        pass
+    return 0
 
 
 def wait_for_turn(job, phase, request, receipt, command, advice, lease):
@@ -252,7 +267,12 @@ def run(job, phase, request):
 if __name__=='__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('phase')
+    parser.add_argument('--recover')
     args = parser.parse_args()
     if not PHASE_NAME.fullmatch(args.phase):
         parser.error('研究阶段名称无效')
+    if args.recover is not None:
+        if not re.fullmatch(r'[0-9a-f]{64}',args.recover):
+            parser.error('研究请求指纹无效')
+        sys.exit(recover_only(Path.cwd(),args.phase,args.recover))
     sys.exit(run(Path.cwd(),args.phase,json.load(sys.stdin)))

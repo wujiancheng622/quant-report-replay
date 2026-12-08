@@ -1,6 +1,7 @@
 """Run one sealed, offline Python replay in an unpublished copy of its inputs."""
 
 import argparse
+from contextlib import ExitStack
 import math
 import os
 from pathlib import Path
@@ -9,10 +10,13 @@ import shutil
 import signal
 import subprocess
 import sys
+from time import time
 from uuid import uuid4
 
 import pandas as pd
 
+from local_model_worker import finite_deadline, reclaim, try_lock, verified
+from research_turn import process_identity
 from v1_handoff import (
     check_replay_seal, check_research_freeze, digest, expected_sessions, inside, ledger_rows,
     read_json, save_json,
@@ -119,7 +123,7 @@ def published(job):
     return completed(job/BOOK,read_json(path),digest(path))
 
 
-def replay(book, request, log, lease, timeout):
+def replay(book, request, log, leases, timeout, pointer, state):
     # Use the WSL interpreter that ran the small sample. Give the new interpreter
     # the job's frozen files and a small runtime environment without data API keys.
     allowed = ('HOME','LANG','LC_ALL','PATH','SYSTEMROOT','TMP','TEMP','TMPDIR')
@@ -127,25 +131,56 @@ def replay(book, request, log, lease, timeout):
     with log.open('wb') as output:
         with subprocess.Popen([sys.executable,*request['argv']],cwd=book,stdin=subprocess.DEVNULL,
                               stdout=output,stderr=subprocess.STDOUT,start_new_session=True,env=env,
-                              pass_fds=(lease.fileno(),)) as process:
+                              pass_fds=tuple(lease.fileno() for lease in leases)) as process:
             try:
+                started = time()
+                save_json(pointer,dict(state,child=process_identity(process.pid),started_at=started,
+                                       deadline=started+timeout),durable=True)
                 returncode = process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
+            except (OSError, subprocess.TimeoutExpired) as exc:
                 try:
                     os.killpg(process.pid,signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 process.wait()
-                raise ValueError(f'程序回放超过 {timeout} 秒，已结束该次运行') from None
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    raise ValueError(f'程序回放超过 {timeout} 秒，已结束该次运行') from None
+                raise
     if returncode:
         raise ValueError(f'程序回放退出码 {returncode}')
+
+
+def recover_only(job, token, attempt):
+    work = job/WORK
+    try:
+        with (work/'worker.lock').open('rb') as lease:
+            if try_lock(lease):
+                return True
+            with (work/f'{attempt}.lock').open('rb') as attempt_lease:
+                if try_lock(attempt_lease):
+                    return False
+            state = read_json(work/'active.json')
+            deadline = state['deadline']
+            if (state['attempt'] != attempt or state['request_sha256'] != token
+                    or digest(work/'request.json') != token or not finite_deadline(deadline)
+                    or time() < deadline or not state.get('supervisor') or verified(state['supervisor'])
+                    or not verified(state['child']) or (job/BOOK/RECEIPT).exists()
+                    or (work/attempt/RECEIPT).exists()):
+                return False
+            failure = work/'failure.json'
+            if failure.is_file() and read_json(failure).get('request_sha256') == token:
+                return False
+            return reclaim(lease,state['child'])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def run(job, timeout=TIMEOUT_SECONDS):
     import fcntl
 
     work = job/WORK
-    with (work/'worker.lock').open('ab') as lease:
+    with ExitStack() as stack:
+        lease = stack.enter_context((work/'worker.lock').open('ab'))
         try:
             fcntl.flock(lease,fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -155,10 +190,10 @@ def run(job, timeout=TIMEOUT_SECONDS):
         if (job/BOOK).exists():
             published(job)
             return 0
-        if request!=request_for(job,request['source_id']):
-            raise ValueError('调度后的原文、冻结协议或回放输入发生变化')
         failure = work/'failure.json'
         if failure.is_file() and read_json(failure).get('request_sha256')==token:
+            if request!=request_for(job,request['source_id']):
+                raise ValueError('调度后的原文、冻结协议或回放输入发生变化')
             return 0
         pointer = work/'active.json'
         if pointer.is_file():
@@ -168,13 +203,22 @@ def run(job, timeout=TIMEOUT_SECONDS):
                 raise ValueError('回放接续记录无效')
             ready = work/name
             if previous.get('request_sha256')==token and (ready/RECEIPT).is_file():
+                if request!=request_for(job,request['source_id']):
+                    raise ValueError('调度后的原文、冻结协议或回放输入发生变化')
                 completed(ready,request,token)
                 ready.rename(job/BOOK)
                 return 0
         attempt = uuid4().hex
         book = work/attempt
         book.mkdir()
-        save_json(pointer,dict(attempt=attempt,request_sha256=token))
+        attempt_lease = stack.enter_context((work/f'{attempt}.lock').open('ab'))
+        fcntl.flock(attempt_lease,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        started = time()
+        state = dict(attempt=attempt,request_sha256=token,started_at=started,deadline=started+timeout,
+                     supervisor=process_identity(os.getpid()))
+        save_json(pointer,state)
+        if request!=request_for(job,request['source_id']):
+            raise ValueError('调度后的原文、冻结协议或回放输入发生变化')
         logfile = work/f'{attempt}.log'
         try:
             for name in request['files']:
@@ -183,7 +227,7 @@ def run(job, timeout=TIMEOUT_SECONDS):
                 shutil.copyfile(inside(job,name),target)
             if request_for(book,request['source_id'])!=request:
                 raise ValueError('工作副本与封存输入不一致')
-            replay(book,request,logfile,lease,timeout)
+            replay(book,request,logfile,(lease,attempt_lease),timeout,pointer,state)
             if request_for(book,request['source_id'])!=request or request_for(job,request['source_id'])!=request:
                 raise ValueError('回放期间封存输入发生变化')
             ledger,days = validate_ledger(book,request)
@@ -206,7 +250,13 @@ def run(job, timeout=TIMEOUT_SECONDS):
 if __name__=='__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--timeout',type=int,default=TIMEOUT_SECONDS)
+    parser.add_argument('--recover',nargs=2,metavar=('REQUEST','ATTEMPT'))
     args = parser.parse_args()
+    if args.recover is not None:
+        token, attempt = args.recover
+        if not re.fullmatch(r'[0-9a-f]{64}',token) or not re.fullmatch(r'[0-9a-f]{32}',attempt):
+            parser.error('回放请求或尝试编号无效')
+        sys.exit(0 if recover_only(Path.cwd(),token,attempt) else BUSY)
     if args.timeout<1:
         parser.error('回放时限必须为正秒数')
     sys.exit(run(Path.cwd(),args.timeout))

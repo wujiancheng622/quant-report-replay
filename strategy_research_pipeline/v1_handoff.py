@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from time import sleep
 import pandas as pd
 
 import replay_sample
@@ -39,7 +40,18 @@ def read_json(path):
 def atomic_text(path, content):
     tmp = path.with_name(f'.{path.name}.tmp')
     tmp.write_text(content, encoding='utf-8')
-    tmp.replace(path)
+    replace_file(tmp, path)
+
+
+def replace_file(tmp, path):
+    for delay in (.01, .02, .04, .08, None):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError as exc:
+            if delay is None or os.name != 'nt' or getattr(exc, 'winerror', None) not in (5, 32):
+                raise
+            sleep(delay)
 
 
 def save_json(path, value, *, durable=False):
@@ -52,7 +64,7 @@ def save_json(path, value, *, durable=False):
         stream.write(content)
         stream.flush()
         os.fsync(stream.fileno())
-    tmp.replace(path)
+    replace_file(tmp, path)
     if os.name!='nt':
         directory = os.open(path.parent,os.O_RDONLY | os.O_DIRECTORY)
         try:

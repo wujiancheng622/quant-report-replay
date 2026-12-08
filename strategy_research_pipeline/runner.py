@@ -366,6 +366,9 @@ def reopen_research(db, row, reason, study_brief):
     ))
     update(db,sha,retest=retest,pending_audit=None,status='queued',detail=reason,v1=None,net_cagr=None,mdd=None,
            mail='not_required',attempts=0,retry_after=0)
+    # File-only observers can follow this edge after the queue commit. A fresh
+    # queue read can still locate the new run if the process stops here.
+    save_json(previous/'next-retest-committed.json',dict(retest=retest))
     return job
 
 

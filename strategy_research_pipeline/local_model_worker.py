@@ -103,7 +103,7 @@ def launch(attempt, command, lease, state_path, state):
             return
         started = time()
         state.update(status='running', child=process_identity(child.pid), attempt=attempt.name,
-                     deadline=started + state['timeout'], last_progress=started)
+                     deadline=started + state['timeout'], started_at=started, last_progress=started)
         save_json(state_path, state, durable=True)
         metrics = attempt.parent/'dispatch_metrics.json'
         counts = read_json(metrics) if metrics.is_file() else {'attempt_count': 0, 'starts': []}
@@ -155,7 +155,7 @@ def run(parent, phase, provider, timeout):
                 return
         now = time()
         state = dict(status='checking', supervisor=process_identity(os.getpid()), child=None,
-                     attempt=None, deadline=now + timeout, last_progress=now, timeout=timeout)
+                     attempt=None, deadline=now + timeout, started_at=now, last_progress=now, timeout=timeout)
         save_json(path, state, durable=True)
         observation.unlink(missing_ok=True)
         try:
@@ -171,6 +171,29 @@ def run(parent, phase, provider, timeout):
                     observation.unlink(missing_ok=True)
 
 
+def recover_only(parent, phase, provider, attempt, token):
+    """Recover the original worker lease without arming a new request."""
+    prefix = parent/f'.{phase}-{provider}.wsl'
+    try:
+        with prefix.with_suffix('.wsl.lock').open('rb') as lease:
+            if try_lock(lease):
+                return True
+            state = read_json(prefix.with_suffix('.wsl.running.json'))
+            deadline = state['deadline']
+            if (state['status'] != 'running' or state['attempt'] != attempt
+                    or not finite_deadline(deadline) or time() < deadline
+                    or not verified(state['child']) or verified(state['supervisor'])):
+                return False
+            record = read_json(parent/f'{phase}-{provider}-{token[:20]}'/attempt/'dispatch.json')
+            return record.get('request_sha256') == token and reclaim(lease, state['child'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 if __name__ == '__main__':
-    parent, phase, provider, timeout = sys.argv[1:]
-    run(Path(parent), phase, provider, int(timeout))
+    if sys.argv[1] == '--recover':
+        _, parent, phase, provider, attempt, token = sys.argv[1:]
+        sys.exit(0 if recover_only(Path(parent), phase, provider, attempt, token) else 75)
+    else:
+        parent, phase, provider, timeout = sys.argv[1:]
+        run(Path(parent), phase, provider, int(timeout))

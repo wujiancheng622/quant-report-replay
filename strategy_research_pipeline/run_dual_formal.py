@@ -20,6 +20,7 @@ if PILOT == PROJECT or PILOT.is_relative_to(FORMAL):
 os.environ['QUANT_DUAL_PILOT'] = '1'
 
 import formal_publication
+import formal_observability as observation
 import runner
 from v1_handoff import inside, read_json, save_json
 
@@ -124,6 +125,7 @@ def work():
     owned = set(saved['sha256']) - excluded
     marker = PILOT/'browser-canary-source.json'
     active = None
+    writer = observation.HeartbeatWriter()
     with closing(runner.open_queue()) as db:
         save_json(roster,{'provider':PROVIDER,'sha256':sorted(owned)})
         db.execute("""CREATE TABLE IF NOT EXISTS formal_owner (
@@ -135,32 +137,65 @@ def work():
         runner.emit(f'正式 Gemini {PROVIDER} 已启动，PID {os.getpid()}，实现 {effort}，{mail_mode}')
         while not (FORMAL/'STOP').exists():
             enroll(db,owned,roster,excluded)
-            rows = {row['sha']:row for row in db.execute('SELECT * FROM queue') if row['sha'] in owned}
-            foreign = {sha for sha,row in rows.items() if not register_owner(db,row)}
-            rows = {sha:row for sha,row in rows.items() if sha not in foreign}
+            roster_rows = {row['sha']:row for row in db.execute('SELECT * FROM queue') if row['sha'] in owned}
+            foreign = {sha for sha,row in roster_rows.items() if not register_owner(db,row)}
+            rows = {sha:row for sha,row in roster_rows.items() if sha not in foreign}
             runner.recover_notifications(db)
             publications = publish_terminal(db,rows.values())
-            if active and (active not in rows or rows[active]['status'] in runner.END_STATES):
-                active = None
             if PROVIDER == 'web':
+                if active and (active not in rows or rows[active]['status'] in runner.END_STATES):
+                    active = None
                 reclaim_web_slots(db, owned-foreign, excluded, active)
-            if active is None:
-                available = [row for row in rows.values() if row['status'] not in runner.END_STATES]
-                recorded = read_json(marker).get('source_sha256') if PROVIDER=='web' and marker.is_file() else None
-                if available:
-                    active = min(available,key=lambda row:(row['sha']!=recorded,row['arrived']))['sha']
-                    if PROVIDER=='web':
+                if active is None:
+                    available = [row for row in rows.values() if row['status'] not in runner.END_STATES]
+                    recorded = read_json(marker).get('source_sha256') if marker.is_file() else None
+                    if available:
+                        active = min(available,key=lambda row:(row['sha']!=recorded,row['arrived']))['sha']
                         save_json(marker,{'source_sha256':active})
-            save_json(state,{'pid':os.getpid(),'updated':datetime.now().astimezone().isoformat(),
-                             'active':active,'provider':PROVIDER,'offline_email':offline_mail,
-                             'gemini_model':runner.dual_pilot.gemini_model(),'implementation_effort':effort,
-                             'queue':{sha:row['status'] for sha,row in rows.items()},
-                             'publication':publications,'workspace_conflicts':sorted(foreign)})
-            if active and rows[active]['retry_after']<=time.time():
-                if runner.process_candidate(rows[active],False) is False:
+            snapshot_fields = dict(pid=os.getpid(), updated=datetime.now().astimezone().isoformat(),
+                                   active=active, provider=PROVIDER, offline_email=offline_mail,
+                                   gemini_model=runner.dual_pilot.gemini_model(), implementation_effort=effort,
+                                   queue={sha:row['status'] for sha,row in rows.items()},
+                                   publication=publications, workspace_conflicts=sorted(foreign))
+            if PROVIDER == 'web':
+                save_json(state,snapshot_fields)
+                if active and rows[active]['retry_after']<=time.time():
+                    if runner.process_candidate(rows[active],False) is False:
+                        return
+                else:
+                    time.sleep(5)
+                continue
+
+            now = time.time()
+            deadlines = {sha: float(row['retry_after'] or 0) for sha,row in rows.items()
+                         if row['status'] not in runner.END_STATES}
+            try:
+                snapshot = observation.probe(runner.JOBS, roster_rows, observation.ShortProcess(), details=True)
+                active, row, recovery, delay = observation.select_local(roster_rows, active, snapshot, now, foreign=foreign)
+                blocked = active if observation.owned_leases(snapshot) else None
+                detail = observation.active_detail(runner.JOBS, roster_rows[active], snapshot, now,
+                                                   blocked=blocked is not None) if active else None
+            except observation.PROBE_ERRORS as exc:
+                # Unknown lock state cannot authorize a different candidate.
+                snapshot_fields['lock_probe_error'] = runner.safe_text(exc)
+                active = row = recovery = blocked = detail = None
+                delay = 5
+            snapshot_fields.update(active=active, heartbeat_at=now, blocked_by_live_lock=blocked,
+                                   waiting_retry=observation.waiting_retries(deadlines, now), active_detail=detail)
+            save_json(state,snapshot_fields)
+            if (FORMAL/'STOP').exists():
+                return
+            if row is not None:
+                result = writer.process(runner.JOBS, state, dict(row), deadlines,
+                                        lambda: runner.process_candidate(row,False))
+                if result is False:
                     return
+                if blocked and deadlines.get(active,0) > now:
+                    time.sleep(.5)
             else:
-                time.sleep(5)
+                if recovery is not None:
+                    observation.recover_lease(runner.JOBS, *recovery)
+                time.sleep(delay)
 
 
 def verify_provider_policy():

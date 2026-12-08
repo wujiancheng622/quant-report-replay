@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timezone
 from email.message import EmailMessage
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -750,6 +751,62 @@ def exit_proof(attempt):
     return meta['exit_code']
 
 
+def validate_observed_output(kind, context, value):
+    """Run the same phase check from a dispatch or its read-only observer."""
+    if kind == 'design':
+        validate_design({key: item for key, item in value.items() if key != 'market_request'},
+                        set(context['pages']))
+        if context['grounded']:
+            market = value['market_request']
+            codes = market['symbols']
+            if (len(codes)>10 or len(codes)!=len(set(codes)) or any(
+                    not re.fullmatch(r'\d{6}\.(SH|SZ)',code) for code in codes)
+                    or not 0<=market['warmup_sessions']<=1000):
+                raise Pending('可复算行情声明或预热窗口格式不符')
+    elif kind == 'review':
+        resolve_review(value, context['prior'], grounded=context['grounded'])
+    elif kind == 'health':
+        return summarize_health(value, **context)
+    else:
+        raise ValueError('未知阶段校验')
+
+
+def validate_observed_attempt(parent, phase, provider, pointer):
+    signature, name = pointer['request_sha256'], pointer['attempt']
+    if (not re.fullmatch(r'[0-9a-f]{64}', signature)
+            or not re.fullmatch(r'[0-9a-f]{16}', name)):
+        raise ValueError('观察指针缺请求或尝试身份')
+    root = parent/f'{phase}-{provider}-{signature[:20]}'
+    attempt = root/name
+    if (root.is_symlink() or attempt.is_symlink() or (root/'receipt.json').exists()
+            or (attempt/'failure.json').exists() or exit_proof(attempt) != 0):
+        raise ValueError('阶段已有终态或进程未成功退出')
+    record = read_json(attempt/'dispatch.json')
+    version = pointer['protocol_version']
+    require_protocol(record, version)
+    if record != pointer['record'] or record['request_sha256'] != signature:
+        raise ValueError('观察指针与当前派发不符')
+    instruction = (attempt/'input.txt').read_bytes().decode('utf-8')
+    schema = read_json(attempt/'schema.json')
+    fields = request_fields(phase, provider, record['model'], pointer['effort'], instruction,
+                            schema, record['binding'], pointer['skills'], version)
+    stage = parent/f'.{phase}-gemini-current.json'
+    if provider == 'gemini' and stage.is_file():
+        index = read_json(stage)
+        _, identity = stage_location(parent, phase, provider)
+        expected, _ = indexed_request(index, identity or index['identity'], fields, False)
+    else:
+        expected = token(fields)
+    if signature != expected or (attempt/'wire.bin').read_bytes() != cli_wire(provider, instruction):
+        raise ValueError('观察指针指向历史请求或提交内容不符')
+    kwargs = dict(pointer['validation'])
+    spec = kwargs.pop('validate')
+    validate = partial(validate_observed_output, *spec) if spec is not None else None
+    validate_attempt_output(attempt, phase, provider, record['model'], version, schema, 0,
+                            validate=validate, **kwargs)
+    return attempt
+
+
 def reuse_completed_attempt(root, phase, provider, instruction, schema, dispatch_record,
                             receipt_options, validation):
     version = receipt_options['protocol_version']
@@ -944,6 +1001,16 @@ def dispatch(parent, phase, provider, instruction, schema, binding, *, effort='h
             attempt = root/uuid.uuid4().hex[:16]
             saved = prepare(attempt)
             (attempt/'wire.bin').write_bytes(wire)
+            # A phase pointer identifies the exact attempt and its full
+            # validation contract even if the controller exits before commit.
+            pointer = parent/f'.{phase}-{provider}.wsl.request.json'
+            if validate is None or (isinstance(validate, partial) and validate.func is validate_observed_output):
+                spec = validate.args if validate is not None else None
+                save_json(pointer, dict(request_sha256=signature, attempt=attempt.name, record=saved,
+                                       protocol_version=version, effort=effort, skills=list(skills), prepared_at=time.time(),
+                                       validation=dict(validation, validate=spec)), durable=True)
+            else:
+                pointer.unlink(missing_ok=True)
             command = native_command(provider, effort if version == 2 or provider == 'codex' else None,
                                      attempt, deadline, allow_write, model=model)
             exit_code = None
@@ -1106,15 +1173,7 @@ def prepare_design(job, context, *, call=dispatch, preflight=None):
         source_text = job/'source.txt'
         page_text = source_text.read_text(encoding='utf-8') if source_text.is_file() else context
         pages = set(map(int,re.findall(r'^--- PDF 第 (\d+) 页 ---\s*$',page_text,re.M)))
-        def check_design(value):
-            validate_design({k:v for k,v in value.items() if k!='market_request'}, pages)
-            if grounded:
-                market = value['market_request']
-                codes = market['symbols']
-                if (len(codes)>10 or len(codes)!=len(set(codes)) or any(
-                        not re.fullmatch(r'\d{6}\.(SH|SZ)',code) for code in codes)
-                        or not 0<=market['warmup_sessions']<=1000):
-                    raise Pending('可复算行情声明或预热窗口格式不符')
+        check_design = partial(validate_observed_output, 'design', dict(pages=sorted(pages), grounded=grounded))
     else:
         check_design = None
     if (work / 'approved.json').is_file():
@@ -1199,7 +1258,8 @@ def prepare_design(job, context, *, call=dispatch, preflight=None):
         review_contract = ''
         if version in (2,3):
             review_contract = '\n逐项核对 handoff 中的原页、数据可知时点、覆盖证据、代理和最小验算。未知覆盖安排本地验证。'
-            review_options = {'validate': lambda result: resolve_review(result, prior,grounded=grounded)}
+            review_options = {'validate': partial(validate_observed_output, 'review',
+                                                  dict(prior=prior, grounded=grounded))}
         if grounded:
             review_contract += '\n'+review_preflight.REVIEW_GUIDANCE
         review, receipt = call(work, f'review-{revision}', 'codex',
@@ -1583,8 +1643,9 @@ def healthcheck(job, ledger, score, facts, output, *, call=dispatch):
               'assessments 仅写测试配置列出的四条，按提供的可复算指标判定。其他判项由脚本留未知。\n'
               + rubric + '\n' + json.dumps([facts, metrics, PROFILE], ensure_ascii=False) + '\n' + packet)
     profile_digest = digest(profile)
-    def assessment(value):
-        return summarize_health(value,protocol['strategy_id'],protocol['strategy_version'],metrics,profile_digest)
+    assessment = partial(validate_observed_output, 'health',
+                         dict(strategy=protocol['strategy_id'], version=protocol['strategy_version'],
+                              metrics=metrics, reference=profile_digest))
 
     paired = pair(output,'health',prompt,HEALTH,[facts['binding'],profile_digest],
                   skills=('quant-strategy-healthcheck',),call=call,validate=assessment)
