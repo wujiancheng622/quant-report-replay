@@ -482,7 +482,8 @@ def check_charges(fills, path, money):
             raise AccountMismatch(f'{fill.date} {fill.symbol} 实际扣费与冻结费率不一致')
 
 
-def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=None):
+def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=None, *,
+                      allow_small_suspended_valuation=False):
     """Rebuild balances from transaction quantities, charges and corporate actions."""
     sealed = check_replay_seal(job,protocol)
     standard = (protocol.get('design_contract_version')==4
@@ -614,6 +615,7 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
     gap_count = gap_days = 0
     gap_symbols = set()
     first_gap = largest_day = None
+    suspended_gaps_only = True
     for day,reported in zip(days,balances,strict=True):
         entries = posting[day]
         if (len({row[0] for row in entries})!=len(entries)
@@ -645,6 +647,7 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
             raise AccountMismatch(f'{day} 成交重算出的持仓名单与原账不同')
         market_value = 0.0
         gap_value = 0.0
+        prior_gap_count = gap_count
         holdings['on_date'][day] = dict(shares)
         for symbol,qty in shares.items():
             quantity,mark = recorded[symbol]
@@ -674,13 +677,14 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
                 # establish a verified mark for a subsequent suspended session.
                 marks.pop(symbol,None)
                 gap_count += 1
+                suspended_gaps_only = suspended_gaps_only and halted
                 gap_symbols.add(symbol)
                 gap_value += qty*mark
                 if first_gap is None:
                     first_gap = dict(date=day,symbol=symbol,reason=problem)
         day_exposure = dict(date=day,recorded_value=gap_value,
                             equity_fraction=float(gap_value/reported[2]) if gap_value else 0.0)
-        if gap_value:
+        if gap_count > prior_gap_count:
             gap_days += 1
             if largest_day is None or day_exposure['equity_fraction']>largest_day['equity_fraction']:
                 largest_day = day_exposure
@@ -708,14 +712,20 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
         raise
     except ValueError as exc:
         rights_gaps.append(str(exc))
+    valuation_warning = None
     if gap_count:
         impact = dict(position_days=gap_count,affected_days=gap_days,symbols=len(gap_symbols),
                       first_gap=first_gap,largest_day=largest_day,last_session=day_exposure)
-        raise ValuationEvidenceGap(impact,'。'.join(rights_gaps))
+        if (not allow_small_suspended_valuation or not suspended_gaps_only or rights_gaps
+                or largest_day['equity_fraction'] >= 0.01):
+            raise ValuationEvidenceGap(impact,'。'.join(rights_gaps))
+        valuation_warning = dict(code='small_suspended_valuation', impact=impact,
+                                 detail=str(ValuationEvidenceGap(impact)))
     if rights_gaps:
         raise ValueError('。'.join(rights_gaps))
     exposure = float((daily_volume_used/volume).max()) if len(daily_volume_used) else 0.0
     return dict(sessions=len(dates),fills=len(fills),events=len(events),max_daily_volume_fraction=exposure,
                 carried_suspended_marks=carried_marks, cash_actions_verified=True,
                 ledger_sha256=digest(ledger_path),inputs=sealed,
-                book_files={name:digest(path) for name,path in paths.items()},event_sources=event_sources)
+                book_files={name:digest(path) for name,path in paths.items()},event_sources=event_sources,
+                **({'account_error': None, 'valuation_warning': valuation_warning} if valuation_warning else {}))

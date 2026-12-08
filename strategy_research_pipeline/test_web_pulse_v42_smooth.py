@@ -1,7 +1,9 @@
-"""v4.2 stage, evidence and isolation regressions using candidate-local fixtures."""
+"""v4.2 live execution, stage and evidence regressions."""
 
 import argparse
 import os
+import subprocess
+import sys
 from time import monotonic
 
 import pandas as pd
@@ -34,16 +36,16 @@ def initialize(tmp_path, fields):
     smooth.initialize(job, argparse.Namespace(
         source_pdf=tmp_path/'source.pdf', source_text=tmp_path/'source.txt',
         brief=tmp_path/'brief.json', data=data, codex=tmp_path/'codex.exe',
-        model='test', wsl_runtime=None,
+        model='test',
     ))
     return job
 
 
-def implement_book(work, candidate, *, growth):
+def implement_book(work, candidate, *, growth, gap_capital=None, suspended=True):
     plan = dict(planned_start='2018-01-02', planned_end='2025-05-23',
                 calendar_path='calendar.json', ledger_path='ledger.csv',
                 date_column='date', equity_column='equity',
-                initial_capital=10000, cost_profile='test fee schedule', proxy_used=False,
+                initial_capital=gap_capital or 10000, cost_profile='test fee schedule', proxy_used=False,
                 ledger_market='CN')
     save(work/'protocol.json', dict(strategy_id=candidate, strategy_version='fixture-v1',
          source_kind='reconstruction', screening_scope='official', strategy_type='stocks',
@@ -80,15 +82,22 @@ Path(args.sample_output).write_text(json.dumps({
     closes = [10 + growth * index/(len(days)-1) for index in range(len(days))]
     if growth:
         closes[1] = 10
-    pd.DataFrame(dict(date=days, symbol=SYMBOL, open=closes, high=closes, low=closes, close=closes,
+    quotes = pd.DataFrame(dict(date=days, symbol=SYMBOL, open=closes, high=closes, low=closes, close=closes,
                       volume=100_000, upper=[price*1.1 for price in closes],
                       lower=[price*0.9 for price in closes], suspended=0, buy_min=100,
-                      buy_step=100, t_plus=1)).to_parquet(work/'quotes.parquet')
+                      buy_step=100, t_plus=1))
+    actions = []
+    if gap_capital is not None:
+        quotes.loc[2, 'suspended'] = int(suspended)
+        quotes.loc[2, 'close'] = float('nan')
+        actions.append(dict(id='dividend', symbol=SYMBOL, record_date=days[1], ex_date=days[2],
+                            pay_date='2025-06-01', cash_per_share=0.01, source='data/fixture.parquet'))
+    quotes.to_parquet(work/'quotes.parquet')
     write(work/'fee_schedule.csv', 'date,symbol,side,start,end,commission_rate,min_commission,'
           'tax_rate,other_rate,slippage_rate\n'
           f'{days[0]},{SYMBOL},buy,{days[0]},{days[-1]},0,0,0,0,0\n')
     save(work/'cash_actions.json', dict(coverage=[dict(symbol=SYMBOL, start=days[0], end=days[-1],
-        source='data/fixture.parquet')], actions=[]))
+        source='data/fixture.parquet')], actions=actions))
     names = ['replay_strategy.py', 'quotes.parquet', 'fee_schedule.csv', 'cash_actions.json',
              'data/fixture.parquet', 'data_columns_checked.json']
     save(work/'replay_inputs.json', dict(entrypoint=names[0], execution=smooth.managed_replay.POLICY, files=names))
@@ -96,17 +105,27 @@ Path(args.sample_output).write_text(json.dumps({
     smooth.handoff.seal_replay(work, candidate)
 
 
-def output_book(work, *, broken_account=False):
+def output_book(work, *, broken_account=False, valuation_gap=False):
     quotes = pd.read_parquet(work/'quotes.parquet')
     first, buy = quotes['date'].iloc[:2]
-    ledger = quotes[['date']].assign(equity=quotes['close'] * 1000, cash=0.0, receivable=0.0)
-    ledger.loc[0, ['equity', 'cash']] = 10000
+    capital = smooth.json_object(work/'protocol.json')['v1_preflight']['initial_capital']
+    closes = quotes['close'].copy()
+    if valuation_gap:
+        closes.iloc[2] = 9.999
+    ledger = quotes[['date']].assign(cash=capital - 10000, receivable=0.0)
+    if valuation_gap:
+        ledger.loc[2:, 'receivable'] = 10.0
+    ledger['equity'] = ledger['cash'] + ledger['receivable'] + closes * 1000
+    ledger.loc[0, ['equity', 'cash']] = capital
     ledger.to_csv(work/'ledger.csv', index=False)
-    quotes.iloc[1:][['date', 'symbol', 'close']].rename(columns={'close': 'mark'}).assign(
-        quantity=1000).to_csv(work/'positions.csv', index=False)
+    quotes.iloc[1:][['date', 'symbol']].assign(mark=closes.iloc[1:], quantity=1000).to_csv(
+        work/'positions.csv', index=False)
     write(work/'trades.csv', f'date,symbol,signal_date,seq,quantity,price,commission,tax,other_fee,slippage\n'
           f'{buy},{SYMBOL},{first},0,1000,10,0,0,0,0\n')
-    write(work/'events.csv', 'date,symbol,kind,source,seq,cash_delta,receivable_delta,quantity\n')
+    events = 'date,symbol,kind,source,seq,cash_delta,receivable_delta,quantity,action_id\n'
+    if valuation_gap:
+        events += f"{quotes['date'].iloc[2]},{SYMBOL},distribution,data/fixture.parquet,0,0,10,0,dividend\n"
+    write(work/'events.csv', events)
     evidence = dict(quotes='quotes.parquet', fills='trades.csv', positions='positions.csv',
                     events='events.csv', fee_schedule='fee_schedule.csv')
     if not broken_account:
@@ -132,6 +151,11 @@ def test_unsupported_stops_within_two_seconds(tmp_path, monkeypatch):
     assert smooth.tick(job) == result
 
 
+def test_named_financial_fields_reach_live_fetch_stage(tmp_path):
+    job = initialize(tmp_path, ['fina_indicator.profit_dedt', 'roe_waa'])
+    assert smooth.tick(job)['state'] == smooth.S2
+
+
 @pytest.mark.parametrize(('growth', 'screening', 'evidence', 'end_state'), [
     (0, 'FAIL', 'clear', 'STOPPED_V1_FAIL'),
     (40, 'PASS', 'clear', 'NEED_WEB_R1'),
@@ -139,7 +163,6 @@ def test_unsupported_stops_within_two_seconds(tmp_path, monkeypatch):
 ])
 def test_v1_branches_run_shared_account_and_evaluator(tmp_path, monkeypatch, growth, screening, evidence, end_state):
     job = initialize(tmp_path, ['calendar'])
-    monkeypatch.setattr(smooth, 'isolation_probe', lambda *args: None)
 
     def turn(job, work, config, effort, session):
         implement_book(work, job.name, growth=growth)
@@ -151,7 +174,7 @@ def test_v1_branches_run_shared_account_and_evaluator(tmp_path, monkeypatch, gro
         if evidence == 'pending':
             (work/'submission_evidence_draft.json').unlink()
 
-    monkeypatch.setattr(smooth, 'offline_replay', replay)
+    monkeypatch.setattr(smooth, 'live_replay', replay)
     assert smooth.tick(job)['state'] == smooth.S2
     ready = smooth.tick(job)
     assert ready['state'] == smooth.S3, ready
@@ -165,13 +188,14 @@ def test_v1_branches_run_shared_account_and_evaluator(tmp_path, monkeypatch, gro
         result = smooth.tick(job)
         assert (job/result['r1']['path']).is_file()
         assert 'screening_status' not in (job/result['r1']['path']).read_text(encoding='utf-8')
+        for name in ('v1_result.json', 'v1_quality.json'):
+            assert (job/'dual-audit'/name).read_bytes() == (job/name).read_bytes()
     assert result['state'] == end_state
     assert (job/'dual-audit').exists() == (end_state == 'NEED_WEB_R1')
 
 
 def test_medium_early_exit_resumes_high(tmp_path, monkeypatch):
     job = initialize(tmp_path, ['calendar'])
-    monkeypatch.setattr(smooth, 'isolation_probe', lambda *args: None)
     calls = []
 
     def turn(job, work, config, effort, session):
@@ -190,14 +214,13 @@ def test_medium_early_exit_resumes_high(tmp_path, monkeypatch):
 
 def test_pending_account_blocks_v1(tmp_path, monkeypatch):
     job = initialize(tmp_path, ['calendar'])
-    monkeypatch.setattr(smooth, 'isolation_probe', lambda *args: None)
 
     def turn(job, work, config, effort, session):
         implement_book(work, job.name, growth=0)
         return {'effort': effort, 'exit_code': 0, 'message': 'ready'}
 
     monkeypatch.setattr(smooth, 'model_turn', turn)
-    monkeypatch.setattr(smooth, 'offline_replay', lambda job, work, config: output_book(work, broken_account=True))
+    monkeypatch.setattr(smooth, 'live_replay', lambda job, work, config: output_book(work, broken_account=True))
     monkeypatch.setattr(smooth.runner, 'evaluate_verified', never)
     smooth.tick(job)
     smooth.tick(job)
@@ -205,6 +228,64 @@ def test_pending_account_blocks_v1(tmp_path, monkeypatch):
     assert result['state'] == 'BLOCKED_ACCOUNT', result
     assert result['account_status'] == 'pending'
     assert not (job/'official_submission.json').exists()
+
+
+@pytest.mark.parametrize(('capital', 'suspended', 'expected'), [
+    (2_000_000, True, 'STOPPED_V1_FAIL'),
+    (999_891, True, 'BLOCKED_ACCOUNT'),  # 9999 / 999900 == 1%
+    (2_000_000, False, 'BLOCKED_ACCOUNT'),
+])
+def test_suspended_valuation_exception(tmp_path, monkeypatch, capital, suspended, expected):
+    job = initialize(tmp_path, ['calendar'])
+
+    def turn(job, work, config, effort, session):
+        implement_book(work, job.name, growth=0, gap_capital=capital, suspended=suspended)
+        return {'effort': effort, 'exit_code': 0, 'message': 'ready'}
+
+    monkeypatch.setattr(smooth, 'model_turn', turn)
+    monkeypatch.setattr(smooth, 'live_replay', lambda job, work, config: output_book(work, valuation_gap=True))
+    assert smooth.tick(job)['state'] == smooth.S2
+    assert smooth.tick(job)['state'] == smooth.S3
+    result = smooth.tick(job)
+    assert result['state'] == expected, result
+    if expected == 'STOPPED_V1_FAIL':
+        proof = smooth.json_object(job/'workspace'/'account_validation.json')
+        quality = smooth.json_object(job/'v1_quality.json')
+        assert proof['account_error'] is None
+        assert proof['valuation_warning'] == quality['valuation_warning']
+        assert proof['valuation_warning']['impact']['largest_day']['equity_fraction'] < 0.01
+        assert result['v1']['evidence_status'] == 'clear'
+    else:
+        assert not (job/'v1_result.json').exists()
+
+
+def test_native_codex_and_replay_commands(tmp_path, monkeypatch):
+    job = initialize(tmp_path, ['calendar'])
+    config = smooth.json_object(job/'config.json')
+    work = job/'workspace'
+    work.mkdir()
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0, '', '')
+
+    monkeypatch.setattr(smooth.subprocess, 'run', run)
+    monkeypatch.setenv('TUSHARE_TOKEN', 'test-fixture-placeholder')
+    smooth.model_turn(job, work, config, 'medium')
+    smooth.live_replay(job, work, config)
+    (command, options), (replay, replay_options) = calls
+    assert '--dangerously-bypass-approvals-and-sandbox' in command
+    assert '--skip-git-repo-check' in command
+    assert 'versions="all"' in options['input']
+    assert 'profit_dedt' in options['input'] and 'roe_waa' in options['input']
+    assert options['env']['PATH'].split(os.pathsep)[0] == str(smooth.VENV)
+    assert options['env']['PYTHONUTF8'] == '1'
+    assert options['env']['TUSHARE_TOKEN'] == 'test-fixture-placeholder'
+    assert config['execution_mode'] == 'live_env'
+    assert replay == [sys.executable, '-X', 'utf8', '-B', 'replay_strategy.py']
+    assert replay_options['cwd'] == work
+    assert 'TUSHARE_TOKEN' not in replay_options['env']
 
 
 def test_production_paths_ports_and_links_are_rejected(tmp_path):

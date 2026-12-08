@@ -1868,9 +1868,12 @@ def full_research_ledger(job, protocol):
     return ledger,equity,dates
 
 
-def verify_account(job, protocol, ledger, manifest):
+def verify_account(job, protocol, ledger, manifest, *, allow_small_suspended_valuation=False):
     frame,dates = ledger_rows(ledger,manifest)
-    result = reconcile_account(job,protocol,frame,dates,ledger)
+    if allow_small_suspended_valuation:
+        result = reconcile_account(job,protocol,frame,dates,ledger,allow_small_suspended_valuation=True)
+    else:
+        result = reconcile_account(job,protocol,frame,dates,ledger)
     receipt = job/'account_validation.json'
     if receipt.is_file() and read_json(receipt)!=result and official_score_path(job).is_file():
         raise ValueError('已经评分的账本核验证据发生变化')
@@ -2549,12 +2552,17 @@ def gather_v1_evidence(job, book, ledger):
     return gaps,reported,observations[:24]
 
 
-def prepare_v1(job, book, protocol, ledger, identifier, revision, reported_issue=None):
+def prepare_v1(job, book, protocol, ledger, identifier, revision, reported_issue=None, *,
+               allow_small_suspended_valuation=False):
     design_v4.enforce_guards(job,book,protocol)
     gaps, reported, observations = gather_v1_evidence(job,book,ledger)
     plan = protocol['v1_preflight']
+    account_receipt = None
     try:
-        verify_account(book,protocol,ledger,plan)
+        if allow_small_suspended_valuation:
+            account_receipt = verify_account(book,protocol,ledger,plan,allow_small_suspended_valuation=True)
+        else:
+            account_receipt = verify_account(book,protocol,ledger,plan)
         account = 'verified'
     except AccountMismatch:
         raise
@@ -2582,6 +2590,8 @@ def prepare_v1(job, book, protocol, ledger, identifier, revision, reported_issue
                    key_gaps=gaps,input_review=input_review,reported_gaps=reported,observations=observations, revision=(
                        dict(path=revision.relative_to(job).as_posix(),sha256=digest(revision)) if revision else None))
     quality_path = job/'v1_quality.json'
+    if account_receipt and account_receipt.get('valuation_warning'):
+        quality.update(account_error=None,valuation_warning=account_receipt['valuation_warning'])
     save_json(quality_path,quality)
     fields = ('date_column','equity_column','initial_capital','cost_profile','proxy_used')
     optional = {field:plan[field] for field in ('index_date','initial_date') if field in plan}
