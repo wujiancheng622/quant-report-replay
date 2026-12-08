@@ -446,7 +446,8 @@ class Pulse:
                        + json.dumps(dict(total_lines=total, sections_read=sections, prior=prior,
                                          previous=self.previous_design(prior),
                                          preflight=read_json(job / WORK / market.FILE),
-                                         execution_profile=execution_profiles.standard_profile()),
+                                         execution_profile=execution_profiles.standard_profile(),
+                                         data_capabilities=(read_json(KERNEL / 'data_source_capability_profile.json').get('quant_domains') if (KERNEL / 'data_source_capability_profile.json').is_file() else {})),
                                     ensure_ascii=False) + '\n' + markdown)
         state.update(state='S2_WEB_DESIGN', design_request=website_request(
             job, f'design-{rev}', binding, instruction, pilot.CONTRACT_V4_1_DESIGN))
@@ -979,7 +980,7 @@ def health_result(report, protocol, score, profile_ref, publishable):
 def replay_prompt(job):
     protocol = read_json(job / 'protocol.json')
     return (
-        'Implement the frozen protocol using only this working directory and the pinned offline data under inputs/ and review-preflight/. The verified S4 coverage index is at review-preflight/coverage-supplement.json (when present) and the frozen cn_daily_standard_v1 execution profile is at execution_profile.json. Do NOT block merely because coverage_pending or runtime_guards is empty—S4 already approved formal_replay_window in protocol.json. The pipeline Python venv with pandas, pyarrow, and numpy is already first on PATH (`python`). Do NOT look for an external sample-sealing CLI in the workspace: simply write the replay Python entrypoint (supporting `--micro-sample REQUEST --sample-output OUTPUT` and main replay without arguments), `replay_inputs.json`, `replay_sample_plan.json`, and independent sample references, then return `status=replay_ready`; the controller runs sample verification and main replay next. '
+        'Implement the frozen protocol using only this working directory and the pinned offline data under inputs/ and review-preflight/. The verified S4 coverage index is at review-preflight/coverage-supplement.json (when present) and the frozen cn_daily_standard_v1 execution profile is at execution_profile.json (and verified column/unit manifest at review-preflight/data_schema_manifest.json when present). Do NOT block merely because coverage_pending or runtime_guards is empty—S4 already approved formal_replay_window in protocol.json. The pipeline Python venv with pandas, pyarrow, and numpy is already first on PATH (`python`). Do NOT look for an external sample-sealing CLI in the workspace: simply write the replay Python entrypoint (supporting `--micro-sample REQUEST --sample-output OUTPUT` and main replay without arguments), `replay_inputs.json`, `replay_sample_plan.json`, and independent sample references, then return `status=replay_ready`; the controller runs sample verification and main replay next. '
         'Use relative paths. No network, external tools, provider calls, strategy optimization or email. '
         'Do not run the main replay or write the ledger yet. The controller will seal the code and run it. '
         'Write replay_inputs.json (execution=pipeline-python-v1, entrypoint, files, optional audit_required), '
