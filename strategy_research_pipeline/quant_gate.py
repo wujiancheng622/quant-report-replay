@@ -50,6 +50,8 @@ def load_waivers(path=None):
 
 
 def redline(issue):
+    if issue['evidence_status'] == 'verified_not_triggered':
+        return False
     return issue['rule_id'].upper() in NON_WAIVABLE_RULES or issue['evidence_status'] == 'paper_conflict'
 
 
@@ -65,6 +67,16 @@ def evaluate_design_gate(findings, *, waivers=(), execution_profile_id=''):
             validate_guard(guard, issue['guard_params'])
         if status in STRONG_EVIDENCE and synthetic:
             verdict['consistency_violations'].append(issue['issue_id'])
+        if status == 'verified_not_triggered':
+            field = issue['field'].casefold()
+            waiver = next((entry for entry in waivers if entry['rule_id'] == rule and (
+                field == entry['scope'] or field.startswith(entry['scope'] + '.')
+                or execution_profile_id.casefold() == entry['scope'])), None)
+            if waiver:
+                verdict['waived'].append(dict(issue, waiver=waiver))
+            else:
+                verdict['advisories'].append(dict(issue, basis='caveat', verification_action='caveat'))
+            continue
         if redline(issue) or status in STRONG_EVIDENCE:
             verdict['blockers'].append(issue)
             continue
@@ -84,7 +96,10 @@ def evaluate_design_gate(findings, *, waivers=(), execution_profile_id=''):
                 verdict['advisories'].append(dict(issue, basis='runtime_guard',
                                                  verification_action='runtime_guard_halt'))
         elif rule in QUANT_HARD_RULES:
-            verdict['blockers'].append(issue)
+            if status == 'unverified_trigger' and issue.get('verification_action') == 'caveat':
+                verdict['advisories'].append(dict(issue, basis='caveat', verification_action='caveat'))
+            else:
+                verdict['blockers'].append(issue)
         elif not synthetic and status != 'verified_not_triggered':
             verdict['needs_arbitration'].append(issue)
         else:

@@ -390,3 +390,19 @@ def test_suspended_rights_posting_must_be_incorporated_into_positions(replay_boo
     positions.to_csv(job/'positions.csv',index=False)
     with pytest.raises(account_checks.AccountMismatch,match='停牌持仓未归并'):
         v4.enforce_guards(job,job,protocol)
+
+
+def test_verified_not_triggered_and_caveat_downgrade_never_false_block():
+    import quant_gate
+    waivers, _ = quant_gate.load_waivers()
+    verdict = quant_gate.evaluate_design_gate([
+        finding('CLOSED-PIT', rule_id='DATA-LOOKAHEAD', evidence_status='verified_not_triggered',
+                verification_action='caveat', guard_params={'symbol': None}, uses_synthetic_only=False),
+        finding('CLOSED-CORE', rule_id='CORE-RULE-MISSING', evidence_status='verified_not_triggered',
+                verification_action='caveat', guard_params={'symbol': None}, uses_synthetic_only=False),
+        finding('DEFER-S4', rule_id='CORE-RULE-MISSING', evidence_status='unverified_trigger',
+                verification_action='caveat', guard_params={'symbol': None}, uses_synthetic_only=False),
+    ], waivers=waivers, execution_profile_id='cn_daily_standard_v1')
+    assert verdict['blockers'] == []
+    assert verdict['decision'] == 'APPROVE_WITH_CAVEATS'
+    assert len(verdict['advisories']) == 3
