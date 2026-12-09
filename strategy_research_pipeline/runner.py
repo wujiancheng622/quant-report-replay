@@ -1742,6 +1742,15 @@ def evaluate_verified(job, submission, result_path):
     normalized_manifest = job/'v1_input_submission.json'
     proposal = {**manifest,'ledger_path':normalized.name,'date_column':'date',
                 'equity_column':'nav','index_date':False}
+    cp = proposal.get('cost_profile')
+    if isinstance(cp, dict):
+        inner = cp.get('cost_profile')
+        proposal['cost_profile'] = (
+            inner.strip() if isinstance(inner, str) and inner.strip()
+            else json.dumps(cp, ensure_ascii=False, sort_keys=True)
+        )
+    elif cp is not None and not isinstance(cp, str):
+        proposal['cost_profile'] = str(cp)
     if proposal.get('initial_date') is not None:
         proposal['initial_date'] = pd.Timestamp(str(proposal['initial_date'])).date().isoformat()
     seed = benchmark_seed(dates[0],nav[0],proposal['initial_capital'],proposal.get('initial_date'))

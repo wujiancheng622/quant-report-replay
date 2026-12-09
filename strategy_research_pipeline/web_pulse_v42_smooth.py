@@ -437,7 +437,7 @@ In THIS session:
    proxy_validation.json; if no approved proxy covers 2020-01-02..latest, STOP immediately with
    history_short without writing replay_strategy.py),
    initial_capital (default 300000.0 / 30万 CNY unless brief specifies otherwise),
-   cost_profile (default: stock & ETF commission_rate=0.0001 / 万1 with min_commission=5.0 CNY,
+   cost_profile (MUST be a non-empty plain string, NOT a JSON object; default: stock & ETF commission_rate=0.0001 / 万1 with min_commission=5.0 CNY,
    SH stock transfer_rate=0.00001, stock sell tax_rate=0.0005, conservative slippage_rate=0.0015 / 15bp per side),
    proxy_used, ledger_path=ledger.csv, date_column=date, equity_column, ledger_market=CN,
    calendar_path (separate ISO session array cut from the independent data/calendar.json). If using
