@@ -193,7 +193,10 @@ def capability(job, config):
             profile_bytes = profile_path.read_bytes()
             profile = json.loads(profile_bytes)
             domains = resolve_domains(profile['domains'], fields)
-            result.put(dict(domains=domains, source_priority=profile['source_priority'],
+            import data_source_router
+            routing_plans = data_source_router.plan_for_domains(profile, fields)
+            result.put(dict(domains=domains, routing_plans=routing_plans,
+                            source_priority=profile['source_priority'],
                             caching_policy=profile['caching_policy'],
                             profile_sha256=sha256(profile_bytes).hexdigest()))
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

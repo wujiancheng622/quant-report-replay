@@ -4,6 +4,8 @@
 
 **QMT 8002 → Tushare 5000 → FtShare Free** 按字段排序。默认实时取数，只有已收盘且严格不可变的大体量原始历史可用冷缓存。前复权、公司行动、财报、行业与主档优先实时核验。
 
+> **程序化强约束（`strategy_research_pipeline/data_source_router.py`）**：三源优先级与 QMT 质量/覆盖边界已固化为确定性 Python 路由代码，并接入 `web_pulse_v42_smooth.py` 的 `capability()` 准入输出（`routing_plans`），禁止大模型临时拍脑袋选源。HTTP `422` 参数错误严禁静默降级。
+
 | 标准数据域 | 状态 | 主接口 | 备接口 | 关键字段 | 使用边界 |
 | --- | --- | --- | --- | --- | --- |
 | 沪深交易日历 `cn_trading_calendar` | supported | `qmt_8002:trading_calendar/trading_dates` | `tushare_5000:trade_cal`、`ftshare_free:交易日历` | `calendar`、`exchange`、`cal_date`、`is_open`、`pretrade_date` | QMT SH/SZ 未来样本为空。Tushare SSE 2026-12-09 至 31 返回 23 个自然日，用 is_open 筛选。 |
@@ -16,6 +18,9 @@
 | 申万行业历史 `a_share_industry_sw2021_history` | supported | `tushare_5000:index_classify(SW2021)+index_member_all+sw_daily` | — | `l1_code`、`l2_code`、`l3_code`、`ts_code`、`in_date`、`out_date`、`is_new` | 按 in_date/out_date 生效区间；历史需查 is_new=N 并核验覆盖；公告日另证。 |
 | 中信行业历史 `a_share_industry_citic_history` | supported | `tushare_5000:ci_index_member+ci_daily` | — | `l1_code`、`l2_code`、`l3_code`、`ts_code`、`in_date`、`out_date`、`is_new` | 按 in_date/out_date 生效区间；历史需查 is_new=N 并核验覆盖；公告日另证。 |
 | 指数行情与权重 `cn_index_daily_and_constituent_weights` | supported | `qmt_8002:market_data(日线) + tushare_5000:index_weight` | `tushare_5000:index_daily`、`ftshare_free:指数K线` | `time`、`open`、`close`、`index_code`、`con_code`、`trade_date`、`weight` | 月度权重按发布日期使用；index_dailybasic 只覆盖指定指数。 |
+| 期权链、详情与 BSM `cn_options_chain_detail_and_bsm` | supported | `qmt_8002:options/chain+options/detail+options/bsm` | — | `contracts`、`code`、`undl_code`、`iv`、`mode`、`value` | QMT v5 实测通过；按月查期权链不支持 `is_his=true`（422），BSM 为年有效利率折现 `(1+r)^(-days/365)`。 |
+| 期货主力与历史合约 `cn_futures_main_and_history_contracts` | supported | `qmt_8002:futures/main+history/contracts` | — | `code`、`main_contract`、`market`、`contracts` | QMT v5 提供主力合约映射与历史过期合约列表。 |
+| IPO、历史 ST 与历史板块成分 `a_share_ipo_and_st_history` | supported | `qmt_8002:ipo+history/st+history/sector_stocks+sectors/tree+quote/extended` | `tushare_5000:new_share+namechange` | `code`、`st_history`、`sector`、`stocks`、`open_date`、`float_caps`、`total_share` | QMT v5 已将 `quote/extended` 中 `open_date<=0` 与非股基股本占位零转 `null`。 |
 | ETF 与公募基金 `cn_etf_and_fund_daily_nav_adj` | supported | `qmt_8002:market_data(ETF日线) + tushare_5000:fund_nav/fund_adj` | `tushare_5000:etf_basic+fund_daily`、`ftshare_free:ETFK线` | `open`、`close`、`ts_code`、`ann_date`、`nav_date`、`unit_nav`、`adj_nav`、`adj_factor` | 行情、单位净值和累计净值分别取数；净值 PIT 用 ann_date。 |
 | 可转债日线与条款 `cn_convertible_bond_daily_and_terms` | supported | `tushare_5000:cb_daily+cb_basic+cb_call+cb_rate+cb_share` | `ftshare_free:可转债历史K线（用途见既有验收）` | `open`、`close`、`ts_code`、`bond_short_name`、`conv_start_date`、`conv_price`、`call_type` | QMT 该日期窗五只转债均空；Tushare cb_daily 有数据，cb_price_chg 权限拒绝。 |
 | 1/5 分钟与五档 `a_share_intraday_1m_5m_and_live_tick` | partial_coverage | `qmt_8002:market_data+tick` | `tushare_5000:stk_mins (1min)` | `time`、`open`、`high`、`low`、`close`、`volume`、`lastPrice`、`askPrice`、`bidPrice`、`askVol`、`bidVol` | QMT 1m 和最新五档有结构；原生 5m 在样本窗口为空。Tushare 1min 非空、5min 返回 40203。 |
@@ -37,7 +42,7 @@ Stage 1 精确匹配 JSON 中已支持数据域的白名单别名，命中时记
 
 | 来源 | 实测条目 | 结果 |
 | --- | ---: | --- |
-| `qmt_8002` | 14 | ok_with_data=14 |
+| `qmt_8002` | 32 | ok_with_data=32（原 13 条 + 18 条 v5 扩展读路由 + `/health`/`/openapi.json`） |
 | `tushare_5000` | 110 | denied_40203=7 / error=2 / ok_empty=1 / ok_with_data=100 |
 | `ftshare_free` | 168 | blocked_403=1 / known_issue=13 / limited=135 / ok=19 |
 

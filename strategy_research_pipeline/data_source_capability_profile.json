@@ -1,13 +1,17 @@
 {
   "schema_version": "data_source_capability_profile_v2",
-  "verified_at": "2026-12-08T15:33:11.980597+00:00",
+  "verified_at": "2026-12-09T07:07:05.010326+00:00",
   "source_priority": {
     "order": [
       "qmt_8002",
       "tushare_5000",
       "ftshare_free"
     ],
-    "rule": "按字段优先使用已验证且覆盖所需时点的数据源。"
+    "rule": "程序化强制规则（由 data_source_router.py 固化执行，禁止大模型临时拍脑袋）：优先查询 qmt_8002；仅当 qmt_8002 无该数据域或触发程序化质量/覆盖边界（如退市全历史、历史行业生效区间、2013-04-01前/流通股本换手、转债日线、未来日历）或发生非 422 异常/空结果时，才按固定顺序降级到 tushare_5000，再降级到 ftshare_free。HTTP 422 参数错误禁止静默降级。",
+    "enforced_by": "strategy_research_pipeline/data_source_router.py",
+    "never_fallback_http_statuses": [
+      422
+    ]
   },
   "caching_policy": {
     "mode": "live_first_strict_immutable_only",
@@ -93,7 +97,9 @@
     "a_share_daily_market_cap_turnover_valuation": {
       "status": "supported",
       "primary": "tushare_5000:daily_basic+daily",
-      "backup": [],
+      "backup": [
+        "qmt_8002:turnover_rate（限2013-04-01后总股本换手率单字段）"
+      ],
       "aliases": [
         "a_share_daily_market_cap_turnover",
         "a_share_daily_market_cap",
@@ -110,7 +116,7 @@
         "pb",
         "amount"
       ],
-      "caveat": "市值单位万元，换手率为百分比；成交额取 daily.amount（千元）。"
+      "caveat": "市值单位万元，换手率为百分比；成交额取 daily.amount（千元）。QMT /turnover_rate 仅提供总股本换手率且 2013-04-01 前有 0 值，故市值/估值/流通换手由路由器直接走 Tushare。"
     },
     "a_share_suspension_and_price_limits": {
       "status": "supported",
@@ -187,7 +193,9 @@
     "a_share_industry_sw2021_history": {
       "status": "supported",
       "primary": "tushare_5000:index_classify(SW2021)+index_member_all+sw_daily",
-      "backup": [],
+      "backup": [
+        "qmt_8002:industry/stock+industry/members（限当前快照）"
+      ],
       "aliases": [],
       "key_fields": [
         "l1_code",
@@ -220,9 +228,9 @@
     },
     "cn_index_daily_and_constituent_weights": {
       "status": "supported",
-      "primary": "qmt_8002:market_data(日线) + tushare_5000:index_weight",
+      "primary": "qmt_8002:market_data(日线)+index/weight+history/index_weight",
       "backup": [
-        "tushare_5000:index_daily",
+        "tushare_5000:index_daily+index_weight",
         "ftshare_free:指数K线"
       ],
       "aliases": [],
@@ -239,7 +247,7 @@
     },
     "cn_etf_and_fund_daily_nav_adj": {
       "status": "supported",
-      "primary": "qmt_8002:market_data(ETF日线) + tushare_5000:fund_nav/fund_adj",
+      "primary": "qmt_8002:market_data(ETF日线)+etf/info + tushare_5000:fund_nav/fund_adj",
       "backup": [
         "tushare_5000:etf_basic+fund_daily",
         "ftshare_free:ETFK线"
@@ -299,8 +307,10 @@
     },
     "a_share_margin_moneyflow_toplist_holders": {
       "status": "supported",
-      "primary": "tushare_5000:margin+margin_detail+moneyflow+moneyflow_hsgt+hk_hold+top_list+top_inst+top10_holders",
-      "backup": [],
+      "primary": "qmt_8002:holders/top10+holders/count(股东) + tushare_5000:margin+margin_detail+moneyflow+moneyflow_hsgt+hk_hold+top_list+top_inst+top10_holders",
+      "backup": [
+        "tushare_5000:top10_holders+stk_holdernumber"
+      ],
       "aliases": [],
       "key_fields": [
         "trade_date",
@@ -419,6 +429,60 @@
         "bidVol"
       ],
       "caveat": "QMT 1m、最新五档，Tushare 1min；按标的、日期和快照时效验收。"
+    },
+    "cn_options_chain_detail_and_bsm": {
+      "status": "supported",
+      "primary": "qmt_8002:options/chain+options/detail+options/bsm",
+      "backup": [],
+      "aliases": [
+        "cn_options_chain",
+        "options_bsm"
+      ],
+      "key_fields": [
+        "contracts",
+        "code",
+        "undl_code",
+        "iv",
+        "mode",
+        "value"
+      ],
+      "caveat": "QMT v5 实测通过；按月查期权链不支持 is_his=true（422），BSM 为年有效利率折现 (1+r)^(-days/365)。"
+    },
+    "cn_futures_main_and_history_contracts": {
+      "status": "supported",
+      "primary": "qmt_8002:futures/main+history/contracts",
+      "backup": [],
+      "aliases": [
+        "cn_futures_main"
+      ],
+      "key_fields": [
+        "code",
+        "main_contract",
+        "market",
+        "contracts"
+      ],
+      "caveat": "QMT v5 提供主力合约映射与历史过期合约列表。"
+    },
+    "a_share_ipo_and_st_history": {
+      "status": "supported",
+      "primary": "qmt_8002:ipo+history/st+history/sector_stocks+sectors/tree+quote/extended",
+      "backup": [
+        "tushare_5000:new_share+namechange"
+      ],
+      "aliases": [
+        "a_share_st_history",
+        "a_share_ipo_info"
+      ],
+      "key_fields": [
+        "code",
+        "st_history",
+        "sector",
+        "stocks",
+        "open_date",
+        "float_caps",
+        "total_share"
+      ],
+      "caveat": "QMT v5 已将 quote/extended 中 open_date<=0 与非股基股本占位零转 null。"
     }
   },
   "unknown_domains": {
@@ -453,17 +517,17 @@
           "openapi",
           "paths"
         ],
-        "sample_rows": 14,
+        "sample_rows": 32,
         "pagination_limit": {
           "mode": "no_page_parameter",
           "max_rows": null
         },
-        "pit_semantics": "HTTP 合同自描述。14 条应用路由中历史下载会触发本地准备；缺参验证已返回 422。",
+        "pit_semantics": "HTTP 合同自描述。v5 market 角色共 31 条 /api/v1/* 只读应用路由（原 13 条 + 18 条扩展读路由）加 /health。",
         "coverage": {
           "sample_request": {}
         },
         "caveats": [],
-        "verified_at": "2026-12-08T15:18:07.949816+00:00",
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
         "http_status": 200,
         "response_fields_by_path": {}
       },
@@ -1766,6 +1830,836 @@
             "latest_announce"
           ]
         }
+      },
+      {
+        "name": "sectors/tree",
+        "path": "/api/v1/sectors/tree",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "sector",
+            "location": "query",
+            "required": false,
+            "type": "string",
+            "default": ""
+          }
+        ],
+        "output_fields": [
+          "sector",
+          "leaf_sectors",
+          "sub_sectors"
+        ],
+        "sample_rows": 1,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "终端当前板块层级树；不含历史板块变动。",
+        "coverage": {
+          "sample_request": {}
+        },
+        "caveats": [],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "index/weight",
+        "path": "/api/v1/index/weight",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "index_code",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "stock_code",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "output_fields": [
+          "index_code",
+          "stock_code",
+          "weight",
+          "unit",
+          "weight_status"
+        ],
+        "sample_rows": 1,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "当前指数单只成分股权重（百分比口径，unit=percent，weight_status=reported|zero_unclassified）；误传个股/基金作指数返回 422，未知代码返回 404。",
+        "coverage": {
+          "sample_request": {
+            "index_code": "000300.SH",
+            "stock_code": "600519.SH"
+          }
+        },
+        "caveats": [
+          "原生零权重无法区分非成分与终端缺权重，见 weight_status。"
+        ],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "turnover_rate",
+        "path": "/api/v1/turnover_rate",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "codes",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "start_time",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "end_time",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "output_fields": [
+          "start_time",
+          "end_time",
+          "data",
+          "missing_codes",
+          "unit"
+        ],
+        "sample_rows": 1,
+        "pagination_limit": {
+          "mode": "code_days_budget",
+          "max_code_days_inclusive": 36500,
+          "max_rows": null
+        },
+        "pit_semantics": "总股本口径日换手率；历史需注意 2013-04-01 前存在 0 值，流通股本换手及完整估值指标优先用 Tushare daily_basic。",
+        "coverage": {
+          "sample_request": {
+            "codes": "000001.SZ",
+            "start_time": "20261123",
+            "end_time": "20261127"
+          }
+        },
+        "caveats": [
+          "2013-04-01 之前存在原生 0.0 换手率。",
+          "口径为总股本换手率，与 Tushare 流通股本换手率口径不同。"
+        ],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "ipo",
+        "path": "/api/v1/ipo",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "ipo_type",
+            "location": "query",
+            "required": false,
+            "type": "string",
+            "default": ""
+          }
+        ],
+        "output_fields": [
+          "ipo_type",
+          "data"
+        ],
+        "sample_rows": 0,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "终端当前可查新股/可转债 IPO 申购信息快照。",
+        "coverage": {
+          "sample_request": {}
+        },
+        "caveats": [],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "etf/info",
+        "path": "/api/v1/etf/info",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "code",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "output_fields": [
+          "code",
+          "found",
+          "info",
+          "iopv"
+        ],
+        "sample_rows": 1,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "当前 ETF 申赎清单与成分信息快照。",
+        "coverage": {
+          "sample_request": {
+            "code": "510300.SH"
+          }
+        },
+        "caveats": [],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "futures/main",
+        "path": "/api/v1/futures/main",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "code",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "output_fields": [
+          "code",
+          "found",
+          "main_contract",
+          "contract_code",
+          "multiplier",
+          "expire_date"
+        ],
+        "sample_rows": 1,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "期货主力合约映射（当前快照，含可选历史日期查询）。",
+        "coverage": {
+          "sample_request": {
+            "code": "IF00.IF"
+          }
+        },
+        "caveats": [],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "options/chain",
+        "path": "/api/v1/options/chain",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "undl_code",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "month",
+            "location": "query",
+            "required": false,
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "opt_type",
+            "location": "query",
+            "required": false,
+            "type": "string",
+            "default": ""
+          },
+          {
+            "name": "is_his",
+            "location": "query",
+            "required": false,
+            "type": "boolean",
+            "default": false
+          }
+        ],
+        "output_fields": [
+          "undl_code",
+          "month",
+          "opt_type",
+          "contracts"
+        ],
+        "sample_rows": 0,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "期权合约链；按月查询不支持 is_his=true（严格返回 422）。",
+        "coverage": {
+          "sample_request": {
+            "undl_code": "510050.SH",
+            "month": "202606"
+          }
+        },
+        "caveats": [
+          "is_his=true 在按月查询分支返回 422，因底层忽略历史过期标志。"
+        ],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "options/detail",
+        "path": "/api/v1/options/detail",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "code",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "output_fields": [
+          "code",
+          "detail",
+          "undl_code",
+          "iv"
+        ],
+        "sample_rows": 1,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "期权合约详情快照；无效或 <=0 的 IV 已规范化为 null。",
+        "coverage": {
+          "sample_request": {
+            "code": "10011425.SHO"
+          }
+        },
+        "caveats": [
+          "原生 iv<=0 已转 null，避免静默 0.0 误导定价。"
+        ],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "options/bsm",
+        "path": "/api/v1/options/bsm",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "mode",
+            "location": "query",
+            "required": false,
+            "type": "string",
+            "default": "price"
+          },
+          {
+            "name": "opt_type",
+            "location": "query",
+            "required": false,
+            "type": "string",
+            "default": "C"
+          },
+          {
+            "name": "target_price",
+            "location": "query",
+            "required": false,
+            "type": "number",
+            "default": 0.0
+          },
+          {
+            "name": "strike_price",
+            "location": "query",
+            "required": false,
+            "type": "number",
+            "default": 0.0
+          },
+          {
+            "name": "risk_free",
+            "location": "query",
+            "required": false,
+            "type": "number",
+            "default": 0.02
+          },
+          {
+            "name": "days",
+            "location": "query",
+            "required": false,
+            "type": "integer",
+            "default": 20
+          },
+          {
+            "name": "sigma",
+            "location": "query",
+            "required": false,
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          {
+            "name": "opt_price",
+            "location": "query",
+            "required": false,
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          {
+            "name": "dividend",
+            "location": "query",
+            "required": false,
+            "type": "number",
+            "default": 0.0
+          }
+        ],
+        "output_fields": [
+          "mode",
+          "value"
+        ],
+        "sample_rows": 1,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "QMT 原生 BSM 期权定价与隐含波动率（年有效利率折现 (1+r)^(-days/365)）；越界或四位舍入不可识别 IV 返回 422，开区间内原生无解返回 500。",
+        "coverage": {
+          "sample_request": {
+            "mode": "price",
+            "opt_type": "C",
+            "target_price": 100,
+            "strike_price": 100,
+            "risk_free": 0.1,
+            "days": 30,
+            "sigma": 0.2
+          }
+        },
+        "caveats": [
+          "与连续复利公式存在折现口径差异，回测与验算须使用年有效利率 (1+r)^(-days/365)。"
+        ],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "quote/extended",
+        "path": "/api/v1/quote/extended",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "code",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "output_fields": [
+          "code",
+          "found",
+          "units",
+          "svol",
+          "bvol",
+          "is_suspended",
+          "float_caps",
+          "total_share",
+          "last_close",
+          "open_date",
+          "is_stock",
+          "is_fund",
+          "market_time",
+          "risk_free_rate"
+        ],
+        "sample_rows": 1,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "实时扩展行情与股本快照；open_date<=0 及非股基 float_caps/total_share<=0 已规范化为 null，股基标注 units.float_caps_total_share=shares。",
+        "coverage": {
+          "sample_request": {
+            "code": "600519.SH"
+          }
+        },
+        "caveats": [
+          "部分个股（如 600519.SH）终端原生 OpenDate 为 0，已转 null；上市日期以 Tushare stock_basic 为准。"
+        ],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "industry/stock",
+        "path": "/api/v1/industry/stock",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "code",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "standard",
+            "location": "query",
+            "required": false,
+            "type": "string",
+            "default": "SW"
+          }
+        ],
+        "output_fields": [
+          "code",
+          "standard",
+          "industry"
+        ],
+        "sample_rows": 1,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "证券当前行业分类（默认 SW）；未知代码返回 404，有效非股票（如 ETF）返回 200 且 industry=null。",
+        "coverage": {
+          "sample_request": {
+            "code": "600519.SH"
+          }
+        },
+        "caveats": [
+          "仅提供当前行业快照；历史行业归属及 in_date/out_date 生效区间须用 Tushare。"
+        ],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "industry/members",
+        "path": "/api/v1/industry/members",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "industry",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "output_fields": [
+          "industry",
+          "stocks"
+        ],
+        "sample_rows": 120,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "行业当前成分股列表快照。",
+        "coverage": {
+          "sample_request": {
+            "industry": "SW1食品饮料"
+          }
+        },
+        "caveats": [
+          "仅返回当前成分，单用作历史行业研究存在幸存者偏差。"
+        ],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "history/st",
+        "path": "/api/v1/history/st",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "code",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "output_fields": [
+          "mode",
+          "code",
+          "data"
+        ],
+        "sample_rows": 0,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "个股历史 ST/*ST 状态区间记录。",
+        "coverage": {
+          "sample_request": {
+            "code": "000001.SZ"
+          }
+        },
+        "caveats": [],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "history/sector_stocks",
+        "path": "/api/v1/history/sector_stocks",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "sector_name",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "date",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "output_fields": [
+          "sector",
+          "date",
+          "stocks"
+        ],
+        "sample_rows": 0,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "指定历史自然日的板块成分股快照；强制非空非未来 YYYYMMDD。",
+        "coverage": {
+          "sample_request": {
+            "sector_name": "沪深300",
+            "date": "20261127"
+          }
+        },
+        "caveats": [],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "history/index_weight",
+        "path": "/api/v1/history/index_weight",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "index_code",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "output_fields": [
+          "mode",
+          "index_code",
+          "data"
+        ],
+        "sample_rows": 0,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "指定历史日期的指数成分股权重快照。",
+        "coverage": {
+          "sample_request": {
+            "index_code": "000300.SH",
+            "date": "20261127"
+          }
+        },
+        "caveats": [],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "history/contracts",
+        "path": "/api/v1/history/contracts",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "market",
+            "location": "query",
+            "required": false,
+            "type": "string",
+            "default": "SHO"
+          }
+        ],
+        "output_fields": [
+          "mode",
+          "market",
+          "data"
+        ],
+        "sample_rows": 1,
+        "pagination_limit": {
+          "mode": "no_page_parameter",
+          "max_rows": null
+        },
+        "pit_semantics": "指定市场已退市/过期历史合约列表。",
+        "coverage": {
+          "sample_request": {
+            "market": "SF"
+          }
+        },
+        "caveats": [],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "holders/top10",
+        "path": "/api/v1/holders/top10",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "codes",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "start_time",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "end_time",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "holder_type",
+            "location": "query",
+            "required": false,
+            "type": "string",
+            "default": "holder"
+          }
+        ],
+        "output_fields": [
+          "stock_code",
+          "report_date",
+          "rank",
+          "hold_name",
+          "holder_type",
+          "hold_num",
+          "hold_ratio",
+          "change_reason"
+        ],
+        "sample_rows": 10,
+        "pagination_limit": {
+          "mode": "code_days_budget",
+          "max_code_days_inclusive": 36500,
+          "max_rows": null
+        },
+        "pit_semantics": "前十大股东/前十大流通股东（直调原生 get_top10_holder，单期与多期均可用，保留原生 rank 并返回 missing_codes）。",
+        "coverage": {
+          "sample_request": {
+            "codes": "000001.SZ",
+            "start_time": "20260331",
+            "end_time": "20260401"
+          }
+        },
+        "caveats": [
+          "v5 已绕过 _PyContextInfo.py 单期 reshape 缺陷；无公告精确时分秒时可结合 Tushare/财报 DAT 复核。"
+        ],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
+      },
+      {
+        "name": "holders/count",
+        "path": "/api/v1/holders/count",
+        "method": "GET",
+        "status": "ok_with_data",
+        "input_params": [
+          {
+            "name": "codes",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "start_time",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "end_time",
+            "location": "query",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "output_fields": [
+          "_index",
+          "stockCode",
+          "timetag",
+          "holdNum",
+          "AHoldNum",
+          "BHoldNum",
+          "HHoldNum",
+          "uncirculatedHoldNum",
+          "circulatedHoldNum"
+        ],
+        "sample_rows": 1,
+        "pagination_limit": {
+          "mode": "code_days_budget",
+          "max_code_days_inclusive": 36500,
+          "max_rows": null
+        },
+        "pit_semantics": "历史股东户数记录，含 missing_codes 缺失代码列表。",
+        "coverage": {
+          "sample_request": {
+            "codes": "000001.SZ",
+            "start_time": "20260330",
+            "end_time": "20260402"
+          }
+        },
+        "caveats": [],
+        "verified_at": "2026-12-09T07:07:05.010326+00:00",
+        "http_status": 200,
+        "response_fields_by_path": {}
       }
     ],
     "tushare_5000": [
@@ -31335,23 +32229,9 @@
   ],
   "summary_stats": {
     "qmt_8002": {
-      "total_tested": 14,
+      "total_tested": 32,
       "status_counts": {
-        "ok_with_data": 14
-      },
-      "verified_from": "2026-12-08T15:18:07.949816+00:00",
-      "verified_to": "2026-12-08T15:19:11.506595+00:00",
-      "usable_count": 14,
-      "restricted_or_denied_count": 0,
-      "empty_count": 0,
-      "error_count": 0,
-      "application_read_routes": 13,
-      "discovery_routes": 1,
-      "financial_subtables_tested": 8,
-      "non_read_route_validation": {
-        "method": "POST",
-        "path": "/api/v1/data/download",
-        "http_status": 422
+        "ok_with_data": 32
       }
     },
     "tushare_5000": {
