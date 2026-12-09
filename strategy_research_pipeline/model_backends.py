@@ -16,6 +16,8 @@ import subprocess
 
 CODEX_BACKEND = 'codex_cli'
 OPENCODE_BACKEND = 'opencode_cli'
+AGY_BACKEND = 'agy_cli'
+AGY_NEON_MODEL = 'gemini-4-neon-xhigh'
 UUID_RE = re.compile(r'[0-9a-f-]{36}')
 
 # Maximum autonomous permissions for OpenCode headless runs (verified on opencode 1.19.6
@@ -325,4 +327,101 @@ def run_design_review_turn(
         completed=parsed['completed'],
         text=parsed['final_text'],
         message=diagnostic_fn(parsed['raw_message']),
+    )
+
+
+def resolve_agy_executable(config: dict | None = None) -> str:
+    config = config or {}
+    explicit = config.get('agy')
+    if explicit:
+        path = Path(explicit)
+        if path.is_file():
+            return str(path)
+        raise ValueError(f'指定的 agy 可执行文件不存在：{explicit}')
+    default_win = Path(os.environ.get('LOCALAPPDATA', '')) / 'agy' / 'bin' / 'agy.exe'
+    if default_win.is_file():
+        return str(default_win)
+    found = shutil.which('agy.exe') or shutil.which('agy')
+    if found:
+        return found
+    raise ValueError('未找到本地 Antigravity CLI (agy.exe)，请检查安装路径')
+
+
+def build_agy_command(
+    agy_path: str,
+    model: str = AGY_NEON_MODEL,
+    *,
+    prompt: str = '',
+    conversation_id: str | None = None,
+    add_dirs: tuple[Path, ...] = (),
+) -> list[str]:
+    """Build headless Antigravity CLI command for local Gemini 4 Neon (XHigh)."""
+    command = [
+        str(agy_path),
+        '--model', model,
+        '--output-format', 'json',
+        '--dangerously-skip-permissions',
+    ]
+    for directory in add_dirs:
+        command.extend(['--add-dir', str(directory)])
+    if conversation_id:
+        command.extend(['--resume', conversation_id])
+    # `-p=...` avoids flag-value parsing ambiguity when `--model` precedes `-p`.
+    command.append(f'-p={prompt}')
+    return command
+
+
+def parse_agy_json(stdout: str, stderr: str, exit_code: int | None) -> dict:
+    raw = stdout.strip()
+    data = {}
+    if raw:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = {}
+    status = str(data.get('status') or '').upper()
+    response_text = str(data.get('response') or '')
+    return dict(
+        conversation_id=data.get('conversation_id'),
+        exit_code=exit_code,
+        completed=(exit_code == 0 and status == 'SUCCESS'),
+        text=response_text,
+        raw_message=response_text or stderr or raw,
+        usage=data.get('usage') or {},
+    )
+
+
+def run_gemini_agy_turn(
+    *,
+    job: Path,
+    work: Path,
+    config: dict | None,
+    prompt: str,
+    capture_fn,
+    diagnostic_fn,
+    model: str = AGY_NEON_MODEL,
+    conversation_id: str | None = None,
+    timeout: int = 1200,
+) -> dict:
+    """Execute local Gemini (Stage 2A design or Stage 5 audit) via Antigravity CLI Neon."""
+    agy_path = resolve_agy_executable(config)
+    command = build_agy_command(
+        agy_path, model, prompt=prompt, conversation_id=conversation_id, add_dirs=(work,),
+    )
+    try:
+        result = capture_fn(command, job, work, timeout=timeout, prompt=None)
+        stdout, stderr, exit_code = result.stdout, result.stderr, result.returncode
+    except subprocess.TimeoutExpired as exc:
+        stdout = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+        stderr, exit_code = f'Antigravity CLI 会话超过 {timeout} 秒', None
+    parsed = parse_agy_json(stdout, stderr, exit_code)
+    return dict(
+        backend=AGY_BACKEND,
+        model=model,
+        conversation_id=parsed['conversation_id'],
+        exit_code=parsed['exit_code'],
+        completed=parsed['completed'],
+        text=parsed['text'],
+        message=diagnostic_fn(parsed['raw_message']),
+        usage=parsed['usage'],
     )

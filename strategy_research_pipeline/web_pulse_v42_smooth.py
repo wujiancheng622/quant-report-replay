@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -696,6 +697,41 @@ def build_audit(job, state, config=None, routing_overrides=None):
     return 'NEED_WEB_R1'
 
 
+def run_candidate_to_v1(root, candidate, *, retry_blocked=False, routing_overrides=None):
+    job = job_path(root, candidate)
+    state = tick(job, retry_blocked=retry_blocked, routing_overrides=routing_overrides)
+    while state['state'] in ACTIVE:
+        state = tick(job, routing_overrides=routing_overrides)
+    return state
+
+
+def run_parallel(root, candidates, *, workers=3, retry_blocked=False, routing_overrides=None):
+    """Run multiple independent candidates concurrently (per-candidate .pulse.mutex isolated)."""
+    unique = list(dict.fromkeys(candidates))
+    if not unique:
+        return {}
+    max_workers = max(1, min(int(workers), len(unique)))
+    results = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {
+            pool.submit(
+                run_candidate_to_v1,
+                root,
+                name,
+                retry_blocked=retry_blocked,
+                routing_overrides=routing_overrides,
+            ): name
+            for name in unique
+        }
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                results[name] = future.result()
+            except Exception as exc:
+                results[name] = dict(candidate=name, state='ERROR', error=diagnostic(exc))
+    return {name: results[name] for name in unique}
+
+
 def tick(job, *, retry_blocked=False, routing_overrides=None):
     with state_lease(job, time()) as owner:
         if owner is None:
@@ -756,8 +792,28 @@ def main(argv=None):
         if command != 'status':
             subcommand.add_argument('--retry-blocked', action='store_true')
             model_routing.add_cli_options(subcommand)
+    batch = commands.add_parser('run-batch')
+    batch.add_argument('candidates', nargs='+')
+    batch.add_argument('--workers', type=int, default=3)
+    batch.add_argument('--retry-blocked', action='store_true')
+    model_routing.add_cli_options(batch)
     args = parser.parse_args(argv)
     try:
+        if args.command == 'run-batch':
+            overrides = model_routing.cli_overrides(args)
+            results = run_parallel(
+                args.root,
+                args.candidates,
+                workers=args.workers,
+                retry_blocked=args.retry_blocked,
+                routing_overrides=overrides,
+            )
+            print(json.dumps(results, ensure_ascii=False, indent=2))
+            failed = any(
+                item.get('state', '').startswith('BLOCKED_') or item.get('state') == 'ERROR'
+                for item in results.values()
+            )
+            return int(failed)
         job = job_path(args.root, args.candidate)
         if args.command == 'init':
             state = initialize(job, args)

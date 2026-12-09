@@ -275,3 +275,51 @@ def test_canonical_domain_menu_and_brief_validator():
     )
     assert resolved['unsupported:patent_data']['status'] == 'unsupported'
     assert resolved['unsupported:patent_data']['reason'] == 'patent_data'
+
+
+def test_agy_cli_local_neon_and_parallel_batch(tmp_path, monkeypatch):
+    fake_agy = tmp_path / 'agy.exe'
+    fake_agy.write_text('', encoding='utf-8')
+    cmd = model_backends.build_agy_command(
+        str(fake_agy), 'gemini-4-neon-xhigh', prompt='review', conversation_id='conv-1', add_dirs=(tmp_path,)
+    )
+    assert '--model' in cmd and 'gemini-4-neon-xhigh' in cmd
+    assert '--dangerously-skip-permissions' in cmd
+    assert '--resume' in cmd and 'conv-1' in cmd
+    assert '-p=review' in cmd
+
+    def fake_capture(command, job, work, *, timeout, prompt=None):
+        return SimpleNamespace(
+            stdout=json.dumps({
+                'conversation_id': 'conv-2',
+                'status': 'SUCCESS',
+                'response': '{"ok": true}',
+                'usage': {'total_tokens': 123},
+            }),
+            stderr='',
+            returncode=0,
+        )
+
+    res = model_backends.run_gemini_agy_turn(
+        job=tmp_path,
+        work=tmp_path,
+        config={'agy': str(fake_agy)},
+        prompt='design',
+        capture_fn=fake_capture,
+        diagnostic_fn=str,
+    )
+    assert res['backend'] == 'agy_cli'
+    assert res['model'] == 'gemini-4-neon-xhigh'
+    assert res['completed'] is True
+    assert res['conversation_id'] == 'conv-2'
+
+    seen = []
+    def fake_run(root, candidate, *, retry_blocked=False, routing_overrides=None):
+        seen.append(candidate)
+        return {'candidate': candidate, 'state': 'S4_DUAL_AUDIT_READY'}
+
+    monkeypatch.setattr(smooth, 'run_candidate_to_v1', fake_run)
+    out = smooth.run_parallel(tmp_path, ['c1', 'c2', 'c3'], workers=3)
+    assert set(seen) == {'c1', 'c2', 'c3'}
+    assert list(out.keys()) == ['c1', 'c2', 'c3']
+    assert all(v['state'] == 'S4_DUAL_AUDIT_READY' for v in out.values())
