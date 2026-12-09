@@ -323,3 +323,70 @@ def test_agy_cli_local_neon_and_parallel_batch(tmp_path, monkeypatch):
     assert set(seen) == {'c1', 'c2', 'c3'}
     assert list(out.keys()) == ['c1', 'c2', 'c3']
     assert all(v['state'] == 'S4_DUAL_AUDIT_READY' for v in out.values())
+
+
+def test_proxy_and_window_gate_4metric_validation_and_hard_halt():
+    import numpy as np
+    import pandas as pd
+    import proxy_and_window_gate as gate
+
+    rng = np.random.default_rng(42)
+    dates = pd.bdate_range('2020-01-02', periods=400).strftime('%Y-%m-%d')
+    base_ret = rng.normal(0.0003, 0.012, size=len(dates))
+    target_close = 100.0 * np.cumprod(1.0 + base_ret)
+    proxy_good_close = 100.0 * np.cumprod(1.0 + base_ret + rng.normal(0.0, 0.0005, size=len(dates)))
+
+    target_df = pd.DataFrame({'date': dates, 'close': target_close})
+    proxy_good_df = pd.DataFrame({'date': dates, 'close': proxy_good_close, 'amount': 50_000_000.0})
+
+    ok_res = gate.validate_proxy_series(
+        target_df, proxy_good_df, target_symbol='510000.SH', proxy_symbol='510300.SH',
+    )
+    assert ok_res['status'] == 'approved'
+    assert ok_res['overlap_days'] == 400
+    assert ok_res['metrics']['correlation'] >= 0.95
+
+    # Reject short overlap (< 250 days)
+    short_res = gate.validate_proxy_series(
+        target_df.iloc[-120:], proxy_good_df.iloc[-120:],
+        target_symbol='510000.SH', proxy_symbol='510300.SH',
+    )
+    assert short_res['status'] == 'rejected'
+    assert any('重叠交易日不足' in r for r in short_res['reasons'])
+
+    # Reject inflated proxy & illiquid proxy
+    proxy_bad_close = 100.0 * np.cumprod(1.0 + base_ret + 0.0006)
+    proxy_bad_df = pd.DataFrame({'date': dates, 'close': proxy_bad_close, 'amount': 500_000.0})
+    bad_res = gate.validate_proxy_series(
+        target_df, proxy_bad_df, target_symbol='510000.SH', proxy_symbol='519999.SH',
+    )
+    assert bad_res['status'] == 'rejected'
+    assert any('代理收益虚高' in r for r in bad_res['reasons'])
+    assert any('流动性不足' in r for r in bad_res['reasons'])
+
+    # Pre-coding window gate: 2020-01-02 -> latest trading day
+    pass_win = gate.evaluate_window_gate(
+        {'510000.SH': {'start': '2020-01-02', 'end': '2026-12-08', 'proxy_symbol': '510300.SH'}},
+        latest_trading_day='2026-12-08',
+        proxy_validations=[ok_res],
+    )
+    assert pass_win['status'] == 'ok' and pass_win['allow_coding'] is True
+
+    # Late start -> hard history_short before coding
+    late_win = gate.evaluate_window_gate(
+        {'510000.SH': ('2022-03-01', '2026-12-08')},
+        latest_trading_day='2026-12-08',
+    )
+    assert late_win['status'] == 'history_short' and late_win['allow_coding'] is False
+
+    # Premature end -> window_not_latest
+    stale_win = gate.evaluate_window_gate(
+        {'510000.SH': ('2020-01-02', '2025-12-31')},
+        latest_trading_day='2026-12-08',
+    )
+    assert stale_win['status'] == 'window_not_latest' and stale_win['allow_coding'] is False
+
+    # Protocol window check
+    assert gate.verify_protocol_window('2020-01-02', '2026-12-08', latest_trading_day='2026-12-08')['ok'] is True
+    assert gate.verify_protocol_window('2021-01-04', '2026-12-08', latest_trading_day='2026-12-08')['ok'] is False
+    assert gate.verify_protocol_window('2020-01-02', '2025-12-31', latest_trading_day='2026-12-08')['ok'] is False

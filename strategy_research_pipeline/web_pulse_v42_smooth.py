@@ -24,6 +24,7 @@ import execution_profiles
 import managed_replay
 import model_backends
 import model_routing
+import proxy_and_window_gate
 import runner
 import v1_handoff as handoff
 import warning_sensitivity
@@ -226,7 +227,22 @@ def capability(job, config):
             domains = resolve_domains(profile['domains'], fields)
             import data_source_router
             routing_plans = data_source_router.plan_for_domains(profile, fields)
+            window_gate = None
+            if isinstance(spec.get('symbol_coverage'), dict) and spec.get('latest_trading_day'):
+                window_gate = proxy_and_window_gate.evaluate_window_gate(
+                    spec['symbol_coverage'],
+                    latest_trading_day=spec['latest_trading_day'],
+                    proxy_validations=spec.get('proxy_validations'),
+                )
+            elif spec.get('planned_start'):
+                wchk = proxy_and_window_gate.verify_protocol_window(
+                    spec['planned_start'],
+                    spec.get('planned_end') or spec['planned_start'],
+                )
+                if not wchk['ok']:
+                    window_gate = dict(status='history_short', allow_coding=False, reasons=wchk['reasons'])
             result.put(dict(domains=domains, routing_plans=routing_plans,
+                            window_gate=window_gate,
                             source_priority=profile['source_priority'],
                             caching_policy=profile['caching_policy'],
                             profile_sha256=sha256(profile_bytes).hexdigest()))
@@ -247,6 +263,8 @@ def capability(job, config):
         return 'BLOCKED_UNKNOWN_DATA'
     if statuses != {'supported'}:
         return 'UNSUPPORTED_DATA'
+    if admission.get('window_gate') and not admission['window_gate'].get('allow_coding', True):
+        return 'STOPPED_HISTORY_SHORT'
     return S2
 
 
@@ -411,8 +429,13 @@ In THIS session:
    screening_scope official, strategy_type, drawdown_scope, execution_profile_id=cn_daily_standard_v1,
    smooth_contract_version=42; rule_contract with universe,signal,rebalance,allocation,execution,
    data_availability (each kind paper/assumption/mixed, rule, basis). Do not add design_contract_version.
-   v1_preflight: planned_start/planned_end (exact dates if the brief specifies them;
-   otherwise freeze a continuous window based on source, verified data and warm-up before replay),
+   v1_preflight: planned_start/planned_end (HARD WINDOW GATE: planned_start MUST be <= 2020-01-02,
+   and planned_end MUST run all the way to the latest available trading day — never truncate early;
+   if any required symbol listed after 2020-01-02, you MUST validate any candidate proxy programmatically
+   via "{KERNEL/'proxy_and_window_gate.py'}" on >=250 overlap trading days [corr>=0.95, beta 0.90..1.10,
+   annual TE<=3%, CAGR diff<=1.5%, MDD diff<=2%, 300k capital <=10% median daily amount] and save
+   proxy_validation.json; if no approved proxy covers 2020-01-02..latest, STOP immediately with
+   history_short without writing replay_strategy.py),
    initial_capital (default 300000.0 / 30万 CNY unless brief specifies otherwise),
    cost_profile (default: stock & ETF commission_rate=0.0001 / 万1 with min_commission=5.0 CNY,
    SH stock transfer_rate=0.00001, stock sell tax_rate=0.0005, conservative slippage_rate=0.0015 / 15bp per side),
@@ -462,6 +485,20 @@ def ready(work, candidate, mounted):
     plan = protocol['v1_preflight']
     if plan['ledger_path'] != 'ledger.csv' or handoff.expected_sessions(work, plan) is None:
         raise ValueError('需要冻结独立正式交易日历和 ledger.csv')
+    window_check = proxy_and_window_gate.verify_protocol_window(
+        plan['planned_start'], plan['planned_end'],
+    )
+    if not window_check['ok']:
+        raise ValueError('；'.join(window_check['reasons']))
+    proxy_val_path = child(work, 'proxy_validation.json')
+    if proxy_val_path.is_file():
+        pval = json_object(plain_file(proxy_val_path))
+        entries = pval.get('validations') if isinstance(pval.get('validations'), list) else [pval]
+        rejected = [e for e in entries if e.get('status') != 'approved']
+        if rejected:
+            raise ValueError('代理标的未通过程序化4项验收：' + '; '.join(
+                '; '.join(e.get('reasons', [])) or str(e.get('proxy_symbol', '')) for e in rejected
+            ))
     brief = json_object(child(work, 'brief.json', file=True))
     if any(key in brief and plan[key] != brief[key] for key in ('planned_start', 'planned_end')):
         raise ValueError('协议窗口与简报不一致')

@@ -1,0 +1,266 @@
+"""Programmatic pre-coding history window gate (2020-01-02 -> latest trading day)
+and 4-metric overlap validation for candidate proxy instruments.
+
+No LLM black-box approval: every proxy must pass deterministic statistical
+checks on real overlapping market data before Stage 3 coding is allowed.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+MIN_START_DATE = '2020-01-02'
+MIN_OVERLAP_DAYS = 250
+MIN_CORRELATION = 0.95
+BETA_MIN = 0.90
+BETA_MAX = 1.10
+MAX_TRACKING_ERROR = 0.03
+MAX_CAGR_DIFF = 0.015
+MAX_MDD_DIFF = 0.02
+DEFAULT_CAPITAL = 300_000.0
+MAX_LIQUIDITY_PARTICIPATION = 0.10
+
+
+def _to_frame(rows) -> pd.DataFrame:
+    if isinstance(rows, pd.DataFrame):
+        df = rows.copy()
+    else:
+        df = pd.DataFrame(rows)
+    if 'date' not in df.columns or 'close' not in df.columns:
+        raise ValueError('行情序列必须包含 date 与 close 列')
+    df['date'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
+    df['close'] = pd.to_numeric(df['close'], errors='coerce')
+    if 'amount' in df.columns:
+        df['amount'] = pd.to_numeric(df['amount'], errors='coerce')
+    df = df.dropna(subset=['date', 'close']).drop_duplicates(subset=['date'], keep='last')
+    return df.sort_values('date').reset_index(drop=True)
+
+
+def _cagr_from_returns(returns: np.ndarray) -> float:
+    if len(returns) == 0:
+        return 0.0
+    nav = np.cumprod(1.0 + returns)
+    if nav[-1] <= 0:
+        return -1.0
+    return float(nav[-1] ** (252.0 / len(returns)) - 1.0)
+
+
+def _mdd_from_returns(returns: np.ndarray) -> float:
+    if len(returns) == 0:
+        return 0.0
+    nav = np.concatenate([[1.0], np.cumprod(1.0 + returns)])
+    peak = np.maximum.accumulate(nav)
+    dd = 1.0 - nav / np.where(peak > 0, peak, 1.0)
+    return float(np.max(dd))
+
+
+def validate_proxy_series(
+    target_rows,
+    proxy_rows,
+    *,
+    target_symbol: str = '',
+    proxy_symbol: str = '',
+    annual_fee_drag: float = 0.0,
+    capital: float = DEFAULT_CAPITAL,
+    max_participation: float = MAX_LIQUIDITY_PARTICIPATION,
+    min_overlap_days: int = MIN_OVERLAP_DAYS,
+    min_corr: float = MIN_CORRELATION,
+    beta_min: float = BETA_MIN,
+    beta_max: float = BETA_MAX,
+    max_te: float = MAX_TRACKING_ERROR,
+    max_cagr_diff: float = MAX_CAGR_DIFF,
+    max_mdd_diff: float = MAX_MDD_DIFF,
+    min_start: str = MIN_START_DATE,
+) -> dict:
+    """Validate whether a proxy instrument accurately replicates a target over their overlap."""
+    t_df = _to_frame(target_rows)
+    p_df = _to_frame(proxy_rows)
+    merged = pd.merge(
+        t_df[['date', 'close']].rename(columns={'close': 'target_close'}),
+        p_df[['date', 'close']].rename(columns={'close': 'proxy_close'}),
+        on='date',
+        how='inner',
+    ).sort_values('date').reset_index(drop=True)
+
+    overlap_days = int(len(merged))
+    overlap_start = str(merged['date'].iloc[0]) if overlap_days else None
+    overlap_end = str(merged['date'].iloc[-1]) if overlap_days else None
+    reasons: list[str] = []
+
+    if overlap_days < min_overlap_days:
+        reasons.append(f'重叠交易日不足：{overlap_days} < {min_overlap_days}')
+        return dict(
+            status='rejected',
+            target_symbol=target_symbol,
+            proxy_symbol=proxy_symbol,
+            overlap_days=overlap_days,
+            overlap_start=overlap_start,
+            overlap_end=overlap_end,
+            metrics={},
+            reasons=reasons,
+        )
+
+    r_t = merged['target_close'].pct_change().dropna().to_numpy(dtype=float)
+    r_p_raw = merged['proxy_close'].pct_change().dropna().to_numpy(dtype=float)
+    daily_drag = float(annual_fee_drag) / 252.0 if annual_fee_drag > 0 else 0.0
+    r_p = r_p_raw - daily_drag
+
+    if np.std(r_t) == 0 or np.std(r_p) == 0:
+        corr = 0.0
+        beta = 0.0
+    else:
+        corr = float(np.corrcoef(r_t, r_p)[0, 1])
+        var_p = float(np.var(r_p, ddof=1))
+        beta = float(np.cov(r_t, r_p, ddof=1)[0, 1] / var_p) if var_p > 0 else 0.0
+
+    te = float(np.std(r_p - r_t, ddof=1) * math.sqrt(252.0))
+    cagr_t = _cagr_from_returns(r_t)
+    cagr_p = _cagr_from_returns(r_p)
+    mdd_t = _mdd_from_returns(r_t)
+    mdd_p = _mdd_from_returns(r_p)
+    cagr_diff = abs(cagr_p - cagr_t)
+    mdd_diff = abs(mdd_p - mdd_t)
+
+    if corr < min_corr:
+        reasons.append(f'日收益相关系数不达标：{corr:.4f} < {min_corr:.2f}')
+    if not (beta_min <= beta <= beta_max):
+        reasons.append(f'Beta 超出区间：{beta:.4f} 不在 [{beta_min:.2f}, {beta_max:.2f}]')
+    if te > max_te:
+        reasons.append(f'年化跟踪误差超限：{te:.4f} > {max_te:.4f}')
+    if cagr_diff > max_cagr_diff:
+        bias = '代理收益虚高' if cagr_p > cagr_t else '代理收益偏低'
+        reasons.append(f'{bias}（重叠期年化差 {cagr_diff:.4f} > {max_cagr_diff:.4f}）')
+    if mdd_diff > max_mdd_diff:
+        bias = '代理回撤虚低' if mdd_p < mdd_t else '代理回撤偏深'
+        reasons.append(f'{bias}（重叠期最大回撤差 {mdd_diff:.4f} > {max_mdd_diff:.4f}）')
+
+    liquidity_participation = None
+    if 'amount' in p_df.columns:
+        recent_amt = p_df.loc[p_df['date'] >= min_start, 'amount'].dropna()
+        if len(recent_amt) > 0:
+            median_amt = float(recent_amt.median())
+            if median_amt <= 0:
+                reasons.append('代理标的日均成交额为 0，无法满足流动性要求')
+            else:
+                liquidity_participation = float(capital) / median_amt
+                if liquidity_participation > max_participation:
+                    reasons.append(
+                        f'代理流动性不足：{capital:.0f} 元占中位日成交额 '
+                        f'{liquidity_participation:.2%} > {max_participation:.0%}'
+                    )
+
+    metrics = dict(
+        correlation=round(corr, 6),
+        beta=round(beta, 6),
+        tracking_error=round(te, 6),
+        target_cagr=round(cagr_t, 6),
+        proxy_cagr=round(cagr_p, 6),
+        cagr_diff=round(cagr_diff, 6),
+        target_mdd=round(mdd_t, 6),
+        proxy_mdd=round(mdd_p, 6),
+        mdd_diff=round(mdd_diff, 6),
+        annual_fee_drag=float(annual_fee_drag),
+        liquidity_participation=round(liquidity_participation, 6) if liquidity_participation is not None else None,
+    )
+    return dict(
+        status='approved' if not reasons else 'rejected',
+        target_symbol=target_symbol,
+        proxy_symbol=proxy_symbol,
+        overlap_days=overlap_days,
+        overlap_start=overlap_start,
+        overlap_end=overlap_end,
+        metrics=metrics,
+        reasons=reasons,
+    )
+
+
+def evaluate_window_gate(
+    symbol_ranges: dict,
+    *,
+    latest_trading_day: str,
+    min_start: str = MIN_START_DATE,
+    proxy_validations: list[dict] | None = None,
+) -> dict:
+    """Pre-coding hard gate: every required symbol must cover min_start..latest_trading_day."""
+    latest = date.fromisoformat(latest_trading_day).isoformat()
+    req_start = date.fromisoformat(min_start).isoformat()
+    approved_proxies = {
+        (item.get('target_symbol'), item.get('proxy_symbol'))
+        for item in (proxy_validations or [])
+        if item.get('status') == 'approved'
+    }
+
+    short_symbols = []
+    stale_symbols = []
+    unapproved_proxies = []
+
+    for symbol, spec in symbol_ranges.items():
+        if isinstance(spec, (tuple, list)):
+            start_s, end_s = str(spec[0]), str(spec[1])
+            proxy_sym = None
+        else:
+            start_s, end_s = str(spec['start']), str(spec['end'])
+            proxy_sym = spec.get('proxy_symbol')
+
+        if proxy_sym and (symbol, proxy_sym) not in approved_proxies:
+            unapproved_proxies.append(f'{symbol}->{proxy_sym}')
+        if date.fromisoformat(start_s).isoformat() > req_start:
+            short_symbols.append(f'{symbol}(start={start_s})')
+        if date.fromisoformat(end_s).isoformat() < latest:
+            stale_symbols.append(f'{symbol}(end={end_s}<{latest})')
+
+    reasons = []
+    if unapproved_proxies:
+        reasons.append('未通过程序化4项验收的代理：' + ', '.join(unapproved_proxies))
+    if short_symbols:
+        reasons.append(f'历史起点晚于 {req_start}：' + ', '.join(short_symbols))
+    if stale_symbols:
+        reasons.append(f'未覆盖至最近交易日 {latest}：' + ', '.join(stale_symbols))
+
+    if unapproved_proxies or short_symbols:
+        status = 'history_short'
+    elif stale_symbols:
+        status = 'window_not_latest'
+    else:
+        status = 'ok'
+
+    return dict(
+        status=status,
+        allow_coding=(status == 'ok'),
+        min_start=req_start,
+        latest_trading_day=latest,
+        reasons=reasons,
+    )
+
+
+def verify_protocol_window(
+    planned_start: str,
+    planned_end: str,
+    *,
+    latest_trading_day: str | None = None,
+    min_start: str = MIN_START_DATE,
+) -> dict:
+    """Verify frozen protocol window starts by 2020-01-02 and runs through latest trading day."""
+    reasons = []
+    start_iso = date.fromisoformat(planned_start).isoformat()
+    end_iso = date.fromisoformat(planned_end).isoformat()
+    req_start = date.fromisoformat(min_start).isoformat()
+    if start_iso > req_start:
+        reasons.append(f'回测起点 {start_iso} 晚于硬门槛 {req_start}（至少从2020年首个交易日起）')
+    if latest_trading_day is not None:
+        latest_iso = date.fromisoformat(latest_trading_day).isoformat()
+        if end_iso < latest_iso:
+            reasons.append(f'回测终点 {end_iso} 早于最近交易日 {latest_iso}，禁止提前截断')
+    return dict(ok=not reasons, planned_start=start_iso, planned_end=end_iso, reasons=reasons)
+
+
+def save_validation(path: Path, report: dict) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    return path
