@@ -67,6 +67,9 @@ def build_design_prompt(source_excerpt: str, profile_path: Path = DEFAULT_PROFIL
     menu_lines = '\n'.join(f'- {item["domain"]} (主源: {item["primary"]})' for item in menu)
     return (
         '你是阶段 2A 量化策略方案设计师（Gemini）。请基于下方带页码的研报原文输出策略设计方案与 brief.json。\n'
+        '【强约束：默认回测资金与成本口径】\n'
+        '1. 除非用户明确指定资金参数，否则 `initial_capital` 一律默认为 `300000.0`（30 万人民币）。\n'
+        '2. 手续费与滑点默认口径：股票与 ETF 佣金统一万分之 1（`0.0001`）、最低 5 元（无免五）、沪市股票过户费万 0.1、股票卖出印花税千 0.5；滑点按参考实盘略加一档的保守口径（单边 15bp / `0.0015`）。\n'
         '【强约束：数据域命名规范】\n'
         '1. `required_fields` 必须严格从下方标准数据域菜单中选择，禁止自行拼接或发明复合英文名！\n'
         '2. 若研报需要同时用到多个标准域（例如行业分类 + 分红 + 财报利润），请拆分成多条标准域名分别列出。\n'

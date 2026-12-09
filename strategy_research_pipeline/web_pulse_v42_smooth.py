@@ -412,7 +412,10 @@ In THIS session:
    smooth_contract_version=42; rule_contract with universe,signal,rebalance,allocation,execution,
    data_availability (each kind paper/assumption/mixed, rule, basis). Do not add design_contract_version.
    v1_preflight: planned_start/planned_end (exact dates if the brief specifies them;
-   otherwise freeze a continuous window based on source, verified data and warm-up before replay), initial_capital, cost_profile,
+   otherwise freeze a continuous window based on source, verified data and warm-up before replay),
+   initial_capital (default 300000.0 / 30万 CNY unless brief specifies otherwise),
+   cost_profile (default: stock & ETF commission_rate=0.0001 / 万1 with min_commission=5.0 CNY,
+   SH stock transfer_rate=0.00001, stock sell tax_rate=0.0005, conservative slippage_rate=0.0015 / 15bp per side),
    proxy_used, ledger_path=ledger.csv, date_column=date, equity_column, ledger_market=CN,
    calendar_path (separate ISO session array cut from the independent data/calendar.json). If using
    a proxy, bind approved_proxy_evidence status/basis/files using candidate-relative input paths.

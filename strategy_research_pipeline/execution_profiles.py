@@ -13,7 +13,16 @@ from types import MappingProxyType
 
 PROFILE_ID = 'cn_daily_standard_v1'
 _PROFILE = '''{
-  "initial_capital": 10000000.00,
+  "initial_capital": 300000.00,
+  "cost_defaults": {
+    "commission_rate": 0.0001,
+    "etf_commission_rate": 0.0001,
+    "min_commission": 5.00,
+    "transfer_rate": 0.00001,
+    "stamp_duty_rate": 0.0005,
+    "slippage_rate": 0.0015,
+    "cost_profile": "默认30万本金；股票与ETF佣金统一万1（最低5元，无免五），沪市股票过户费万0.1，股票卖出印花税千0.5，单边15bp保守滑点"
+  },
   "target": "信号收盘后一次折算未复权价格下的目标整数股数，成交日不重算。原文约定优先。",
   "orders": "默认下一开市日以可验证价格成交。先卖后买；按冻结优先序分配确认可用资金，同优先级按证券代码排序。不足时向下取合法手数。",
   "carry": "仅顺延受阻未成交股数；新目标形成后覆盖旧剩余股数。",

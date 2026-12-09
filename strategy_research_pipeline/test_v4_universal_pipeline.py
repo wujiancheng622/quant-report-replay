@@ -260,7 +260,7 @@ def test_pending_v4_freezes_only_after_verified_common_history(candidate):
     assert final['formal_replay_window']==dict(start=days[351],end=days[-1])
     assert protocol['v1_preflight']['planned_start']==days[351]
     assert protocol['v1_preflight']['planned_end']==days[-1]
-    assert protocol['v1_preflight']['initial_capital']==10_000_000
+    assert protocol['v1_preflight']['initial_capital']==300_000
     assert approved['runtime_guards']==protocol['runtime_guards']
     assert not (work/v4.PENDING).exists()
     prior = {path:path.read_bytes() for path in (work/v4.APPROVAL,job/'protocol.json',job/'freeze_receipt.json')}
@@ -356,7 +356,7 @@ def test_runner_queues_same_candidate_as_data_retry_and_resumes_its_signed_desig
 def test_match_protocol_blocks_v4_tampering(guarded,field,value):
     job,design,protocol = guarded
     assert protocol['execution_profile_sha256']==profiles.EXECUTION_PROFILE_SHA256==(
-        '8e7afdc1647167a29b79d4ba20a961dd7d326808ead24e762dcf4f32a57ca45d')
+        '1eebb1c0e32a060ec549f5091ac74c54ba50fd731961f0dbe873b4c4a47159bb')
     pilot.match_protocol(job,design)
     save_json(job/'protocol.json',dict(protocol,**{field:value}))
     with pytest.raises(pilot.Pending,match='不一致'):
