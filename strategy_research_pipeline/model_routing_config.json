@@ -1,4 +1,9 @@
 {
+  "design_review": {
+    "backend": "codex_cli",
+    "model": "gpt-6.2-sol",
+    "effort": "high"
+  },
   "coding": {
     "model": "gpt-6.2-sol",
     "effort": "medium",

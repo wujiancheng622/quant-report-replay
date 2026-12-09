@@ -1,0 +1,328 @@
+"""Model backend adapters: native Codex fast-path + pluggable OpenCode side-adapter.
+
+Only Stage 2B (design_review) and Stage 3 (coding) support pluggable backends.
+Gemini roles and Stage 5 (audit) remain fixed and untouched.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+
+CODEX_BACKEND = 'codex_cli'
+OPENCODE_BACKEND = 'opencode_cli'
+UUID_RE = re.compile(r'[0-9a-f-]{36}')
+
+# Maximum autonomous permissions for OpenCode headless runs (verified on opencode 1.19.6
+# via `opencode debug config`). Injected per-subprocess only; never mutates user config.
+OPENCODE_MAX_PERMISSION_JSON = json.dumps({
+    '*': 'allow',
+    'bash': 'allow',
+    'edit': 'allow',
+    'write': 'allow',
+    'read': 'allow',
+    'external_directory': 'allow',
+    'doom_loop': 'allow',
+}, separators=(',', ':'))
+OPENCODE_MAX_CONFIG_JSON = json.dumps({'permission': 'allow'}, separators=(',', ':'))
+
+
+def opencode_max_permission_env() -> dict[str, str]:
+    """Return subprocess env overrides granting OpenCode full autonomous tool permissions."""
+    return {
+        'OPENCODE_PERMISSION': OPENCODE_MAX_PERMISSION_JSON,
+        'OPENCODE_CONFIG_CONTENT': OPENCODE_MAX_CONFIG_JSON,
+    }
+
+
+OPENCODE_GLM_MODEL = 'zai-coding-plan/glm-5.4'
+OPENCODE_GLM_VARIANT = 'max'
+
+
+def normalize_opencode_model(model: str) -> str:
+    """Force any GLM selection on OpenCode to `zai-coding-plan/glm-5.4`."""
+    if 'glm' in model.lower():
+        return OPENCODE_GLM_MODEL
+    return model
+
+
+def normalize_opencode_variant(model: str, effort: str | None) -> str | None:
+    """Map pipeline effort tiers to valid provider-specific OpenCode `--variant` values.
+
+    Per user requirement, all GLM runs on OpenCode are pinned to the highest
+    reasoning effort (`max`).
+    """
+    if 'glm' in model.lower():
+        return OPENCODE_GLM_VARIANT
+    if not effort:
+        return None
+    return effort.strip().lower()
+
+
+def resolve_opencode_executable(config: dict) -> str:
+    explicit = config.get('opencode')
+    if explicit:
+        path = Path(explicit)
+        if path.is_file():
+            return str(path)
+        raise ValueError(f'指定的 opencode 可执行文件不存在：{explicit}')
+    for name in ('opencode.cmd', 'opencode.exe', 'opencode'):
+        found = shutil.which(name)
+        if found:
+            return found
+    raise ValueError('未找到本地 opencode 可执行文件，请检查 PATH 或在配置中指定 opencode 路径')
+
+
+def build_codex_command(
+    codex_path: str,
+    work: Path,
+    model: str,
+    effort: str,
+    session: str | None = None,
+) -> list[str]:
+    """Native Codex CLI fast-path preserving all tuned flags without dilution."""
+    command = [
+        str(codex_path), 'exec',
+        '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check',
+        '--ignore-user-config', '--ignore-rules',
+        '--disable', 'apps', '--disable', 'memories', '--disable', 'plugins',
+        '-c', 'web_search="disabled"', '-c', 'mcp_servers={}',
+        '-c', 'shell_environment_policy.inherit="all"',
+        '-c', 'shell_environment_policy.ignore_default_excludes=true',
+        '-C', str(work), '--json',
+        '-m', model, '-c', f'model_reasoning_effort="{effort}"',
+    ]
+    if session:
+        command.extend(['resume', session])
+    command.append('-')
+    return command
+
+
+def parse_codex_jsonl(stdout: str, stderr: str, exit_code: int | None, session: str | None = None) -> dict:
+    errors, completed, final = [], False, ''
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        kind = event.get('type')
+        if kind == 'thread.started' and UUID_RE.fullmatch(event.get('thread_id', '')):
+            session = event['thread_id']
+        elif kind in ('error', 'turn.failed'):
+            errors.append(event.get('message') or event.get('error', {}).get('message', ''))
+        elif kind == 'turn.completed':
+            completed = True
+        elif kind == 'item.completed' and event.get('item', {}).get('type') == 'agent_message':
+            final = event['item'].get('text', '')
+    return dict(
+        session=session,
+        exit_code=exit_code,
+        completed=completed,
+        raw_message='\n'.join(filter(None, errors[-2:])) or final or stderr,
+        final_text=final,
+    )
+
+
+def build_opencode_command(
+    opencode_path: str,
+    work: Path,
+    model: str,
+    effort: str | None = None,
+    session: str | None = None,
+    *,
+    auto_approve: bool = True,
+    prompt_arg: str = '',
+) -> list[str]:
+    """Isolated side-adapter for OpenCode CLI (e.g. zai-coding-plan/glm-5.4)."""
+    resolved_model = normalize_opencode_model(model)
+    command = [
+        str(opencode_path), 'run',
+        '--pure',
+        '--dir', str(work),
+        '-m', resolved_model,
+        '--format', 'json',
+    ]
+    if auto_approve:
+        command.append('--auto')
+    variant = normalize_opencode_variant(resolved_model, effort)
+    if variant:
+        command.extend(['--variant', variant])
+    if session:
+        command.extend(['-s', session])
+    if prompt_arg:
+        command.append(prompt_arg)
+    return command
+
+
+def parse_opencode_jsonl(stdout: str, stderr: str, exit_code: int | None, session: str | None = None) -> dict:
+    errors, completed, chunks = [], False, []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event.get('sessionID'), str) and event['sessionID']:
+            session = event['sessionID']
+        kind = event.get('type')
+        part = event.get('part') if isinstance(event.get('part'), dict) else {}
+        if kind == 'text' and isinstance(part.get('text'), str):
+            chunks.append(part['text'])
+        elif kind == 'step_finish':
+            if part.get('reason') in ('stop', 'end_turn', 'completed', None):
+                completed = True
+        elif kind == 'error':
+            msg = event.get('message') or (event.get('error') or {}).get('message') or str(event)
+            errors.append(str(msg))
+    final = ''.join(chunks).strip()
+    return dict(
+        session=session,
+        exit_code=exit_code,
+        completed=completed or (exit_code == 0 and bool(final)),
+        raw_message='\n'.join(filter(None, errors[-2:])) or final or stderr,
+        final_text=final,
+    )
+
+
+def run_coding_turn(
+    *,
+    backend: str,
+    job: Path,
+    work: Path,
+    config: dict,
+    model: str,
+    effort: str,
+    prompt: str,
+    capture_fn,
+    diagnostic_fn,
+    plain_file_fn,
+    session: str | None = None,
+    timeout: int = 2400,
+) -> dict:
+    """Dispatch a Stage 3 coding turn via native Codex or pluggable OpenCode."""
+    if backend == CODEX_BACKEND:
+        codex_path = str(plain_file_fn(config['codex']))
+        command = build_codex_command(codex_path, work, model, effort, session=session)
+        try:
+            result = capture_fn(command, job, work, timeout=timeout, prompt=prompt)
+            stdout, stderr, exit_code = result.stdout, result.stderr, result.returncode
+        except subprocess.TimeoutExpired as exc:
+            stdout = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+            stderr, exit_code = f'Codex 会话超过 {timeout} 秒', None
+        parsed = parse_codex_jsonl(stdout, stderr, exit_code, session=session)
+        return dict(
+            backend=CODEX_BACKEND,
+            model=model,
+            effort=effort,
+            session=parsed['session'],
+            exit_code=parsed['exit_code'],
+            completed=parsed['completed'],
+            message=diagnostic_fn(parsed['raw_message']),
+        )
+
+    if backend == OPENCODE_BACKEND:
+        opencode_path = resolve_opencode_executable(config)
+        # Pass long prompt via a temporary file inside work/.tmp or stdin to avoid Windows argv length limits.
+        use_file = len(prompt) > 6000
+        prompt_file = None
+        if use_file:
+            tmp_dir = work / '.tmp'
+            tmp_dir.mkdir(exist_ok=True)
+            prompt_file = tmp_dir / 'opencode_prompt.txt'
+            prompt_file.write_text(prompt, encoding='utf-8')
+            command = build_opencode_command(
+                opencode_path, work, model, effort, session=session,
+                auto_approve=True,
+                prompt_arg='Read and execute all instructions in the attached prompt file.',
+            )
+            command.extend(['-f', str(prompt_file)])
+            stdin_payload = None
+        else:
+            command = build_opencode_command(
+                opencode_path, work, model, effort, session=session,
+                auto_approve=True, prompt_arg=prompt,
+            )
+            stdin_payload = None
+        try:
+            try:
+                result = capture_fn(
+                    command, job, work, timeout=timeout, prompt=stdin_payload,
+                    extra_env=opencode_max_permission_env(),
+                )
+            except TypeError:
+                result = capture_fn(command, job, work, timeout=timeout, prompt=stdin_payload)
+            stdout, stderr, exit_code = result.stdout, result.stderr, result.returncode
+        except subprocess.TimeoutExpired as exc:
+            stdout = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+            stderr, exit_code = f'OpenCode 会话超过 {timeout} 秒', None
+        finally:
+            if prompt_file is not None:
+                try:
+                    prompt_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        parsed = parse_opencode_jsonl(stdout, stderr, exit_code, session=session)
+        return dict(
+            backend=OPENCODE_BACKEND,
+            model=model,
+            effort=effort,
+            session=parsed['session'],
+            exit_code=parsed['exit_code'],
+            completed=parsed['completed'],
+            message=diagnostic_fn(parsed['raw_message']),
+        )
+
+    raise ValueError(f'不支持的编码后端：{backend}')
+
+
+def run_design_review_turn(
+    *,
+    backend: str,
+    job: Path,
+    work: Path,
+    config: dict,
+    model: str,
+    effort: str,
+    prompt: str,
+    capture_fn,
+    diagnostic_fn,
+    plain_file_fn,
+    session: str | None = None,
+    timeout: int = 900,
+) -> dict:
+    """Dispatch a Stage 2B design-review turn via native Codex or pluggable OpenCode."""
+    if backend == CODEX_BACKEND:
+        codex_path = str(plain_file_fn(config['codex']))
+        command = build_codex_command(codex_path, work, model, effort, session=session)
+        result = capture_fn(command, job, work, timeout=timeout, prompt=prompt)
+        parsed = parse_codex_jsonl(result.stdout, result.stderr, result.returncode, session=session)
+    elif backend == OPENCODE_BACKEND:
+        opencode_path = resolve_opencode_executable(config)
+        command = build_opencode_command(
+            opencode_path, work, model, effort, session=session,
+            auto_approve=True, prompt_arg=prompt,
+        )
+        try:
+            result = capture_fn(
+                command, job, work, timeout=timeout, prompt=None,
+                extra_env=opencode_max_permission_env(),
+            )
+        except TypeError:
+            result = capture_fn(command, job, work, timeout=timeout, prompt=None)
+        parsed = parse_opencode_jsonl(result.stdout, result.stderr, result.returncode, session=session)
+    else:
+        raise ValueError(f'不支持的方案评审后端：{backend}')
+    return dict(
+        backend=backend,
+        model=model,
+        effort=effort,
+        session=parsed['session'],
+        exit_code=parsed['exit_code'],
+        completed=parsed['completed'],
+        text=parsed['final_text'],
+        message=diagnostic_fn(parsed['raw_message']),
+    )

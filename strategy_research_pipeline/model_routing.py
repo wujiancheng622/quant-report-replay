@@ -7,18 +7,29 @@ import re
 
 
 DEFAULT_CONFIG = Path(__file__).with_name('model_routing_config.json')
+BACKENDS = {'codex_cli', 'opencode_cli'}
+PLUGGABLE_STAGES = {'design_review', 'coding'}
 FIELDS = {
-    'coding': ('model', 'effort', 'escalation_effort'),
+    'design_review': ('backend', 'model', 'effort'),
+    'coding': ('backend', 'model', 'effort', 'escalation_effort'),
     'audit': ('model', 'effort'),
     'research': ('model', 'effort'),
     'legacy_dual': ('model', 'effort'),
 }
+OPTIONAL_FIELDS = {
+    'design_review': {'backend'},
+    'coding': {'backend'},
+}
 OPTIONS = {
     f'{stage}_{field}': (stage, field)
-    for stage in ('coding', 'audit')
+    for stage in ('design_review', 'coding', 'audit')
     for field in FIELDS[stage]
 }
 EFFORTS = {'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}
+
+
+def backend_for(route: dict) -> str:
+    return route.get('backend', 'codex_cli')
 
 
 def read_config(path):
@@ -53,12 +64,19 @@ def load(overrides=None, *, environ=None, check_path=Path, legacy_model=None):
         if value is not None:
             routes[stage][field] = value
     for stage, fields in FIELDS.items():
+        optional = OPTIONAL_FIELDS.get(stage, set())
         for field in fields:
+            if field in optional and field not in routes.get(stage, {}):
+                continue
             value = routes.get(stage, {}).get(field)
-            valid = isinstance(value, str) and (
-                re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*', value)
-                if field == 'model' else value in EFFORTS
-            )
+            if field == 'backend':
+                valid = isinstance(value, str) and value in BACKENDS
+            elif field == 'model':
+                valid = isinstance(value, str) and bool(
+                    re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*', value)
+                )
+            else:
+                valid = isinstance(value, str) and value in EFFORTS
             if not valid:
                 raise ValueError(f'模型路由配置 {stage}.{field} 无效')
     return routes

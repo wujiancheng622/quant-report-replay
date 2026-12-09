@@ -1564,6 +1564,101 @@ def adjudicate(audits, simulations, conflicts, cross, artifacts):
                 caveats=[item for s in simulations.values() for item in s['notes']])
 
 
+def evidence_backed_p0_disputes(audits, artifacts):
+    """Filter R1 mismatches so only evidence-backed P0/critical disputes trigger R2."""
+    raw = disputes(audits)
+    backed = []
+    for item in raw:
+        fid = item['finding_id']
+        if fid in ('timeline', 'coverage'):
+            backed.append(item)
+            continue
+        has_ev = False
+        for who in ('codex', 'gemini'):
+            side = item.get(who)
+            if (isinstance(side, dict)
+                    and (side.get('severity') == 'P0' or fid in simulation_gate.CRITICAL)
+                    and side.get('actual_violation') == 'yes'
+                    and str(side.get('evidence') or '').strip()
+                    and simulation_gate.has_reference(side, artifacts)):
+                has_ev = True
+                break
+        if has_ev:
+            backed.append(item)
+    return backed
+
+
+def adjudicate_three_tier(audits, simulations, conflicts, cross, artifacts):
+    """Red / Yellow / Green 3-tier adjudication after at most 1 R2 round (no R3).
+
+    - green  (passed): no hard blockers and no residual disputes.
+    - red    (audit_rejected): deterministic hard blocker OR confirmed/unrebutted
+      evidence-backed P0 violation.
+    - yellow (passed_with_dispute_banner): non-fatal opinion/interpretation disputes
+      only -> passes with a red-highlighted dispute summary banner for human sign-off.
+    """
+    base = adjudicate(audits, simulations, conflicts, cross, artifacts)
+    if base['hard']:
+        return dict(
+            tier='red',
+            status='audit_rejected',
+            hard=base['hard'],
+            pending=base['pending'],
+            caveats=base['caveats'],
+            dispute_banner=None,
+        )
+
+    votes = {who: verified_cross(value, conflicts, artifacts) for who, value in (cross or {}).items()}
+    evidence_p0 = []
+    for who, audit in audits.items():
+        for item in audit.get('checks', ()):
+            if (item.get('severity') == 'P0'
+                    and item.get('actual_violation') == 'yes'
+                    and str(item.get('evidence') or '').strip()
+                    and simulation_gate.has_reference(item, artifacts)
+                    and not (cross and all(v.get(item['id']) == 'dismissed' for v in votes.values()))):
+                evidence_p0.append((item['id'], f'{who} 实证 P0：{item["evidence"]}'))
+    for who, value in (cross or {}).items():
+        for item in value.get('late_p0', ()):
+            if str(item.get('evidence') or '').strip() and simulation_gate.has_reference(item, artifacts):
+                evidence_p0.append((item['rule'], f'{who} R2 实证 P0：{item["evidence"]}'))
+
+    if evidence_p0:
+        return dict(
+            tier='red',
+            status='audit_rejected',
+            hard=list(dict.fromkeys(evidence_p0)),
+            pending=base['pending'],
+            caveats=base['caveats'],
+            dispute_banner=None,
+        )
+
+    if base['pending']:
+        banner = dict(
+            red_highlight=True,
+            title='双模型盲审黄灯提示（非致命观点/口径分歧，待人工确认）',
+            summary_lines=[f'[{code}] {msg}' for code, msg in base['pending']],
+            items=[dict(code=code, detail=msg) for code, msg in base['pending']],
+        )
+        return dict(
+            tier='yellow',
+            status='passed_with_dispute_banner',
+            hard=[],
+            pending=base['pending'],
+            caveats=base['caveats'],
+            dispute_banner=banner,
+        )
+
+    return dict(
+        tier='green',
+        status='passed',
+        hard=[],
+        pending=[],
+        caveats=base['caveats'],
+        dispute_banner=None,
+    )
+
+
 def historical_inputs(job):
     r = runner()
     score = read_json(r.official_score_path(job))

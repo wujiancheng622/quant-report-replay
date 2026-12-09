@@ -1,0 +1,250 @@
+"""Tests for upgraded 6-stage pipeline components and pluggable model backends."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import design_review_gate
+import dual_pilot
+import model_backends
+import model_routing
+import warning_sensitivity
+import web_pulse_v42_smooth as smooth
+
+
+def test_model_routing_defaults_and_pluggable_scope():
+    routes = model_routing.load()
+    assert model_routing.backend_for(routes['design_review']) == 'codex_cli'
+    assert model_routing.backend_for(routes['coding']) == 'codex_cli'
+    assert 'backend' not in routes['audit']
+
+    overridden = model_routing.load({
+        'design_review_backend': 'opencode_cli',
+        'design_review_model': 'zai-coding-plan/glm-5.4',
+        'coding_backend': 'opencode_cli',
+        'coding_model': 'zai-coding-plan/glm-5.4',
+    })
+    assert overridden['design_review']['backend'] == 'opencode_cli'
+    assert overridden['design_review']['model'] == 'zai-coding-plan/glm-5.4'
+    assert overridden['coding']['backend'] == 'opencode_cli'
+    assert overridden['coding']['model'] == 'zai-coding-plan/glm-5.4'
+
+
+def test_model_routing_rejects_audit_backend(tmp_path):
+    bad = tmp_path / 'bad.json'
+    bad.write_text(json.dumps({'audit': {'backend': 'opencode_cli', 'model': 'x', 'effort': 'high'}}), encoding='utf-8')
+    with pytest.raises(ValueError, match='audit 含无效字段'):
+        model_routing.load({'model_config': str(bad)})
+
+
+def test_codex_native_command_preserves_all_tuned_flags(tmp_path):
+    cmd = model_backends.build_codex_command(
+        'C:/codex.exe', tmp_path, 'gpt-6.2-sol', 'medium', session='11111111-2222-3333-4444-555555555555'
+    )
+    assert '--dangerously-bypass-approvals-and-sandbox' in cmd
+    assert '--ignore-user-config' in cmd
+    assert '--ignore-rules' in cmd
+    assert 'web_search="disabled"' in cmd
+    assert 'mcp_servers={}' in cmd
+    assert 'model_reasoning_effort="medium"' in cmd
+    assert 'resume' in cmd and '11111111-2222-3333-4444-555555555555' in cmd
+
+
+def test_opencode_command_and_jsonl_parser(tmp_path):
+    cmd = model_backends.build_opencode_command(
+        'opencode.cmd', tmp_path, 'zai-coding-plan/glm-5.4', 'high', session='ses_abc123', prompt_arg='hello'
+    )
+    assert cmd[:4] == ['opencode.cmd', 'run', '--pure', '--dir']
+    assert '--auto' in cmd
+    assert '-m' in cmd and 'zai-coding-plan/glm-5.4' in cmd
+    assert '--variant' in cmd and 'max' in cmd
+    assert '-s' in cmd and 'ses_abc123' in cmd
+    assert model_backends.normalize_opencode_model('zai-coding-plan/glm-5.3-flash') == 'zai-coding-plan/glm-5.4'
+    assert model_backends.normalize_opencode_model('glm-5.4') == 'zai-coding-plan/glm-5.4'
+    assert model_backends.normalize_opencode_variant('zai-coding-plan/glm-5.4', 'low') == 'max'
+    assert model_backends.normalize_opencode_variant('zai-coding-plan/glm-5.4', 'medium') == 'max'
+    assert model_backends.normalize_opencode_variant('zai-coding-plan/glm-5.4', 'high') == 'max'
+    assert model_backends.normalize_opencode_variant('zai-coding-plan/glm-5.4', None) == 'max'
+    perm_env = model_backends.opencode_max_permission_env()
+    assert json.loads(perm_env['OPENCODE_PERMISSION'])['*'] == 'allow'
+    assert json.loads(perm_env['OPENCODE_PERMISSION'])['bash'] == 'allow'
+    assert json.loads(perm_env['OPENCODE_CONFIG_CONTENT'])['permission'] == 'allow'
+
+    stdout = '\n'.join([
+        json.dumps({'type': 'step_start', 'sessionID': 'ses_xyz999', 'part': {'type': 'step-start'}}),
+        json.dumps({'type': 'text', 'sessionID': 'ses_xyz999', 'part': {'type': 'text', 'text': 'OK'}}),
+        json.dumps({'type': 'step_finish', 'sessionID': 'ses_xyz999', 'part': {'reason': 'stop'}}),
+    ])
+    parsed = model_backends.parse_opencode_jsonl(stdout, '', 0)
+    assert parsed['session'] == 'ses_xyz999'
+    assert parsed['completed'] is True
+    assert parsed['final_text'] == 'OK'
+
+
+def test_run_coding_turn_opencode_dispatch(tmp_path):
+    fake_opencode = tmp_path / 'opencode.cmd'
+    fake_opencode.write_text('', encoding='utf-8')
+    seen = {}
+
+    def fake_capture(command, job, work, *, timeout, prompt=None, extra_env=None):
+        seen['command'] = command
+        seen['extra_env'] = extra_env
+        out = '\n'.join([
+            json.dumps({'type': 'text', 'sessionID': 'ses_live1', 'part': {'type': 'text', 'text': 'done'}}),
+            json.dumps({'type': 'step_finish', 'sessionID': 'ses_live1', 'part': {'reason': 'stop'}}),
+        ])
+        return SimpleNamespace(stdout=out, stderr='', returncode=0)
+
+    res = model_backends.run_coding_turn(
+        backend='opencode_cli',
+        job=tmp_path,
+        work=tmp_path,
+        config={'opencode': str(fake_opencode)},
+        model='zai-coding-plan/glm-5.4',
+        effort='medium',
+        prompt='implement strategy',
+        capture_fn=fake_capture,
+        diagnostic_fn=str,
+        plain_file_fn=Path,
+    )
+    assert res['backend'] == 'opencode_cli'
+    assert res['session'] == 'ses_live1'
+    assert res['completed'] is True
+    assert 'zai-coding-plan/glm-5.4' in seen['command']
+    assert '--auto' in seen['command']
+    assert seen['extra_env'] == model_backends.opencode_max_permission_env()
+
+
+def test_design_review_gate_zero_issues_immediate_freeze():
+    st = design_review_gate.init_state('abc123')
+    st = design_review_gate.apply_round(st, {'issues': []})
+    assert st['status'] == 'frozen'
+    assert st['frozen_at_round'] == 1
+    assert st['forced_freeze'] is False
+
+
+def test_design_review_gate_anti_drift_and_round3_unconditional_freeze():
+    st = design_review_gate.init_state('abc123')
+    st = design_review_gate.apply_round(st, {
+        'issues': [
+            {'id': 'D1', 'severity': 'P0', 'description': '缺少停牌处理'},
+            {'id': 'D2', 'severity': 'P1', 'description': '费率口径未写明'},
+        ]
+    })
+    assert st['status'] == 'open'
+    assert st['open_issue_ids'] == ['D1', 'D2']
+
+    # Round 2 resolves D1, leaves D2 open, and attempts to smuggle a new issue D99
+    st = design_review_gate.apply_round(st, {
+        'verdicts': [
+            {'id': 'D1', 'status': 'resolved'},
+            {'id': 'D2', 'status': 'unresolved'},
+            {'id': 'D99', 'status': 'unresolved'},
+        ],
+        'issues': [{'id': 'D100', 'description': '新挑的风格毛病'}],
+    })
+    assert st['status'] == 'open'
+    assert st['open_issue_ids'] == ['D2']
+    assert len(st['ignored_new_issues']) == 2
+
+    # Round 3 still leaves D2 unresolved -> unconditional forced freeze with residual note
+    st = design_review_gate.apply_round(st, {'verdicts': [{'id': 'D2', 'status': 'unresolved'}]})
+    assert st['status'] == 'frozen'
+    assert st['frozen_at_round'] == 3
+    assert st['forced_freeze'] is True
+    assert [n['id'] for n in st['residual_notes']] == ['D2']
+
+
+def test_warning_sensitivity_pass_and_red_flags():
+    ok = warning_sensitivity.evaluate_warnings([
+        {'symbol': '600000.SH', 'date': '2024-01-02', 'position_weight': 0.01, 'estimated_nav_impact': 0.0005},
+        {'symbol': '600519.SH', 'date': '2024-01-03', 'position_weight': 0.02, 'estimated_nav_impact': 0.0010},
+    ])
+    assert ok['status'] == 'pass'
+    assert ok['warning_count'] == 2
+
+    big_pos = warning_sensitivity.evaluate_warnings([
+        {'symbol': '600000.SH', 'date': '2024-01-02', 'position_weight': 0.06, 'estimated_nav_impact': 0.001},
+    ])
+    assert big_pos['status'] == 'red_flag'
+    assert big_pos['flagged_positions'][0]['symbol'] == '600000.SH'
+
+    big_nav = warning_sensitivity.evaluate_warnings([
+        {'symbol': f'00000{i}.SZ', 'date': '2024-01-02', 'position_weight': 0.02, 'estimated_nav_impact': 0.002}
+        for i in range(4)
+    ])
+    assert big_nav['status'] == 'red_flag'
+
+
+def test_dual_pilot_three_tier_adjudication_green_yellow_red():
+    artifacts = {'replay_strategy.py': {'lines': 20}}
+    clean_check = {
+        'id': 'S1', 'status': 'pass', 'severity': 'none', 'actual_violation': 'no',
+        'evidence': 'ok', 'references': [{'file': 'replay_strategy.py', 'location': 'line 1'}],
+    }
+    timeline = {
+        'evaluation_use': 'test', 'first_evaluation_signal': '2020-01-02',
+        'last_selection_signal': '2019-12-31', 'target': 'ret',
+        'last_training_label_observation': '2019-12-31',
+    }
+    audits = {
+        who: {'checks': [clean_check], 'validation_timeline': timeline, 'key_evidence_complete': True}
+        for who in ('codex', 'gemini')
+    }
+    sims = {who: {'hard': [], 'pending': [], 'notes': [], 'program_gaps': []} for who in ('codex', 'gemini')}
+
+    # Green
+    g = dual_pilot.adjudicate_three_tier(audits, sims, [], None, artifacts)
+    assert g['tier'] == 'green' and g['status'] == 'passed'
+
+    # Yellow: non-P0 / opinion pending item without evidence-backed P0
+    sims_y = {
+        'codex': {'hard': [], 'pending': [('S2', '两家对基准口径看法略有不同')], 'notes': [], 'program_gaps': []},
+        'gemini': {'hard': [], 'pending': [], 'notes': [], 'program_gaps': []},
+    }
+    y = dual_pilot.adjudicate_three_tier(audits, sims_y, [], None, artifacts)
+    assert y['tier'] == 'yellow'
+    assert y['status'] == 'passed_with_dispute_banner'
+    assert y['dispute_banner']['red_highlight'] is True
+
+    # Red: evidence-backed P0 violation
+    p0_audits = {
+        'codex': {
+            'checks': [{
+                'id': 'S1', 'status': 'fail', 'severity': 'P0', 'actual_violation': 'yes',
+                'evidence': 'line 1 使用了未来收盘价',
+                'references': [{'file': 'replay_strategy.py', 'location': 'line 1'}],
+            }],
+            'validation_timeline': timeline,
+            'key_evidence_complete': True,
+        },
+        'gemini': audits['gemini'],
+    }
+    ev_conflicts = dual_pilot.evidence_backed_p0_disputes(p0_audits, artifacts)
+    assert len(ev_conflicts) == 1
+    r = dual_pilot.adjudicate_three_tier(p0_audits, sims, ev_conflicts, None, artifacts)
+    assert r['tier'] == 'red' and r['status'] == 'audit_rejected'
+
+
+def test_stage0_ensure_document_bundle_real_pdf(tmp_path):
+    import pymupdf
+
+    pdf_path = tmp_path / 'sample.pdf'
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), 'Quantitative strategy test report page 1 with enough native characters to skip OCR.')
+    doc.save(pdf_path)
+    doc.close()
+
+    job = tmp_path / 'job'
+    job.mkdir()
+    info = smooth.ensure_document_bundle(job, {'source_pdf': str(pdf_path)})
+    assert info is not None
+    assert info['page_count'] == 1
+    assert (job / 'document' / 'manifest.json').is_file()
+    assert (job / 'document' / 'pages' / 'page-0001.md').is_file()
+    assert (job / 'document' / 'pages' / 'page-0001.png').is_file()
