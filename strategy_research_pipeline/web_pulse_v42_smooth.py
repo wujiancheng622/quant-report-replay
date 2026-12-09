@@ -745,12 +745,15 @@ def run_candidate_to_v1(root, candidate, *, retry_blocked=False, routing_overrid
     return state
 
 
+MAX_CONCURRENT_WORKERS = 10
+
+
 def run_parallel(root, candidates, *, workers=3, retry_blocked=False, routing_overrides=None):
-    """Run multiple independent candidates concurrently (per-candidate .pulse.mutex isolated)."""
+    """Run multiple independent candidates concurrently (up to MAX_CONCURRENT_WORKERS=10)."""
     unique = list(dict.fromkeys(candidates))
     if not unique:
         return {}
-    max_workers = max(1, min(int(workers), len(unique)))
+    max_workers = max(1, min(int(workers), MAX_CONCURRENT_WORKERS, len(unique)))
     results = {}
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {
