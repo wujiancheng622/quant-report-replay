@@ -165,7 +165,12 @@ def resolve_domains(domains, fields):
 
     resolved = {}
     for field in fields:
-        if field in aliases:
+        if isinstance(field, str) and field.startswith('unsupported:'):
+            resolved[field] = {
+                'status': 'unsupported',
+                'reason': field.split(':', 1)[1].strip() or 'declared_unsupported',
+            }
+        elif field in aliases:
             domain = aliases[field]
             resolved[field] = dict(domains[domain], resolved_domain=domain, resolved_from=field)
         else:

@@ -13,9 +13,68 @@ Rules:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 
 MAX_ROUNDS = 3
+DEFAULT_PROFILE = Path(__file__).with_name('data_source_capability_profile.json')
+
+
+def load_allowed_domain_menu(profile_path: Path = DEFAULT_PROFILE) -> list[dict]:
+    """Load the canonical supported data domain menu from the capability profile."""
+    profile = json.loads(Path(profile_path).read_text(encoding='utf-8'))
+    menu = []
+    for name, info in sorted(profile.get('domains', {}).items()):
+        if info.get('status') == 'supported':
+            menu.append(dict(
+                domain=name,
+                primary=info.get('primary', ''),
+                key_fields=info.get('key_fields', []),
+            ))
+    return menu
+
+
+def validate_brief_domains(brief: dict, profile_path: Path = DEFAULT_PROFILE) -> dict:
+    """Validate that brief required_fields strictly use canonical domain IDs or `unsupported:<reason>`."""
+    profile = json.loads(Path(profile_path).read_text(encoding='utf-8'))
+    domains = profile.get('domains', {})
+    allowed = set()
+    for name, info in domains.items():
+        if info.get('status') == 'supported':
+            allowed.add(name)
+            for alias in info.get('aliases', []):
+                allowed.add(alias)
+
+    fields = list(brief.get('required_domains', [])) + list(brief.get('required_fields', []))
+    invalid = []
+    unsupported = []
+    valid = []
+    for field in fields:
+        if not isinstance(field, str) or not field.strip():
+            invalid.append(str(field))
+        elif field.startswith('unsupported:'):
+            unsupported.append(field)
+        elif field in allowed:
+            valid.append(field)
+        else:
+            invalid.append(field)
+    return dict(ok=not invalid, valid=valid, unsupported=unsupported, invalid=invalid)
+
+
+def build_design_prompt(source_excerpt: str, profile_path: Path = DEFAULT_PROFILE) -> str:
+    """Stage 2A prompt for Gemini: enforces canonical domain menu selection (no invented names)."""
+    menu = load_allowed_domain_menu(profile_path)
+    menu_lines = '\n'.join(f'- {item["domain"]} (主源: {item["primary"]})' for item in menu)
+    return (
+        '你是阶段 2A 量化策略方案设计师（Gemini）。请基于下方带页码的研报原文输出策略设计方案与 brief.json。\n'
+        '【强约束：数据域命名规范】\n'
+        '1. `required_fields` 必须严格从下方标准数据域菜单中选择，禁止自行拼接或发明复合英文名！\n'
+        '2. 若研报需要同时用到多个标准域（例如行业分类 + 分红 + 财报利润），请拆分成多条标准域名分别列出。\n'
+        '3. 仅当某项核心数据在 QMT 8002、Tushare 5000、FtShare Free 三源中均确实不存在时，'
+        '才允许填写 `unsupported:<缺失原因>`（例如 `unsupported:patent_data`）。\n\n'
+        f'【标准数据域菜单（共 {len(menu)} 项）】\n{menu_lines}\n\n'
+        f'【带页码研报原文】\n{source_excerpt}\n'
+    )
 
 
 def init_state(design_sha256: str) -> dict:

@@ -248,3 +248,30 @@ def test_stage0_ensure_document_bundle_real_pdf(tmp_path):
     assert (job / 'document' / 'manifest.json').is_file()
     assert (job / 'document' / 'pages' / 'page-0001.md').is_file()
     assert (job / 'document' / 'pages' / 'page-0001.png').is_file()
+
+
+def test_canonical_domain_menu_and_brief_validator():
+    menu = design_review_gate.load_allowed_domain_menu()
+    assert len(menu) >= 15
+    prompt = design_review_gate.build_design_prompt('--- PDF 第 1 页 ---\n测试研报')
+    assert '标准数据域菜单' in prompt
+    assert 'unsupported:' in prompt
+
+    ok = design_review_gate.validate_brief_domains({
+        'required_fields': ['cn_trading_calendar', 'a_share_daily_ohlcv_and_adj', 'unsupported:patent_data']
+    })
+    assert ok['ok'] is True
+    assert ok['unsupported'] == ['unsupported:patent_data']
+
+    bad = design_review_gate.validate_brief_domains({
+        'required_fields': ['cn_trading_calendar', 'dividend_history_4y_and_net_profit_4y']
+    })
+    assert bad['ok'] is False
+    assert bad['invalid'] == ['dividend_history_4y_and_net_profit_4y']
+
+    resolved = smooth.resolve_domains(
+        {'cn_trading_calendar': {'status': 'supported'}},
+        ['cn_trading_calendar', 'unsupported:patent_data'],
+    )
+    assert resolved['unsupported:patent_data']['status'] == 'unsupported'
+    assert resolved['unsupported:patent_data']['reason'] == 'patent_data'
