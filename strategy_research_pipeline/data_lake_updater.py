@@ -22,6 +22,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Callable
@@ -525,13 +526,16 @@ def _validate_daily_coverage(fetched, dates, universe, existing_trades, *, histo
                 eligible = archive_bj
                 if table == 'stk_limit' and day == '2019-07-22':
                     eligible = eligible | {'688033.SH'}
-                if (historical and table != 'daily_raw' and missing and not extra
-                        and 0 < len(keys) < TUSHARE_PAGE_SIZE
-                        and len(missing) <= HISTORICAL_AUX_MAX_GAP * len(traded)
-                        and eligible.issuperset(missing)):
-                    gap_ratio = len(missing) / len(traded)
-                    LOGGER.warning('历史辅表覆盖差异 %s %s %.3f%% 缺 %s',
-                                   table, day, gap_ratio * 100, missing)
+                # PIT-active auxiliary-only keys may have no archived full-day halt.
+                # The daily_raw check below still caps the unexplained master gap.
+                gap_count = len(missing) + len(extra)
+                if (historical and table != 'daily_raw' and active.issuperset(extra)
+                        and gap_count <= HISTORICAL_AUX_MAX_GAP * len(traded)
+                        and (not missing or (0 < len(keys) < TUSHARE_PAGE_SIZE
+                                             and eligible.issuperset(missing)))):
+                    gap_ratio = gap_count / len(traded)
+                    LOGGER.warning('历史辅表覆盖差异 %s %s %.3f%% 缺 %s 额外键 %s',
+                                   table, day, gap_ratio * 100, missing, extra)
                     exceptions.append(dict(table=table, trade_date=day, gap_ratio=gap_ratio,
                                            missing=missing, extra=extra))
                     continue
@@ -541,7 +545,7 @@ def _validate_daily_coverage(fetched, dates, universe, existing_trades, *, histo
             missing = sorted(expected - traded)
             extra = sorted(traded - active)
             gap_ratio = (len(missing) + len(extra)) / max(1, len(expected))
-            if not traded or gap_ratio > HISTORICAL_MASTER_MAX_GAP:
+            if not traded or extra or gap_ratio > HISTORICAL_MASTER_MAX_GAP:
                 raise RuntimeError(f'daily_raw 全市场键覆盖不符，阻断发布：{day} '
                                    f'历史主档差异 {gap_ratio:.3%}，缺 {missing[:10]}，越界 {extra[:10]}')
             if missing or extra:
@@ -747,21 +751,28 @@ def _quarter_periods(start_ymd: str, end_ymd: str) -> list[str]:
     return periods
 
 
-def _completed_bootstrap_years(lake_root: Path) -> set[str]:
-    """Return years already committed in an existing valid snapshot's daily_raw partitions."""
+def _bootstrap_manifest(lake_root: Path) -> dict:
     root = Path(lake_root)
     if not (root / lake.CURRENT_POINTER_NAME).is_file():
-        return set()
+        return {}
     verified = lake.verify_manifest(root)
-    if not verified.get('ok'):
-        return set()
-    manifest = verified['manifest']
+    return verified['manifest'] if verified.get('ok') else {}
+
+
+def _completed_bootstrap_years(lake_root: Path, *, manifest: dict | None = None) -> set[str]:
+    """Return years already committed in an existing valid snapshot's daily_raw partitions."""
+    if manifest is None:
+        manifest = _bootstrap_manifest(lake_root)
     daily_entry = (manifest.get('tables') or {}).get('daily_raw') or {}
     parts = daily_entry.get('partitions') or {}
     done: set[str] = set()
     for year_key, meta in parts.items():
         if int(meta.get('rows', 0)) > 0:
             done.add(str(year_key))
+    for item in daily_entry.get('files') or ():
+        year = re.fullmatch(r'year=(\d{4})\.parquet', Path(item.get('rel_path', '')).name)
+        if year and int(item.get('rows', 0)) > 0:
+            done.add(year[1])
     return done
 
 
@@ -778,16 +789,28 @@ def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tush
             return tushare_query(api, params, sleep_s=0.0, rate_limiter=limiter)
         return fetch_fn(api, params)
 
-    universe = _fetch_stock_universe(_call)
     year_ranges = _chunked_date_ranges(start_date, end_date, chunk_years=1)
-    completed_years = _completed_bootstrap_years(Path(lake_root)) if resume else set()
+    manifest = _bootstrap_manifest(lake_root) if resume else {}
+    completed_years = _completed_bootstrap_years(lake_root, manifest=manifest)
+    published_tables = manifest.get('tables', {})
+    pending_full_tables = {'industry_pit', 'financial_pit', 'dividend', 'namechange'} - {
+        table for table, meta in published_tables.items() if meta.get('total_rows', 0) > 0
+    }
     final_year = year_ranges[-1][0][:4] if year_ranges else ''
+    final_day = lake.normalize_iso_date(end_date)
+    final_day_committed = any(
+        item.get('max_date') == final_day and int(item.get('rows', 0)) > 0
+        for item in published_tables.get('daily_raw', {}).get('files', ())
+    )
     results = []
-    first_batch_done = bool(completed_years)
+    universe = None
     t_total = time.perf_counter()
     for start, end in year_ranges:
         year_label = start[:4]
-        if resume and year_label in completed_years and year_label != final_year:
+        # An existing final-year partition can stop before the requested end date.
+        if year_label in completed_years and (
+            year_label != final_year or (final_day_committed and not pending_full_tables)
+        ):
             print(f'[bootstrap] {year_label} already committed in snapshot, skipping (resume=True)', flush=True)
             continue
         t_year = time.perf_counter()
@@ -800,6 +823,8 @@ def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tush
         days = sorted(calendar.loc[calendar['is_open'] == 1, 'cal_date'].unique())
         if not days:
             continue
+        if universe is None:
+            universe = _fetch_stock_universe(_call)
         annual = {'trade_cal': [calendar]}
 
         def collect(table, api, params, **columns):
@@ -819,11 +844,10 @@ def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tush
                 if frame is not None and not frame.empty:
                     annual.setdefault(table, []).append(frame.assign(**columns))
 
-        first_year = not first_batch_done
-        if first_year:
+        if 'industry_pit' in pending_full_tables:
             for status in ('Y', 'N'):
                 collect('industry_pit', 'index_member_all', {'is_new': status}, src='SW2021')
-        if not results:
+        if 'namechange' in pending_full_tables:
             collect('namechange', 'namechange', {})
         for code in index_codes:
             collect('index_daily', 'index_daily', {**interval, 'ts_code': code})
@@ -843,24 +867,31 @@ def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tush
         if is_live_ts:
             # Fast path for live Tushare 5000+: bulk *_vip financials
             # once across all quarterly periods, and one-shot full-history dividend per symbol.
-            if first_year:
+            if 'financial_pit' in pending_full_tables:
                 periods = _quarter_periods(year_ranges[0][0], year_ranges[-1][1])
                 for base_api, vip_api in (('income', 'income_vip'),
                                           ('balancesheet', 'balancesheet_vip'),
                                           ('cashflow', 'cashflow_vip')):
                     collect_batch('financial_pit', vip_api, [{'period': p} for p in periods],
                                   statement_type=base_api)
+            if 'dividend' in pending_full_tables:
                 all_codes = sorted(universe['ts_code'].dropna().unique().tolist())
                 collect_batch('dividend', 'dividend', [{'ts_code': c} for c in all_codes])
-        else:
-            active = universe[universe['list_date'] <= days[-1]]
-            if 'delist_date' in active:
-                active = active[(active['delist_date'] == '') | (active['delist_date'] >= days[0])]
-            for code in active['ts_code']:
-                params = {**interval, 'ts_code': code}
-                collect('dividend', 'dividend', params)
-                for api in ('income', 'balancesheet', 'cashflow'):
-                    collect('financial_pit', api, params, statement_type=api)
+        elif pending_full_tables & {'financial_pit', 'dividend'}:
+            # Match the live path's full-history baseline using the source's symbol APIs.
+            for from_date, to_date in year_ranges:
+                first_day = lake.normalize_iso_date(from_date)
+                last_day = lake.normalize_iso_date(to_date)
+                active = universe[universe['list_date'] <= last_day]
+                if 'delist_date' in active:
+                    active = active[(active['delist_date'] == '') | (active['delist_date'] >= first_day)]
+                for code in active['ts_code']:
+                    params = {'start_date': from_date, 'end_date': to_date, 'ts_code': code}
+                    if 'dividend' in pending_full_tables:
+                        collect('dividend', 'dividend', params)
+                    if 'financial_pit' in pending_full_tables:
+                        for api in ('income', 'balancesheet', 'cashflow'):
+                            collect('financial_pit', api, params, statement_type=api)
         tables = {table: concat_tushare_frames(frames) for table, frames in annual.items()}
         today = datetime.now(SHANGHAI_TZ).date()
         recent_open = set()
@@ -873,7 +904,7 @@ def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tush
             historical_dates=tuple(day for day in days if day not in recent_open),
         )
         results.append(res)
-        first_batch_done = True
+        pending_full_tables.difference_update(res.get('tables', tables))
         print(
             f'[bootstrap] {year_label} committed snapshot={res["snapshot_id"]} '
             f'year_elapsed={time.perf_counter() - t_year:.1f}s '
@@ -882,7 +913,7 @@ def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tush
         )
     if not results and not completed_years:
         raise RuntimeError('bootstrap 区间内没有可装载的交易日')
-    final_snap = results[-1]['snapshot_id'] if results else lake.verify_manifest(Path(lake_root))['manifest']['snapshot_id']
+    final_snap = results[-1]['snapshot_id'] if results else manifest['snapshot_id']
     return dict(ok=True, years=results, snapshot_id=final_snap)
 
 

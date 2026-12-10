@@ -206,6 +206,59 @@ def test_historical_auxiliary_gaps_outside_exception_abort(day, listed_count, mi
         updater._validate_daily_coverage(frames, [day], universe, set(), historical_dates={day})
 
 
+def test_historical_auxiliary_only_pit_active_keys_are_audited(caplog):
+    day = '2022-01-24'
+    code = '920239.BJ'
+    codes = [f'{number:06}.SZ' for number in range(1, 201)]
+    universe = _universe(*codes, code)
+    universe.loc[universe.ts_code.eq(code), 'list_date'] = '2021-02-09'
+    traded = pd.DataFrame({'ts_code': codes, 'trade_date': day})
+    active = pd.DataFrame({'ts_code': [*codes, code], 'trade_date': day})
+    frames = dict(daily_raw=traded, daily_basic=traded, adj_factor=active, stk_limit=active,
+                  suspend_d=lake.empty_table('suspend_d'))
+
+    assert updater._validate_daily_coverage(frames, [day], universe, set(), historical_dates={day}) == [
+        dict(table=table, trade_date=day, gap_ratio=1 / 200, missing=[], extra=[code])
+        for table in ('adj_factor', 'stk_limit')
+    ] + [dict(trade_date=day, gap_ratio=1 / 201, missing=[code], extra=[])]
+    for table in ('adj_factor', 'stk_limit'):
+        assert f"历史辅表覆盖差异 {table} {day} 0.500% 缺 [] 额外键 ['{code}']" in caplog.text
+    assert frames['suspend_d'].empty
+    with pytest.raises(RuntimeError, match=rf"daily_raw .*缺 1 .*{code}"):
+        updater._validate_daily_coverage(frames, [day], universe, set())
+
+
+@pytest.mark.parametrize('table', updater.REQUIRED_DAILY_TABLES)
+@pytest.mark.parametrize('historical', [True, False])
+def test_daily_coverage_rejects_non_pit_active_key(table, historical):
+    day = '2022-01-24'
+    outside = '920239.BJ'
+    codes = [f'{number:06}.SZ' for number in range(1, 201)]
+    universe = _universe(*codes, outside)
+    universe.loc[universe.ts_code.eq(outside), 'list_date'] = '2022-01-25'
+    traded = pd.DataFrame({'ts_code': codes, 'trade_date': day})
+    frames = dict.fromkeys(updater.REQUIRED_DAILY_TABLES, traded)
+    frames[table] = pd.DataFrame({'ts_code': [*codes, outside], 'trade_date': day})
+    if table == 'daily_raw' and historical:
+        # Keep the same keys in the auxiliary feeds to exercise the master check.
+        frames = dict.fromkeys(updater.REQUIRED_DAILY_TABLES, frames[table])
+
+    with pytest.raises(RuntimeError, match=rf'{table} .*越界.*{outside}'):
+        updater._validate_daily_coverage(frames, [day], universe, set(),
+                                         historical_dates={day} if historical else ())
+
+
+@pytest.mark.parametrize('untraded_count, failure_table', [(2, 'daily_raw'), (3, 'daily_basic')])
+def test_historical_auxiliary_only_keys_keep_both_gap_limits(untraded_count, failure_table):
+    day = '2022-01-24'
+    codes = [f'{number:06}.SZ' for number in range(1, 201 + untraded_count)]
+    active = pd.DataFrame({'ts_code': codes, 'trade_date': day})
+    traded = active.iloc[:200]
+    frames = dict(daily_raw=traded, daily_basic=active, adj_factor=traded, stk_limit=traded)
+    with pytest.raises(RuntimeError, match=rf'{failure_table} 全市场键覆盖不符'):
+        updater._validate_daily_coverage(frames, [day], _universe(*codes), set(), historical_dates={day})
+
+
 def test_schema_bootstrap_first_batch_loads_prior_name_baseline(tmp_path, monkeypatch):
     calls, loaded = [], []
     prior_name = pd.DataFrame([dict(
@@ -231,6 +284,78 @@ def test_schema_bootstrap_first_batch_loads_prior_name_baseline(tmp_path, monkey
     assert loaded[0]['bootstrap_tables']['namechange'].equals(prior_name)
     assert 'namechange' not in loaded[1]['bootstrap_tables']
     assert loaded[0]['historical_dates'] == ('2014-01-02',)
+
+
+@pytest.mark.parametrize('missing', [(), ('financial_pit', 'namechange'), ('industry_pit', 'dividend')])
+def test_bootstrap_resume_skips_published_year_and_backfills_missing_tables(tmp_path, monkeypatch, missing):
+    code = '000001.SZ'
+    daily_start = '2014-01-02'
+    daily_end = '2015-01-05'
+    extensions = {
+        'industry_pit': pd.DataFrame([dict(ts_code=code, l1_code='801780.SI', l1_name='银行',
+                                           in_date='20130101', out_date=None, src='SW2021')]),
+        'financial_pit': pd.DataFrame([dict(ts_code=code, end_date='20140331', ann_date='20140425',
+                                            report_type='1', update_flag='0', statement_type='income')]),
+        'dividend': pd.DataFrame([dict(ts_code=code, end_date='20131231', ann_date='20140425', div_proc='实施')]),
+        'namechange': pd.DataFrame([dict(ts_code=code, name='ST Sample', start_date='20130101')]),
+    }
+    with lake.staged_transaction(tmp_path) as tx:
+        tx.upsert('daily_raw', _sample_daily((daily_start,)).iloc[[0]])
+        for table, frame in extensions.items():
+            if table not in missing:
+                tx.upsert(table, frame)
+        tx.commit()
+
+    manifest = json.loads((tmp_path / 'manifest.json').read_text(encoding='utf-8'))
+    assert manifest['tables']['daily_raw']['files'][0]['rel_path'].endswith('/tables/daily_raw/year=2014.parquet')
+    assert updater._completed_bootstrap_years(tmp_path) == {'2014'}
+    calls = []
+
+    def fetch(api, params, **kwargs):
+        calls.append((api, params))
+        if api == 'stock_basic' and params['list_status'] == 'L':
+            return _universe(code)
+        if api == 'trade_cal':
+            assert params['start_date'] == '20150101'
+            return pd.DataFrame([dict(exchange=params['exchange'], cal_date=daily_end, is_open=1)])
+        daily = {'daily': _sample_daily, 'adj_factor': _sample_adj,
+                 'stk_limit': _sample_stk_limit, 'daily_basic': _sample_daily_basic}
+        if api in daily:
+            assert params == {'trade_date': '20150105'}
+            return daily[api]((daily_end,)).iloc[[0]]
+        if api == 'income_vip' and params['period'] == '20140331':
+            return extensions['financial_pit'].drop(columns='statement_type')
+        table = {'index_member_all': 'industry_pit', 'dividend': 'dividend', 'namechange': 'namechange'}.get(api)
+        return extensions[table] if table else pd.DataFrame()
+
+    monkeypatch.setattr(updater, 'tushare_query', fetch)
+    result = updater.run_bootstrap(tmp_path, start_date='20140102', end_date='20150105',
+                                   index_codes=[], fetch_fn=fetch, qmt_reconcile_fn=None,
+                                   resume=True, max_workers=1)
+    assert [year['trade_dates'] for year in result['years']] == [[daily_end]]
+    extension_apis = dict(industry_pit={'index_member_all'}, financial_pit={'income_vip', 'balancesheet_vip', 'cashflow_vip'},
+                          dividend={'dividend'}, namechange={'namechange'})
+    for table, apis in extension_apis.items():
+        assert bool(apis.intersection(api for api, _ in calls)) == (table in missing)
+        pd.testing.assert_frame_equal(
+            lake.read_table(tmp_path, table), lake._normalize_df(table, extensions[table]), check_like=True,
+        )
+    assert lake.read_table(tmp_path, 'daily_raw').trade_date.tolist() == [daily_start, daily_end]
+    assert updater._completed_bootstrap_years(tmp_path) == {'2014', '2015'}
+    assert updater.run_bootstrap(
+        tmp_path, start_date='20140102', end_date='20150105', index_codes=[],
+        fetch_fn=never, qmt_reconcile_fn=None, resume=True,
+    ) == dict(ok=True, years=[], snapshot_id=result['snapshot_id'])
+
+
+def test_completed_bootstrap_years_accepts_legacy_partitions_and_ignores_empty_files(tmp_path):
+    manifest = {'tables': {'daily_raw': {
+        'partitions': {'2014': {'rows': 9}, '2015': {'rows': 0}},
+        'files': [{'rel_path': 'tables/daily_raw/year=2016.parquet', 'rows': '1'},
+                  {'rel_path': 'tables/daily_raw/year=2017.parquet', 'rows': 0},
+                  {'rel_path': 'tables/daily_raw/fake-year=2018.parquet', 'rows': 9}],
+    }}}
+    assert updater._completed_bootstrap_years(tmp_path, manifest=manifest) == {'2014', '2016'}
 
 
 def test_schema_out_of_scope_inputs_do_not_relax_recent_coverage():
