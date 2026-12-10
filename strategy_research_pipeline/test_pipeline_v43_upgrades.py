@@ -43,10 +43,11 @@ def test_model_routing_defaults_and_pluggable_scope():
 def test_model_routing_glm54_temp_profile_and_invalid_audit_backend(tmp_path):
     glm_profile = Path(model_routing.__file__).with_name('model_routing_glm54_temp.json')
     routes = model_routing.load({'model_config': str(glm_profile)})
-    for stage in ('design_review', 'coding', 'audit'):
+    expected_efforts = {'design_review': 'high', 'coding': 'high', 'audit': 'max'}
+    for stage, expected_effort in expected_efforts.items():
         assert routes[stage]['backend'] == 'opencode_cli'
         assert routes[stage]['model'] == 'zai-coding-plan/glm-5.4'
-        assert routes[stage]['effort'] == 'max'
+        assert routes[stage]['effort'] == expected_effort
 
     bad = tmp_path / 'bad.json'
     bad.write_text(json.dumps({'audit': {'backend': 'invalid_cli', 'model': 'x', 'effort': 'high'}}), encoding='utf-8')

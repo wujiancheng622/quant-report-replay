@@ -2,13 +2,13 @@
   "design_review": {
     "backend": "opencode_cli",
     "model": "zai-coding-plan/glm-5.4",
-    "effort": "max"
+    "effort": "high"
   },
   "coding": {
     "backend": "opencode_cli",
     "model": "zai-coding-plan/glm-5.4",
-    "effort": "max",
-    "escalation_effort": "max"
+    "effort": "high",
+    "escalation_effort": "high"
   },
   "audit": {
     "backend": "opencode_cli",

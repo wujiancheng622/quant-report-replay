@@ -31,6 +31,18 @@ OPTIONS = {
     for field in FIELDS[stage]
 }
 EFFORTS = {'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}
+GLM_DEFAULT_EFFORTS = {
+    'design_review': {'effort': 'high'},
+    'coding': {'effort': 'high', 'escalation_effort': 'high'},
+    'audit': {'effort': 'max'},
+}
+
+
+def is_glm_route(route: dict | None) -> bool:
+    if not isinstance(route, dict):
+        return False
+    model = str(route.get('model') or '').lower()
+    return 'glm' in model
 
 
 def backend_for(route: dict) -> str:
@@ -65,15 +77,26 @@ def load(overrides=None, *, environ=None, check_path=Path, legacy_model=None):
     if legacy_model is not None:
         routes['coding']['model'] = legacy_model
     path = overrides.get('model_config') or environ.get('V42_MODEL_CONFIG')
+    explicit_fields: set[tuple[str, str]] = set()
     if path:
         for stage, values in read_config(check_path(path)).items():
             routes.setdefault(stage, {}).update(values)
+            for field in values:
+                explicit_fields.add((stage, field))
     for option, (stage, field) in OPTIONS.items():
         value = overrides.get(option)
         if value is None:
             value = environ.get(f'V42_{option.upper()}')
         if value is not None:
             routes.setdefault(stage, {})[field] = value
+            explicit_fields.add((stage, field))
+    # Programmatic GLM default effort rule: once GLM is selected for a stage,
+    # design_review & coding default to high, and audit defaults to max (unless explicitly overridden).
+    for stage, defaults in GLM_DEFAULT_EFFORTS.items():
+        if is_glm_route(routes.get(stage)):
+            for field, default_effort in defaults.items():
+                if (stage, field) not in explicit_fields:
+                    routes[stage][field] = default_effort
     for stage, fields in FIELDS.items():
         if stage in OPTIONAL_STAGES and stage not in routes:
             continue

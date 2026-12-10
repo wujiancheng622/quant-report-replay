@@ -90,3 +90,27 @@ def test_session_prompt_contains_bj_and_cross_day_rules(tmp_path):
     prompt = pulse.session_prompt(job, work)
     assert '.BJ' in prompt
     assert 'cross-day/overnight grace' in prompt
+
+
+def test_glm_default_effort_rule():
+    # 1. Temp GLM profile file enforces high / high / max
+    cfg = Path(__file__).with_name('model_routing_glm54_temp.json')
+    routes = model_routing.load({'model_config': cfg})
+    assert routes['design_review']['effort'] == 'high'
+    assert routes['coding']['effort'] == 'high'
+    assert routes['coding']['escalation_effort'] == 'high'
+    assert routes['audit']['effort'] == 'max'
+
+    # 2. Setting GLM model via CLI override alone automatically enforces high / high / max
+    auto = model_routing.load({
+        'design_review_backend': 'opencode_cli',
+        'design_review_model': 'zai-coding-plan/glm-5.4',
+        'coding_backend': 'opencode_cli',
+        'coding_model': 'zai-coding-plan/glm-5.4',
+        'audit_backend': 'opencode_cli',
+        'audit_model': 'zai-coding-plan/glm-5.4',
+    })
+    assert auto['design_review']['effort'] == 'high'
+    assert auto['coding']['effort'] == 'high'
+    assert auto['coding']['escalation_effort'] == 'high'
+    assert auto['audit']['effort'] == 'max'
