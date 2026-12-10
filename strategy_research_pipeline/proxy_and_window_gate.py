@@ -17,12 +17,14 @@ import pandas as pd
 
 MIN_START_DATE = '2020-01-02'
 MIN_OVERLAP_DAYS = 250
-MIN_CORRELATION = 0.95
-BETA_MIN = 0.90
-BETA_MAX = 1.10
-MAX_TRACKING_ERROR = 0.03
-MAX_CAGR_DIFF = 0.015
-MAX_MDD_DIFF = 0.02
+MIN_CORRELATION = 0.90
+BETA_MIN = 0.85
+BETA_MAX = 1.15
+MAX_TRACKING_ERROR = 0.07
+MAX_CAGR_DIFF = 0.025
+MAX_MDD_DIFF = 0.04
+MAX_DRIFT_IR = 0.60
+MIN_DRIFT_EXCESS = 0.01
 DEFAULT_CAPITAL = 300_000.0
 MAX_LIQUIDITY_PARTICIPATION = 0.10
 
@@ -76,6 +78,8 @@ def validate_proxy_series(
     max_te: float = MAX_TRACKING_ERROR,
     max_cagr_diff: float = MAX_CAGR_DIFF,
     max_mdd_diff: float = MAX_MDD_DIFF,
+    max_drift_ir: float = MAX_DRIFT_IR,
+    min_drift_excess: float = MIN_DRIFT_EXCESS,
     min_start: str = MIN_START_DATE,
 ) -> dict:
     """Validate whether a proxy instrument accurately replicates a target over their overlap."""
@@ -119,7 +123,14 @@ def validate_proxy_series(
         var_p = float(np.var(r_p, ddof=1))
         beta = float(np.cov(r_t, r_p, ddof=1)[0, 1] / var_p) if var_p > 0 else 0.0
 
-    te = float(np.std(r_p - r_t, ddof=1) * math.sqrt(252.0))
+    diff = r_p - r_t
+    te = float(np.std(diff, ddof=1) * math.sqrt(252.0))
+    annualized_excess_return = float(np.mean(diff) * 252.0) if len(diff) > 0 else 0.0
+    if te > 1e-12:
+        drift_ir = abs(annualized_excess_return) / te
+    else:
+        drift_ir = 0.0 if abs(annualized_excess_return) <= 1e-12 else float('inf')
+
     cagr_t = _cagr_from_returns(r_t)
     cagr_p = _cagr_from_returns(r_p)
     mdd_t = _mdd_from_returns(r_t)
@@ -139,6 +150,13 @@ def validate_proxy_series(
     if mdd_diff > max_mdd_diff:
         bias = '代理回撤虚低' if mdd_p < mdd_t else '代理回撤偏深'
         reasons.append(f'{bias}（重叠期最大回撤差 {mdd_diff:.4f} > {max_mdd_diff:.4f}）')
+    if abs(annualized_excess_return) > min_drift_excess and drift_ir > max_drift_ir:
+        direction = '长期单边跑赢标的' if annualized_excess_return > 0 else '长期单边跑输标的'
+        ir_str = 'inf' if math.isinf(drift_ir) else f'{drift_ir:.4f}'
+        reasons.append(
+            f'代理存在系统性单边漂移（{direction}，|IR|={ir_str} > {max_drift_ir:.2f}，'
+            f'年化超额 {annualized_excess_return:+.2%}）'
+        )
 
     liquidity_participation = None
     if 'amount' in p_df.columns:
@@ -159,6 +177,8 @@ def validate_proxy_series(
         correlation=round(corr, 6),
         beta=round(beta, 6),
         tracking_error=round(te, 6),
+        annualized_excess_return=round(annualized_excess_return, 6),
+        drift_ir=None if math.isinf(drift_ir) else round(drift_ir, 6),
         target_cagr=round(cagr_t, 6),
         proxy_cagr=round(cagr_p, 6),
         cagr_diff=round(cagr_diff, 6),
@@ -168,6 +188,17 @@ def validate_proxy_series(
         annual_fee_drag=float(annual_fee_drag),
         liquidity_participation=round(liquidity_participation, 6) if liquidity_participation is not None else None,
     )
+    thresholds = dict(
+        min_overlap_days=min_overlap_days,
+        min_corr=min_corr,
+        beta_min=beta_min,
+        beta_max=beta_max,
+        max_te=max_te,
+        max_cagr_diff=max_cagr_diff,
+        max_mdd_diff=max_mdd_diff,
+        max_drift_ir=max_drift_ir,
+        max_participation=max_participation,
+    )
     return dict(
         status='approved' if not reasons else 'rejected',
         target_symbol=target_symbol,
@@ -176,6 +207,7 @@ def validate_proxy_series(
         overlap_start=overlap_start,
         overlap_end=overlap_end,
         metrics=metrics,
+        thresholds=thresholds,
         reasons=reasons,
     )
 

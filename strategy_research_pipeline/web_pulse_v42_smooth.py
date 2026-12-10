@@ -195,6 +195,8 @@ def ensure_document_bundle(job, config):
         valid_pdf = False
     if not valid_pdf:
         return None
+    if bundle_dir.exists():
+        shutil.rmtree(bundle_dir, ignore_errors=True)
     manifest = document_extract.build(source_pdf, bundle_dir, ocr='auto')
     return dict(path='document', page_count=manifest['page_count'], sha256=manifest['sha256'])
 
@@ -408,8 +410,12 @@ Use the three sources to resolve gaps before declaring a blocker.
 Apply non_fatal_edge_policies.json to suspended ex-rights/dividend days, fractional
 shares, missing suspended marks and missing delisting receipts. Use the specified
 deterministic handling and log non_fatal_edge_warnings.json without aborting the
-main replay for qualifying small exceptions. Keep hard accounting, timing and
-core data failures visible.
+main replay for qualifying small exceptions. Cross-sectional minor missingness
+tolerance: if <= 2% of universe stocks on a rebalance date lack industry
+classification (e.g. SW2021/CITIC L1) or a non-core auxiliary field, deterministically
+exclude those <= 2% stocks from that cross-section and log the excluded count/ratio in
+non_fatal_edge_warnings.json instead of halting the whole strategy. Keep hard
+accounting, timing and core data failures visible.
 
 Do not access D:/src/new_policy_test, D:/qr-preflight-20261206, trading ports 8001/8003,
 or formal 163 mail. Do not trade, send email, write outside this candidate, access
@@ -432,8 +438,9 @@ In THIS session:
    v1_preflight: planned_start/planned_end (HARD WINDOW GATE: planned_start MUST be <= 2020-01-02,
    and planned_end MUST run all the way to the latest available trading day — never truncate early;
    if any required symbol listed after 2020-01-02, you MUST validate any candidate proxy programmatically
-   via "{KERNEL/'proxy_and_window_gate.py'}" on >=250 overlap trading days [corr>=0.95, beta 0.90..1.10,
-   annual TE<=3%, CAGR diff<=1.5%, MDD diff<=2%, 300k capital <=10% median daily amount] and save
+   via "{KERNEL/'proxy_and_window_gate.py'}" on >=250 overlap trading days [corr>=0.90, beta 0.85..1.15,
+   annual TE<=7%, CAGR diff<=2.5%, MDD diff<=4%, |drift_IR|<=0.60 (blocks persistent one-sided drift while
+   allowing zero-mean oscillation), 300k capital <=10% median daily amount] and save
    proxy_validation.json; if no approved proxy covers 2020-01-02..latest, STOP immediately with
    history_short without writing replay_strategy.py),
    initial_capital (default 300000.0 / 30万 CNY unless brief specifies otherwise),
@@ -536,10 +543,19 @@ def capture(command, job, work, *, timeout, prompt=None, extra_env=None):
 def mount_kernel(work):
     kernel = child(work, '.kernel')
     kernel.mkdir(exist_ok=True)
-    for name in ('v1_handoff.py', 'replay_sample.py', 'account_checks.py', 'execution_profiles.py'):
+    for name in (
+        'v1_handoff.py',
+        'replay_sample.py',
+        'account_checks.py',
+        'execution_profiles.py',
+        'proxy_and_window_gate.py',
+    ):
+        src = plain_file(KERNEL/name)
         path = child(kernel, name)
-        if not path.exists():
-            shutil.copyfile(plain_file(KERNEL/name), path)
+        if not path.exists() or handoff.digest(plain_file(path)) != handoff.digest(src):
+            if path.exists():
+                path.chmod(stat.S_IREAD | stat.S_IWRITE)
+            shutil.copyfile(src, path)
             path.chmod(stat.S_IREAD)
 
 

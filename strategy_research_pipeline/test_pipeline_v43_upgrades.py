@@ -390,3 +390,43 @@ def test_proxy_and_window_gate_4metric_validation_and_hard_halt():
     assert gate.verify_protocol_window('2020-01-02', '2026-12-08', latest_trading_day='2026-12-08')['ok'] is True
     assert gate.verify_protocol_window('2021-01-04', '2026-12-08', latest_trading_day='2026-12-08')['ok'] is False
     assert gate.verify_protocol_window('2020-01-02', '2025-12-31', latest_trading_day='2026-12-08')['ok'] is False
+
+
+def test_proxy_zero_mean_oscillation_passes_and_one_sided_drift_rejected():
+    import numpy as np
+    import pandas as pd
+    import proxy_and_window_gate as gate
+
+    rng = np.random.default_rng(123)
+    dates = pd.bdate_range('2020-01-02', periods=500).strftime('%Y-%m-%d')
+    base_ret = rng.normal(0.0003, 0.015, size=len(dates))
+    target_close = 100.0 * np.cumprod(1.0 + base_ret)
+    target_df = pd.DataFrame({'date': dates, 'close': target_close})
+
+    # 1) Zero-mean oscillation around target curve (TE ~4.8% <= 7%, |IR| ~0 <= 0.60) -> APPROVED
+    osc_noise = rng.normal(0.0, 0.003, size=len(dates))
+    osc_noise = osc_noise - np.mean(osc_noise)
+    proxy_osc_close = 100.0 * np.cumprod(1.0 + base_ret + osc_noise)
+    proxy_osc_df = pd.DataFrame({'date': dates, 'close': proxy_osc_close, 'amount': 50_000_000.0})
+    osc_res = gate.validate_proxy_series(
+        target_df, proxy_osc_df, target_symbol='563300.SH', proxy_symbol='159531.SZ',
+    )
+    assert osc_res['status'] == 'approved', osc_res
+    assert 0.03 < osc_res['metrics']['tracking_error'] <= 0.07
+    assert osc_res['metrics']['drift_ir'] <= 0.60
+
+    # 2) Persistent one-sided drift: small CAGR diff (~2.0% <= 2.5%) & small TE (~1.4% <= 7%),
+    #    but |IR| > 0.60 -> REJECTED for systematic one-sided drift
+    drift_noise = rng.normal(0.0, 0.0009, size=len(dates))
+    drift_noise = drift_noise - np.mean(drift_noise) + 0.00008
+    proxy_drift_close = 100.0 * np.cumprod(1.0 + base_ret + drift_noise)
+    proxy_drift_df = pd.DataFrame({'date': dates, 'close': proxy_drift_close, 'amount': 50_000_000.0})
+    drift_res = gate.validate_proxy_series(
+        target_df, proxy_drift_df, target_symbol='563300.SH', proxy_symbol='519998.SH',
+    )
+    assert drift_res['status'] == 'rejected', drift_res
+    assert drift_res['metrics']['tracking_error'] <= 0.07
+    assert drift_res['metrics']['cagr_diff'] <= 0.025
+    assert drift_res['metrics']['drift_ir'] > 0.60
+    assert any('单边漂移' in r for r in drift_res['reasons'])
+
