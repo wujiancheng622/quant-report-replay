@@ -259,6 +259,7 @@ def run_dual_audit_and_health(
             diagnostic_fn=diagnostic_fn,
             model=gemini_model,
             timeout=900,
+            stage='stage_5_dual_audit',
         )
         if not res.get('completed'):
             raise RuntimeError(f'Gemini 审核回合未完成：{res.get("message", "")}')

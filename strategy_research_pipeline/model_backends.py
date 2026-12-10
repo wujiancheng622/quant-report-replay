@@ -14,6 +14,8 @@ import re
 import shutil
 import subprocess
 
+import runtime_placement
+
 
 CODEX_BACKEND = 'codex_cli'
 OPENCODE_BACKEND = 'opencode_cli'
@@ -191,6 +193,81 @@ def parse_opencode_jsonl(stdout: str, stderr: str, exit_code: int | None, sessio
     )
 
 
+def build_wsl_codex_command(
+    work: Path,
+    model: str,
+    effort: str,
+    session: str | None = None,
+    *,
+    timeout_seconds: int | None = None,
+    placement: dict | None = None,
+) -> list[str]:
+    """Native Codex fast-path pinned to WSL2 Linux binary (no flag dilution, no Windows fallback)."""
+    work_wsl = runtime_placement.win_to_wsl_path(work)
+    bin_path = runtime_placement.wsl_binary_for(CODEX_BACKEND, placement)
+    inner = build_codex_command(bin_path, Path(work_wsl), model, effort, session=session)
+    # Ensure POSIX path string inside WSL command
+    inner = [work_wsl if item == str(Path(work_wsl)) else item for item in inner]
+    return runtime_placement.build_wsl_command(
+        inner, work_wsl=work_wsl, timeout_seconds=timeout_seconds, placement=placement,
+    )
+
+
+def build_wsl_opencode_command(
+    work: Path,
+    model: str,
+    effort: str | None = None,
+    session: str | None = None,
+    *,
+    auto_approve: bool = True,
+    prompt_arg: str = '',
+    prompt_file_wsl: str | None = None,
+    timeout_seconds: int | None = None,
+    placement: dict | None = None,
+) -> list[str]:
+    """Pluggable OpenCode (GLM-5.4 max) side-adapter pinned to WSL2 native Linux binary."""
+    work_wsl = runtime_placement.win_to_wsl_path(work)
+    bin_path = runtime_placement.wsl_binary_for(OPENCODE_BACKEND, placement)
+    inner = build_opencode_command(
+        bin_path, Path(work_wsl), model, effort, session=session,
+        auto_approve=auto_approve, prompt_arg=prompt_arg,
+    )
+    inner = [work_wsl if item == str(Path(work_wsl)) else item for item in inner]
+    if prompt_file_wsl:
+        inner.extend(['-f', prompt_file_wsl])
+    return runtime_placement.build_wsl_command(
+        inner, work_wsl=work_wsl, timeout_seconds=timeout_seconds,
+        extra_env=opencode_max_permission_env(), placement=placement,
+    )
+
+
+def build_wsl_agy_command(
+    work: Path,
+    model: str = AGY_NEON_MODEL,
+    *,
+    prompt: str = '',
+    conversation_id: str | None = None,
+    timeout_seconds: int | None = None,
+    placement: dict | None = None,
+) -> list[str]:
+    """Antigravity Gemini CLI pinned to WSL2 native Linux binary."""
+    work_wsl = runtime_placement.win_to_wsl_path(work)
+    bin_path = runtime_placement.wsl_binary_for(AGY_BACKEND, placement)
+    inner = [
+        bin_path,
+        '--model', model,
+        '--output-format', 'json',
+        '--dangerously-skip-permissions',
+        '--add-dir', work_wsl,
+    ]
+    if conversation_id:
+        inner.extend(['--resume', conversation_id])
+    inner.append(f'-p={prompt}')
+    return runtime_placement.build_wsl_command(
+        inner, work_wsl=work_wsl, timeout_seconds=timeout_seconds, placement=placement,
+    )
+
+
 def run_coding_turn(
     *,
     backend: str,
@@ -205,8 +282,70 @@ def run_coding_turn(
     plain_file_fn,
     session: str | None = None,
     timeout: int = 2400,
+    preflight_fn=None,
 ) -> dict:
-    """Dispatch a Stage 3 coding turn via native Codex or pluggable OpenCode."""
+    """Dispatch a Stage 3 coding turn via native Codex or pluggable OpenCode.
+
+    Enforces `runtime_placement.json` (`stage_3_coding` -> `wsl`) unless explicitly
+    overridden via `config['execution_host'] = 'windows'` in legacy/unit tests.
+    Never silently falls back from WSL2 to Windows.
+    """
+    host = config.get('execution_host') or runtime_placement.require_stage_host('stage_3_coding')
+    if host == 'wsl':
+        (preflight_fn or runtime_placement.preflight_wsl)(backend, check_venv=True, check_qmt=True)
+        if backend == CODEX_BACKEND:
+            command = build_wsl_codex_command(work, model, effort, session=session, timeout_seconds=timeout)
+            try:
+                result = capture_fn(command, job, work, timeout=timeout + 30, prompt=prompt)
+                stdout, stderr, exit_code = result.stdout, result.stderr, result.returncode
+            except subprocess.TimeoutExpired as exc:
+                stdout = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+                stderr, exit_code = f'WSL Codex 会话超过 {timeout} 秒', None
+            parsed = parse_codex_jsonl(stdout, stderr, exit_code, session=session)
+            return dict(
+                backend=CODEX_BACKEND, host='wsl', model=model, effort=effort,
+                session=parsed['session'], exit_code=parsed['exit_code'],
+                completed=parsed['completed'], message=diagnostic_fn(parsed['raw_message']),
+            )
+        if backend == OPENCODE_BACKEND:
+            prompt_file = None
+            prompt_file_wsl = None
+            if len(prompt) > 6000:
+                tmp_dir = work / '.tmp'
+                tmp_dir.mkdir(exist_ok=True)
+                prompt_file = tmp_dir / 'opencode_prompt.txt'
+                prompt_file.write_text(prompt, encoding='utf-8')
+                prompt_file_wsl = runtime_placement.win_to_wsl_path(prompt_file)
+                command = build_wsl_opencode_command(
+                    work, model, effort, session=session, auto_approve=True,
+                    prompt_arg='Read and execute all instructions in the attached prompt file.',
+                    prompt_file_wsl=prompt_file_wsl, timeout_seconds=timeout,
+                )
+            else:
+                command = build_wsl_opencode_command(
+                    work, model, effort, session=session, auto_approve=True,
+                    prompt_arg=prompt, timeout_seconds=timeout,
+                )
+            try:
+                result = capture_fn(command, job, work, timeout=timeout + 30, prompt=None)
+                stdout, stderr, exit_code = result.stdout, result.stderr, result.returncode
+            except subprocess.TimeoutExpired as exc:
+                stdout = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+                stderr, exit_code = f'WSL OpenCode 会话超过 {timeout} 秒', None
+            finally:
+                if prompt_file is not None:
+                    try:
+                        prompt_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            parsed = parse_opencode_jsonl(stdout, stderr, exit_code, session=session)
+            return dict(
+                backend=OPENCODE_BACKEND, host='wsl', model=model, effort=effort,
+                session=parsed['session'], exit_code=parsed['exit_code'],
+                completed=parsed['completed'], message=diagnostic_fn(parsed['raw_message']),
+            )
+        raise ValueError(f'不支持的编码后端：{backend}')
+
     if backend == CODEX_BACKEND:
         codex_path = str(plain_file_fn(config['codex']))
         command = build_codex_command(codex_path, work, model, effort, session=session)
@@ -296,8 +435,67 @@ def run_design_review_turn(
     plain_file_fn,
     session: str | None = None,
     timeout: int = 900,
+    stage: str = 'stage_2b_design_review',
+    preflight_fn=None,
 ) -> dict:
     """Dispatch a Stage 2B design-review or Stage 5 audit turn via native Codex or pluggable OpenCode."""
+    host = (config or {}).get('execution_host') or runtime_placement.require_stage_host(stage)
+    if host == 'wsl':
+        (preflight_fn or runtime_placement.preflight_wsl)(backend, check_venv=False, check_qmt=False)
+        if backend == CODEX_BACKEND:
+            command = build_wsl_codex_command(work, model, effort, session=session, timeout_seconds=timeout)
+            try:
+                result = capture_fn(command, job, work, timeout=timeout + 30, prompt=prompt)
+                stdout, stderr, exit_code = result.stdout, result.stderr, result.returncode
+            except subprocess.TimeoutExpired as exc:
+                stdout = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+                stderr, exit_code = f'WSL Codex 评审会话超过 {timeout} 秒', None
+            parsed = parse_codex_jsonl(stdout, stderr, exit_code, session=session)
+        elif backend == OPENCODE_BACKEND:
+            prompt_file = None
+            if len(prompt) > 6000:
+                tmp_dir = work / '.tmp'
+                tmp_dir.mkdir(exist_ok=True)
+                prompt_file = tmp_dir / 'opencode_review_prompt.txt'
+                prompt_file.write_text(prompt, encoding='utf-8')
+                command = build_wsl_opencode_command(
+                    work, model, effort, session=session, auto_approve=True,
+                    prompt_arg='Read and execute all instructions in the attached prompt file.',
+                    prompt_file_wsl=runtime_placement.win_to_wsl_path(prompt_file),
+                    timeout_seconds=timeout,
+                )
+            else:
+                command = build_wsl_opencode_command(
+                    work, model, effort, session=session, auto_approve=True,
+                    prompt_arg=prompt, timeout_seconds=timeout,
+                )
+            try:
+                result = capture_fn(command, job, work, timeout=timeout + 30, prompt=None)
+                stdout, stderr, exit_code = result.stdout, result.stderr, result.returncode
+            except subprocess.TimeoutExpired as exc:
+                stdout = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+                stderr, exit_code = f'WSL OpenCode 评审会话超过 {timeout} 秒', None
+            finally:
+                if prompt_file is not None:
+                    try:
+                        prompt_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            parsed = parse_opencode_jsonl(stdout, stderr, exit_code, session=session)
+        else:
+            raise ValueError(f'不支持的评审后端：{backend}')
+        return dict(
+            backend=backend,
+            host='wsl',
+            model=model,
+            effort=effort,
+            session=parsed['session'],
+            exit_code=parsed['exit_code'],
+            completed=parsed['completed'],
+            text=parsed['final_text'],
+            message=diagnostic_fn(parsed['raw_message']),
+        )
+
     if backend == CODEX_BACKEND:
         codex_path = str(plain_file_fn(config['codex']))
         command = build_codex_command(codex_path, work, model, effort, session=session)
@@ -363,6 +561,7 @@ def run_design_review_turn(
 
 def run_audit_turn(**kwargs) -> dict:
     """Dispatch a Stage 5 audit/healthcheck turn (Codex fast-path default, pluggable OpenCode)."""
+    kwargs.setdefault('stage', 'stage_5_dual_audit')
     return run_design_review_turn(**kwargs)
 
 
@@ -438,8 +637,35 @@ def run_gemini_agy_turn(
     model: str = AGY_NEON_MODEL,
     conversation_id: str | None = None,
     timeout: int = 1200,
+    stage: str = 'stage_2a_design_draft',
+    preflight_fn=None,
 ) -> dict:
     """Execute local Gemini (Stage 2A design or Stage 5 audit) via Antigravity CLI Neon."""
+    host = (config or {}).get('execution_host') or runtime_placement.require_stage_host(stage)
+    if host == 'wsl':
+        (preflight_fn or runtime_placement.preflight_wsl)(AGY_BACKEND, check_venv=False, check_qmt=False)
+        command = build_wsl_agy_command(
+            work, model, prompt=prompt, conversation_id=conversation_id, timeout_seconds=timeout,
+        )
+        try:
+            result = capture_fn(command, job, work, timeout=timeout + 30, prompt=None)
+            stdout, stderr, exit_code = result.stdout, result.stderr, result.returncode
+        except subprocess.TimeoutExpired as exc:
+            stdout = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+            stderr, exit_code = f'WSL Antigravity CLI 会话超过 {timeout} 秒', None
+        parsed = parse_agy_json(stdout, stderr, exit_code)
+        return dict(
+            backend=AGY_BACKEND,
+            host='wsl',
+            model=model,
+            conversation_id=parsed['conversation_id'],
+            exit_code=parsed['exit_code'],
+            completed=parsed['completed'],
+            text=parsed['text'],
+            message=diagnostic_fn(parsed['raw_message']),
+            usage=parsed['usage'],
+        )
+
     agy_path = resolve_agy_executable(config)
     command = build_agy_command(
         agy_path, model, prompt=prompt, conversation_id=conversation_id, add_dirs=(work,),

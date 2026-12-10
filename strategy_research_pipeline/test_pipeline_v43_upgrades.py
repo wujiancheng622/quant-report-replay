@@ -73,7 +73,7 @@ def test_run_audit_turn_codex_fastpath_vs_opencode_pluggable(tmp_path):
 
     res_c = model_backends.run_audit_turn(
         backend=model_backends.CODEX_BACKEND,
-        job=tmp_path, work=tmp_path, config={'codex': str(fake_codex)},
+        job=tmp_path, work=tmp_path, config={'codex': str(fake_codex), 'execution_host': 'windows'},
         model='gpt-6.2-sol', effort='high', prompt='audit prompt',
         capture_fn=fake_capture_codex, diagnostic_fn=lambda x: x, plain_file_fn=Path,
     )
@@ -92,7 +92,7 @@ def test_run_audit_turn_codex_fastpath_vs_opencode_pluggable(tmp_path):
 
     res_o = model_backends.run_audit_turn(
         backend=model_backends.OPENCODE_BACKEND,
-        job=tmp_path, work=tmp_path, config={'opencode': str(fake_opencode)},
+        job=tmp_path, work=tmp_path, config={'opencode': str(fake_opencode), 'execution_host': 'windows'},
         model='zai-coding-plan/glm-5.4', effort='max', prompt='X' * 7000,
         capture_fn=fake_capture_opencode, diagnostic_fn=lambda x: x, plain_file_fn=Path,
     )
@@ -165,7 +165,7 @@ def test_run_coding_turn_opencode_dispatch(tmp_path):
         backend='opencode_cli',
         job=tmp_path,
         work=tmp_path,
-        config={'opencode': str(fake_opencode)},
+        config={'opencode': str(fake_opencode), 'execution_host': 'windows'},
         model='zai-coding-plan/glm-5.4',
         effort='medium',
         prompt='implement strategy',
@@ -179,6 +179,68 @@ def test_run_coding_turn_opencode_dispatch(tmp_path):
     assert 'zai-coding-plan/glm-5.4' in seen['command']
     assert '--auto' in seen['command']
     assert seen['extra_env'] == model_backends.opencode_max_permission_env()
+
+
+def test_scheme_b_runtime_placement_hard_locks_wsl_and_forbids_fallback(tmp_path):
+    import runtime_placement
+
+    cfg = runtime_placement.load_placement()
+    assert cfg['fail_fast_no_fallback'] is True
+    for s in ('stage_2a_design_draft', 'stage_2b_design_review', 'stage_3_coding', 'stage_5_dual_audit'):
+        assert runtime_placement.require_stage_host(s, placement=cfg) == 'wsl'
+    for s in ('qmt_market_gateway', 'stage_0_pdf_extract', 'stage_1_capability_gate',
+              'stage_4_managed_replay_and_v1', 'stage_6_final_adjudication'):
+        assert runtime_placement.require_stage_host(s, placement=cfg) == 'windows'
+
+    with pytest.raises(RuntimeError, match='禁止在 windows 执行'):
+        runtime_placement.require_stage_host('stage_3_coding', expected_host='windows', placement=cfg)
+
+    # Reject /mnt/ binary paths
+    bad_cfg = json.loads(json.dumps(cfg))
+    bad_cfg['wsl']['binaries']['opencode_cli'] = '/mnt/c/Users/Administrator/AppData/Roaming/npm/opencode'
+    bad_file = tmp_path / 'bad_placement.json'
+    bad_file.write_text(json.dumps(bad_cfg), encoding='utf-8')
+    with pytest.raises(ValueError, match='禁止指向 /mnt/'):
+        runtime_placement.load_placement(bad_file)
+
+    # Fail-fast when WSL preflight fails (never silently falls back to Windows)
+    def broken_runner(*args, **kwargs):
+        return SimpleNamespace(returncode=11, stdout='MISSING_BIN:/home/wjc/.opencode/bin/opencode', stderr='')
+
+    with pytest.raises(RuntimeError, match='禁止降级回 Windows'):
+        runtime_placement.preflight_wsl('opencode_cli', runner=broken_runner, placement=cfg)
+
+    # Default run_coding_turn (no execution_host override) MUST route to WSL2 with native Linux binary & timeout
+    seen = {}
+    def fake_capture_wsl(command, job, work, *, timeout, prompt=None):
+        seen['command'] = command
+        out = '\n'.join([
+            json.dumps({'type': 'text', 'sessionID': 'ses_wsl1', 'part': {'type': 'text', 'text': 'done'}}),
+            json.dumps({'type': 'step_finish', 'sessionID': 'ses_wsl1', 'part': {'reason': 'stop'}}),
+        ])
+        return SimpleNamespace(stdout=out, stderr='', returncode=0)
+
+    res = model_backends.run_coding_turn(
+        backend='opencode_cli',
+        job=tmp_path,
+        work=tmp_path,
+        config={},
+        model='zai-coding-plan/glm-5.4',
+        effort='max',
+        prompt='implement strategy',
+        capture_fn=fake_capture_wsl,
+        diagnostic_fn=str,
+        plain_file_fn=Path,
+        preflight_fn=lambda backend, **kw: {'ok': True},
+    )
+    assert res['host'] == 'wsl' and res['completed'] is True
+    assert seen['command'][:5] == ['wsl.exe', '-d', 'Ubuntu-24.04', '-u', 'wjc']
+    joined = ' '.join(seen['command'])
+    assert '/home/wjc/.opencode/bin/opencode' in joined
+    assert 'timeout -k 10s' in joined
+    assert 'env -i' in joined
+    assert '/mnt/c/' not in cfg['wsl']['clean_path']
+    assert 'PATH=/home/wjc/.venvs/quant-wsl/bin:' in joined
 
 
 def test_design_review_gate_zero_issues_immediate_freeze():

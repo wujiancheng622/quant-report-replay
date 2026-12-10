@@ -1,0 +1,29 @@
+{
+  "schema_version": "scheme_b_v1",
+  "fail_fast_no_fallback": true,
+  "wsl": {
+    "distro": "Ubuntu-24.04",
+    "user": "wjc",
+    "home": "/home/wjc",
+    "work_root": "/home/wjc/quant-wsl-work",
+    "python_venv": "/home/wjc/.venvs/quant-wsl/bin/python",
+    "clean_path": "/home/wjc/.venvs/quant-wsl/bin:/home/wjc/.opencode/bin:/home/wjc/.local/bin:/home/wjc/.local/quant-dual-cli:/usr/local/bin:/usr/bin:/bin",
+    "binaries": {
+      "codex_cli": "/home/wjc/.local/bin/codex",
+      "opencode_cli": "/home/wjc/.opencode/bin/opencode",
+      "agy_cli": "/home/wjc/.local/quant-dual-cli/agy"
+    },
+    "qmt_health_url": "http://127.0.0.1:8002/health"
+  },
+  "stages": {
+    "qmt_market_gateway": "windows",
+    "stage_0_pdf_extract": "windows",
+    "stage_1_capability_gate": "windows",
+    "stage_2a_design_draft": "wsl",
+    "stage_2b_design_review": "wsl",
+    "stage_3_coding": "wsl",
+    "stage_4_managed_replay_and_v1": "windows",
+    "stage_5_dual_audit": "wsl",
+    "stage_6_final_adjudication": "windows"
+  }
+}
