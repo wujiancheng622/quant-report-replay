@@ -325,17 +325,22 @@ def verify_protocol_window(
     report_start: str | None = None,
     earliest_available_start: str | None = None,
     max_truncation_days: int = 35,
+    frozen_at: str | None = None,
+    cross_day_grace_days: int = 3,
 ) -> dict:
     """Verify frozen protocol window:
     1) Never later than the `2020-01-02` valve;
     2) Must not artificially truncate to 2020-01-02 when both the report and verified data
        support an earlier start date;
-    3) Runs all the way through the latest trading day.
+    3) Runs all the way through the latest trading day (with cross-day resume grace when
+       a protocol was frozen before a newer trading day closed).
     """
     reasons = []
+    cross_day_grace_applied = False
     start_d = date.fromisoformat(planned_start)
     start_iso = start_d.isoformat()
-    end_iso = date.fromisoformat(planned_end).isoformat()
+    end_d = date.fromisoformat(planned_end)
+    end_iso = end_d.isoformat()
     req_start = date.fromisoformat(min_start).isoformat()
     if start_iso > req_start:
         reasons.append(f'回测起点 {start_iso} 晚于底线阀门 {req_start}（最晚不能晚于2020年首个交易日）')
@@ -348,10 +353,24 @@ def verify_protocol_window(
                     f'研报与可用数据支持从 {target["target_start"]} 起跑，禁止人为截短到 {start_iso}（2020-01-02 仅作最晚底线阀门，能往前应尽量往前）'
                 )
     if latest_trading_day is not None:
-        latest_iso = date.fromisoformat(latest_trading_day).isoformat()
+        latest_d = date.fromisoformat(latest_trading_day)
+        latest_iso = latest_d.isoformat()
         if end_iso < latest_iso:
-            reasons.append(f'回测终点 {end_iso} 早于最近交易日 {latest_iso}，禁止提前截断')
-    return dict(ok=not reasons, planned_start=start_iso, planned_end=end_iso, reasons=reasons)
+            grace_ok = False
+            if frozen_at:
+                frozen_d = date.fromisoformat(str(frozen_at)[:10])
+                if frozen_d < latest_d and 0 < (latest_d - end_d).days <= max(0, int(cross_day_grace_days)):
+                    grace_ok = True
+                    cross_day_grace_applied = True
+            if not grace_ok:
+                reasons.append(f'回测终点 {end_iso} 早于最近交易日 {latest_iso}，禁止提前截断')
+    return dict(
+        ok=not reasons,
+        planned_start=start_iso,
+        planned_end=end_iso,
+        cross_day_grace_applied=cross_day_grace_applied,
+        reasons=reasons,
+    )
 
 
 def save_validation(path: Path, report: dict) -> Path:

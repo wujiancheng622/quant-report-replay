@@ -251,23 +251,27 @@ def run_dual_audit_and_health(
         return data
 
     def _call_gemini(prompt: str) -> dict:
+        gemini_route = (config or {}).get('gemini_route') or {}
+        g_backend = gemini_route.get('backend') or (config or {}).get('gemini_backend') or model_backends.AGY_BACKEND
+        g_model = gemini_route.get('model') or gemini_model
         if gemini_runner is not None:
-            return gemini_runner(prompt, gemini_model)
-        res = model_backends.run_gemini_agy_turn(
+            return gemini_runner(prompt, g_model)
+        res = model_backends.run_gemini_turn(
+            backend=g_backend,
             job=job,
             work=audit_dir,
             config=config,
             prompt=prompt,
             capture_fn=capture_fn,
             diagnostic_fn=diagnostic_fn,
-            model=gemini_model,
+            model=g_model,
             timeout=900,
             stage='stage_5_dual_audit',
         )
         if not res.get('completed'):
-            raise RuntimeError(f'Gemini 审核回合未完成：{res.get("message", "")}')
+            raise RuntimeError(f'Gemini 审核回合({g_backend})未完成：{res.get("message", "")}')
         data = extract_json_object(res.get('text') or res.get('message', ''))
-        data['_meta'] = {'backend': 'agy_cli', 'model': gemini_model,
+        data['_meta'] = {'backend': g_backend, 'model': g_model,
                          'conversation_id': res.get('conversation_id')}
         return data
 

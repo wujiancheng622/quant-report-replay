@@ -443,7 +443,9 @@ In THIS session:
    verified data/proxies support — longer verified history is better; 2020-01-02 is strictly the
    LATEST-ALLOWED FALLBACK VALVE [planned_start <= 2020-01-02] only when earlier data is genuinely
    unavailable, and planned_end MUST run all the way to the latest available trading day — never
-   truncate early; if any required symbol listed after 2020-01-02, you MUST validate any candidate
+   truncate early (NOTE: when validating planned_end inside replay_strategy.py, allow up to 3
+   calendar days of cross-day/overnight grace if protocol.json was frozen before a newer session
+   closed, so resuming after market close never fails with window_not_latest); if any required symbol listed after 2020-01-02, you MUST validate any candidate
    proxy programmatically via "{KERNEL/'proxy_and_window_gate.py'}" on >=250 overlap trading days
    [corr>=0.90, beta 0.85..1.15, annual TE<=7%, CAGR diff<=2.5%, MDD diff<=4%, |drift_IR|<=0.60
    (blocks persistent one-sided drift when |excess|>1% while allowing zero-mean oscillation), 300k
@@ -457,6 +459,11 @@ In THIS session:
    a proxy, bind approved_proxy_evidence status/basis/files using candidate-relative input paths.
    Copy the brief's rule_contract verbatim when present; record v4.2 data/evidence adaptations separately.
 3. Implement replay_strategy.py (no args runs main); use the full universe, warm-up and frozen rules.
+   Unless the research report explicitly targets Beijing Stock Exchange (北交所), exclude .BJ
+   (8xxxxx/4xxxxx/92xxxx) from the tradable A-share universe. Enforce realistic daily liquidity and
+   tradability filters (skip zero-volume, suspended, directional-limit, or insufficient-volume buys,
+   and defer unfillable sells to the next liquid bar while logging them in events — NEVER raise an
+   unhandled ValueError to crash the full backtest on a single illiquid stock).
    Model bilateral costs, execution at the correct bar, suspensions, directional limits, valid lots,
    sell-then-buy cash constraints, dividends/ex-rights, no invented mark/rights for a held symbol.
    Output ledger.csv (cash, receivable and equity), trades.csv, positions.csv, account_evidence.json,
@@ -622,6 +629,11 @@ def implement(job, config, state, routing_overrides=None):
         attempt['model'] = route['model']
         attempt['backend'] = backend
         attempts.append(attempt)
+        if attempt.get('quota_limited'):
+            state['quota_limited'] = True
+            state['error'] = f"模型额度/频控受限（可稍后 --retry-blocked 续跑）：{attempt.get('quota_reason') or attempt.get('message', '')}"
+            handoff.save_json(child(job, STATE), state, durable=True)
+            return 'QUOTA_PAUSED'
         try:
             request = ready(work, job.name, mounted)
             handoff.save_json(child(job, 'implementation.json'), request, durable=True)
@@ -782,11 +794,13 @@ def run_post_v1_audit(
         if state['state'] != 'NEED_WEB_R1':
             return state
         config = json_object(child(job, 'config.json', file=True))
-        audit_route = model_routes(config, routing_overrides)['audit']
+        routes = model_routes(config, routing_overrides)
+        audit_route = routes['audit']
+        audit_config = {**config, 'gemini_route': routes.get('gemini') or {}}
         try:
             report = dual_audit_runner.run_dual_audit_and_health(
                 job,
-                config,
+                audit_config,
                 state,
                 audit_route=audit_route,
                 capture_fn=capture,
@@ -877,8 +891,9 @@ def tick(job, *, retry_blocked=False, routing_overrides=None):
         path = child(job, STATE, file=True)
         state = json_object(path)
         stage = state['state']
-        if retry_blocked and stage in ('BLOCKED_S2', 'BLOCKED_IMPLEMENTATION'):
+        if retry_blocked and stage in ('BLOCKED_S2', 'BLOCKED_IMPLEMENTATION', 'QUOTA_PAUSED'):
             previous = state.pop('attempts', [])
+            state.pop('quota_limited', None)
             state.setdefault('recoveries', []).append(dict(
                 state=stage, error=state.pop('error', None), attempts=previous,
             ))

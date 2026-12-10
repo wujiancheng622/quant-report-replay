@@ -14,5 +14,9 @@
     "backend": "opencode_cli",
     "model": "zai-coding-plan/glm-5.4",
     "effort": "max"
+  },
+  "gemini": {
+    "backend": "gemini_web",
+    "model": "gemini-web-task-neon"
   }
 }

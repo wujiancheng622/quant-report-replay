@@ -20,8 +20,31 @@ import runtime_placement
 CODEX_BACKEND = 'codex_cli'
 OPENCODE_BACKEND = 'opencode_cli'
 AGY_BACKEND = 'agy_cli'
+GEMINI_WEB_BACKEND = 'gemini_web'
 AGY_NEON_MODEL = 'gemini-4-neon-xhigh'
+GEMINI_WEB_MODEL = 'gemini-web-task-neon'
 UUID_RE = re.compile(r'[0-9a-f-]{36}')
+
+_QUOTA_PATTERNS = (
+    re.compile(r'1308.*?(?:usage\s+limit|5-hour|rate\s+limit|quota)', re.I | re.S),
+    re.compile(r'you\s+have\s+reached\s+the\s+5-hour\s+usage\s+limit', re.I),
+    re.compile(r'\b(?:usage\s+limit|rate\s+limit|quota\s+exceeded|too\s+many\s+requests)\b', re.I),
+    re.compile(r'\b(?:http|status|error)\s*[:=]?\s*429\b', re.I),
+    re.compile(r'额度已用尽|达到.*?(?:上限|限额)|触发.*?(?:限流|频控)', re.I),
+)
+
+
+def detect_quota_error(text: str | None) -> str | None:
+    """Return a concise quota/rate-limit reason when model output indicates usage throttling (e.g. GLM 1308)."""
+    if not text:
+        return None
+    sample = str(text)
+    for pat in _QUOTA_PATTERNS:
+        m = pat.search(sample)
+        if m:
+            snippet = sample[max(0, m.start() - 40): min(len(sample), m.end() + 120)]
+            return ' '.join(snippet.split())[:220]
+    return None
 
 # Maximum autonomous permissions for OpenCode headless runs (verified on opencode 1.19.6
 # via `opencode debug config`). Injected per-subprocess only; never mutates user config.
@@ -124,12 +147,16 @@ def parse_codex_jsonl(stdout: str, stderr: str, exit_code: int | None, session: 
             completed = True
         elif kind == 'item.completed' and event.get('item', {}).get('type') == 'agent_message':
             final = event['item'].get('text', '')
+    raw_msg = '\n'.join(filter(None, errors[-2:])) or final or stderr
+    quota_reason = detect_quota_error(f'{raw_msg}\n{stderr}\n{stdout[-2000:]}')
     return dict(
         session=session,
         exit_code=exit_code,
         completed=completed,
-        raw_message='\n'.join(filter(None, errors[-2:])) or final or stderr,
+        raw_message=raw_msg,
         final_text=final,
+        quota_limited=bool(quota_reason),
+        quota_reason=quota_reason,
     )
 
 
@@ -184,12 +211,16 @@ def parse_opencode_jsonl(stdout: str, stderr: str, exit_code: int | None, sessio
             msg = event.get('message') or (event.get('error') or {}).get('message') or str(event)
             errors.append(str(msg))
     final = ''.join(chunks).strip()
+    raw_msg = '\n'.join(filter(None, errors[-2:])) or final or stderr
+    quota_reason = detect_quota_error(f'{raw_msg}\n{stderr}\n{stdout[-2000:]}')
     return dict(
         session=session,
         exit_code=exit_code,
         completed=completed or (exit_code == 0 and bool(final)),
-        raw_message='\n'.join(filter(None, errors[-2:])) or final or stderr,
+        raw_message=raw_msg,
         final_text=final,
+        quota_limited=bool(quota_reason),
+        quota_reason=quota_reason,
     )
 
 
@@ -306,6 +337,8 @@ def run_coding_turn(
                 backend=CODEX_BACKEND, host='wsl', model=model, effort=effort,
                 session=parsed['session'], exit_code=parsed['exit_code'],
                 completed=parsed['completed'], message=diagnostic_fn(parsed['raw_message']),
+                quota_limited=parsed.get('quota_limited', False),
+                quota_reason=parsed.get('quota_reason'),
             )
         if backend == OPENCODE_BACKEND:
             prompt_file = None
@@ -343,6 +376,8 @@ def run_coding_turn(
                 backend=OPENCODE_BACKEND, host='wsl', model=model, effort=effort,
                 session=parsed['session'], exit_code=parsed['exit_code'],
                 completed=parsed['completed'], message=diagnostic_fn(parsed['raw_message']),
+                quota_limited=parsed.get('quota_limited', False),
+                quota_reason=parsed.get('quota_reason'),
             )
         raise ValueError(f'不支持的编码后端：{backend}')
 
@@ -416,6 +451,8 @@ def run_coding_turn(
             exit_code=parsed['exit_code'],
             completed=parsed['completed'],
             message=diagnostic_fn(parsed['raw_message']),
+            quota_limited=parsed.get('quota_limited', False),
+            quota_reason=parsed.get('quota_reason'),
         )
 
     raise ValueError(f'不支持的编码后端：{backend}')
@@ -687,3 +724,111 @@ def run_gemini_agy_turn(
         message=diagnostic_fn(parsed['raw_message']),
         usage=parsed['usage'],
     )
+
+
+def run_gemini_web_turn(
+    *,
+    job: Path,
+    work: Path,
+    config: dict | None,
+    prompt: str,
+    diagnostic_fn,
+    model: str = GEMINI_WEB_MODEL,
+    timeout: int = 1200,
+    phase: str = 'design_draft',
+    schema: str = 'freeform-text-v1',
+    web_executor=None,
+) -> dict:
+    """Execute Gemini via the web-side Neon channel (`gemini_web.py`, zero local agy quota)."""
+    import hashlib
+    import gemini_web
+
+    web_root = work / '.gemini_web' / phase
+    web_root.mkdir(parents=True, exist_ok=True)
+    binding_hash = hashlib.sha256(f'{phase}\n{prompt}'.encode('utf-8')).hexdigest()
+    try:
+        if web_executor is not None:
+            raw_text = web_executor(
+                root=web_root, phase=phase, schema=schema,
+                binding_hash=binding_hash, instruction=prompt, deadline=timeout,
+            )
+        else:
+            pilot_root = Path((config or {}).get('gemini_web_pilot_root') or job.parent)
+            routing = gemini_web.route(pilot_root, phase)
+            raw_text = gemini_web.execute(
+                web_root, phase, schema, binding_hash, prompt, timeout, routing,
+            )
+        text = raw_text if isinstance(raw_text, str) else json.dumps(raw_text, ensure_ascii=False)
+        return dict(
+            backend=GEMINI_WEB_BACKEND,
+            host='web',
+            model=model,
+            conversation_id=binding_hash[:16],
+            exit_code=0,
+            completed=bool(text.strip()),
+            text=text,
+            message=diagnostic_fn(text[:300]),
+            usage=None,
+        )
+    except Exception as exc:
+        return dict(
+            backend=GEMINI_WEB_BACKEND,
+            host='web',
+            model=model,
+            conversation_id=binding_hash[:16],
+            exit_code=1,
+            completed=False,
+            text='',
+            message=diagnostic_fn(f'网页端 Neon 调用失败（禁止静默回退本地 agy）：{exc}'),
+            usage=None,
+        )
+
+
+def run_gemini_turn(
+    *,
+    backend: str = AGY_BACKEND,
+    job: Path,
+    work: Path,
+    config: dict | None,
+    prompt: str,
+    capture_fn,
+    diagnostic_fn,
+    model: str | None = None,
+    conversation_id: str | None = None,
+    timeout: int = 1200,
+    stage: str = 'stage_2a_design_draft',
+    phase: str | None = None,
+    preflight_fn=None,
+    web_executor=None,
+) -> dict:
+    """Strict dispatcher between web-side Neon (`gemini_web`) and local Antigravity CLI (`agy_cli`).
+
+    Never silently falls back between web and local backends.
+    """
+    if backend == GEMINI_WEB_BACKEND:
+        return run_gemini_web_turn(
+            job=job,
+            work=work,
+            config=config,
+            prompt=prompt,
+            diagnostic_fn=diagnostic_fn,
+            model=model or GEMINI_WEB_MODEL,
+            timeout=timeout,
+            phase=phase or stage,
+            web_executor=web_executor,
+        )
+    if backend == AGY_BACKEND:
+        return run_gemini_agy_turn(
+            job=job,
+            work=work,
+            config=config,
+            prompt=prompt,
+            capture_fn=capture_fn,
+            diagnostic_fn=diagnostic_fn,
+            model=model or AGY_NEON_MODEL,
+            conversation_id=conversation_id,
+            timeout=timeout,
+            stage=stage,
+            preflight_fn=preflight_fn,
+        )
+    raise ValueError(f'不支持的 Gemini 后端：{backend}')

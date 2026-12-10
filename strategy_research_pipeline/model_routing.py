@@ -8,11 +8,14 @@ import re
 
 DEFAULT_CONFIG = Path(__file__).with_name('model_routing_config.json')
 BACKENDS = {'codex_cli', 'opencode_cli'}
+GEMINI_BACKENDS = {'gemini_web', 'agy_cli'}
 PLUGGABLE_STAGES = {'design_review', 'coding', 'audit'}
+OPTIONAL_STAGES = {'gemini'}
 FIELDS = {
     'design_review': ('backend', 'model', 'effort'),
     'coding': ('backend', 'model', 'effort', 'escalation_effort'),
     'audit': ('backend', 'model', 'effort'),
+    'gemini': ('backend', 'model'),
     'research': ('model', 'effort'),
     'legacy_dual': ('model', 'effort'),
 }
@@ -20,10 +23,11 @@ OPTIONAL_FIELDS = {
     'design_review': {'backend'},
     'coding': {'backend'},
     'audit': {'backend'},
+    'gemini': {'backend', 'model'},
 }
 OPTIONS = {
     f'{stage}_{field}': (stage, field)
-    for stage in ('design_review', 'coding', 'audit')
+    for stage in ('design_review', 'coding', 'audit', 'gemini')
     for field in FIELDS[stage]
 }
 EFFORTS = {'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}
@@ -31,6 +35,12 @@ EFFORTS = {'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}
 
 def backend_for(route: dict) -> str:
     return route.get('backend', 'codex_cli')
+
+
+def gemini_backend_for(routes: dict | None) -> str:
+    if not isinstance(routes, dict):
+        return 'agy_cli'
+    return (routes.get('gemini') or {}).get('backend', 'agy_cli')
 
 
 def read_config(path):
@@ -63,15 +73,18 @@ def load(overrides=None, *, environ=None, check_path=Path, legacy_model=None):
         if value is None:
             value = environ.get(f'V42_{option.upper()}')
         if value is not None:
-            routes[stage][field] = value
+            routes.setdefault(stage, {})[field] = value
     for stage, fields in FIELDS.items():
+        if stage in OPTIONAL_STAGES and stage not in routes:
+            continue
         optional = OPTIONAL_FIELDS.get(stage, set())
         for field in fields:
             if field in optional and field not in routes.get(stage, {}):
                 continue
             value = routes.get(stage, {}).get(field)
             if field == 'backend':
-                valid = isinstance(value, str) and value in BACKENDS
+                allowed = GEMINI_BACKENDS if stage == 'gemini' else BACKENDS
+                valid = isinstance(value, str) and value in allowed
             elif field == 'model':
                 valid = isinstance(value, str) and bool(
                     re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*', value)
