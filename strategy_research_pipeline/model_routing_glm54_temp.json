@@ -1,9 +1,4 @@
 {
-  "design_review": {
-    "backend": "opencode_cli",
-    "model": "zai-coding-plan/glm-5.4",
-    "effort": "high"
-  },
   "coding": {
     "backend": "opencode_cli",
     "model": "zai-coding-plan/glm-5.4",

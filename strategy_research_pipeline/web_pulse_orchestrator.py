@@ -1183,7 +1183,8 @@ def config_scan(value, key=''):
 
 def filtered_env(job, allowed):
     names = ('PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE',
-             'APPDATA', 'LOCALAPPDATA', 'HOME', 'LANG', 'LC_ALL', 'CODEX_HOME')
+             'APPDATA', 'LOCALAPPDATA', 'HOME', 'LANG', 'LC_ALL', 'CODEX_HOME',
+             'QUANT_DATA_LAKE_ROOT')
     environment = {key: os.environ[key] for key in names if key in os.environ}
     venv_bin = str(Path(sys.executable).parent)
     environment['PATH'] = venv_bin + os.pathsep + environment.get('PATH', '')

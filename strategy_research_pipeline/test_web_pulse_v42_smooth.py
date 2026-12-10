@@ -105,7 +105,7 @@ Path(args.sample_output).write_text(json.dumps({
         quotes.loc[2, 'close'] = float('nan')
         actions.append(dict(id='dividend', symbol=SYMBOL, record_date=days[1], ex_date=days[2],
                             pay_date='2025-06-01', cash_per_share=0.01, source='data/fixture.parquet'))
-    quotes.to_parquet(work/'quotes.parquet')
+    quotes.to_parquet(work/'quotes.parquet', index=False)
     write(work/'fee_schedule.csv', 'date,symbol,side,start,end,commission_rate,min_commission,'
           'tax_rate,other_rate,slippage_rate\n'
           f'{days[0]},{SYMBOL},buy,{days[0]},{days[-1]},0,0,0,0,0\n')
@@ -114,6 +114,9 @@ Path(args.sample_output).write_text(json.dumps({
     names = ['replay_strategy.py', 'quotes.parquet', 'fee_schedule.csv', 'cash_actions.json',
              'data/fixture.parquet', 'data_columns_checked.json', *extra_inputs]
     save(work/'replay_inputs.json', dict(entrypoint=names[0], execution=smooth.managed_replay.POLICY, files=names))
+    inputs = smooth.json_object(work/'replay_inputs.json')
+    inputs.update(live_data_files=['quotes.parquet'], static_data_files=['data/fixture.parquet'])
+    save(work/'replay_inputs.json', inputs)
     smooth.handoff.freeze_sample(work, candidate)
     smooth.handoff.seal_replay(work, candidate)
 
@@ -151,6 +154,33 @@ def output_book(work, *, broken_account=False, valuation_gap=False):
 
 def never(*args, **kwargs):
     pytest.fail('Unexpected model, replay or evaluator invocation')
+
+
+def replay_fixture(work, extra_env, monkeypatch, *, adjustment=0):
+    """Run the fixture strategy against the normal book or a stubbed Tushare response."""
+    if extra_env:
+        import lake_adapter
+
+        quotes = pd.read_parquet(work.parent.parent/'workspace'/'quotes.parquet')
+        if adjustment:
+            columns = ['open', 'high', 'low', 'close', 'upper', 'lower']
+            quotes.loc[2:, columns] *= (1 + adjustment)
+        raw = quotes.rename(columns={'date': 'trade_date', 'symbol': 'ts_code'})
+        assert not (work/'quotes.parquet').exists()
+        assert not (work/'submission_evidence.json').exists()
+        assert not (work/'submission_evidence_draft.json').exists()
+        assert not (work/'data'/'unsealed_cache.csv').exists()
+        assert not (work/'old_market.csv').exists()
+        with monkeypatch.context() as patch:
+            for key, val in extra_env.items():
+                patch.setenv(key, val)
+            patch.setattr(lake_adapter.sources, 'tushare_query', lambda api, params, **kwargs: raw)
+            adapter = lake_adapter.LakeAdapter(work)
+            frame = adapter.read_table('daily_raw', start_date=quotes['date'].iloc[0],
+                                       end_date=quotes['date'].iloc[-1], symbols=[SYMBOL])
+            adapter.write_input('quotes.parquet', frame.rename(columns={'trade_date': 'date', 'ts_code': 'symbol'}),
+                                date_column='date')
+    output_book(work)
 
 
 def test_unsupported_stops_within_two_seconds(tmp_path, monkeypatch):
@@ -343,7 +373,8 @@ def test_cli_routing_reaches_coding_dispatch_with_configured_escalation(tmp_path
     job = root/'candidate'
     config = smooth.json_object(job/'config.json')
     assert smooth.model_routes(config)['coding'] == dict(model='legacy-cli-model', effort='low',
-                                                         escalation_effort='xhigh')
+                                                             escalation_effort='xhigh')
+    save(job/'config.json', {**config, 'execution_host': 'windows'})
     assert smooth.tick(job)['state'] == smooth.S2
     calls = []
     session = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
@@ -376,8 +407,8 @@ def test_v1_branches_run_shared_account_and_evaluator(tmp_path, monkeypatch, gro
         return {'effort': effort, 'exit_code': 0, 'session': 'fixture', 'message': 'ready'}
 
     monkeypatch.setattr(smooth, 'model_turn', turn)
-    def replay(job, work, config):
-        output_book(work)
+    def replay(job, work, config, *, extra_env=None):
+        replay_fixture(work, extra_env, monkeypatch)
         if evidence == 'pending':
             (work/'submission_evidence_draft.json').unlink()
 
@@ -477,6 +508,7 @@ def test_suspended_valuation_exception(tmp_path, monkeypatch, capital, suspended
 def test_native_codex_and_replay_commands(tmp_path, monkeypatch):
     job = initialize(tmp_path, ['calendar'])
     config = smooth.json_object(job/'config.json')
+    config['execution_host'] = 'windows'
     work = job/'workspace'
     work.mkdir()
     calls = []

@@ -217,7 +217,10 @@ def run_dual_audit_and_health(
     if expected_sha and handoff.digest(packet_path) != expected_sha:
         raise ValueError('盲审包指纹变动，禁止审核')
 
-    v1_path = job / (state.get('v1') or {}).get('path', 'v1_result.json')
+    import live_parity_gate
+    live_parity_gate.validate_live_parity_receipt(job, state)
+
+    v1_path = job / state['v1']['path']
     v1_score = handoff.read_json(v1_path)
     if v1_score.get('screening_status') != 'PASS':
         raise ValueError('V1 未 PASS，禁止进入双模型盲审与体检')
@@ -339,5 +342,6 @@ def run_dual_audit_and_health(
         models=dict(codex_audit=audit_route, gemini_audit=gemini_model),
         completed_at=datetime.now(timezone.utc).isoformat(),
     )
+    live_parity_gate.validate_live_parity_receipt(job, state)
     handoff.save_json(job / 'final_report.json', report, durable=True)
     return report

@@ -17,14 +17,17 @@ import subprocess
 import sys
 from threading import Thread
 from time import monotonic, time
+from uuid import uuid4
 
 import account_checks
 import document_extract
 import dual_audit_runner
 import execution_profiles
+import live_parity_gate
 import managed_replay
 import model_backends
 import model_routing
+import pandas as pd
 import proxy_and_window_gate
 import runner
 import v1_handoff as handoff
@@ -479,6 +482,17 @@ In THIS session:
    and NEVER include any path from those cache directories in replay_inputs.json or replay_seal.json
    (delivery checks reject cache-directory paths). Keep code and evidence independently reviewable.
    Prefer Parquet for quotes (account_checks supports it).
+   Import LakeAdapter from ".kernel/lake_adapter.py" and use one instance for all market/factor
+   reads in the session. Its default read_table() pins one read-only shared-lake snapshot.
+   Before sealing, materialize normalized candidate inputs with write_input(); use their sealed
+   bytes for the normal main replay. In replay_inputs.json list every refreshable market/factor
+   input under live_data_files, and list immutable attachments under data/ in static_data_files.
+   All input paths must also be in files. Preserve the exact paths and strategy/fee rules in both runs.
+   When QUANT_DATA_LAKE_BYPASS=1, use that same adapter to re-fetch every live_data_files input from
+   read-only Tushare or QMT 8002, rebuild the quotes and all dependent inputs at their declared
+   paths, and consume those bytes. Call write_input() with date_column for the accounting quotes
+   so the adapter emits live_data_provenance.json bound to this run and its actual date coverage.
+   Recreate submission_evidence_draft.json from the current replay. The controller reseals the live inputs.
 4. Write replay_sample_plan.json using the real-data sample contract in
    "{KERNEL/'replay_sample.py'}". Derive expected values independently from inputs (can use
    a separate small script or hand calculation); execute the real engine's
@@ -565,6 +579,9 @@ def mount_kernel(work):
         'account_checks.py',
         'execution_profiles.py',
         'proxy_and_window_gate.py',
+        'lake_adapter.py',
+        'shared_data_lake.py',
+        'data_lake_updater.py',
     ):
         src = plain_file(KERNEL/name)
         path = child(kernel, name)
@@ -600,7 +617,7 @@ def model_turn(job, work, config, effort, session=None):
         diagnostic_fn=diagnostic,
         plain_file_fn=plain_file,
         session=session,
-        timeout=3600,
+        timeout=5400,
     )
 
 
@@ -663,9 +680,9 @@ def verify_outputs(work, sealed):
     return {name: handoff.digest(delivery_file(work, name)) for name in sorted(names)}
 
 
-def live_replay(job, work, config):
+def live_replay(job, work, config, *, extra_env=None):
     result = capture([sys.executable, '-X', 'utf8', '-B', 'replay_strategy.py'],
-                     job, work, timeout=14400)
+                     job, work, timeout=14400, extra_env=extra_env)
     # Child output can include data or credentials on unexpected errors. Keep
     # only the exit code and the redacted exception tail in the run receipt.
     lines = (result.stderr or result.stdout).splitlines()
@@ -745,6 +762,270 @@ def replay_and_score(job, config, state):
                        cagr=result['cagr'], mdd=result['mdd'])
     if state['v1']['screening_status'] != 'PASS' or state['v1']['evidence_status'] != 'clear':
         return 'STOPPED_V1_FAIL'
+    try:
+        return run_live_parity_reverification(job, work, config, state, request, protocol, result, ledger)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+            subprocess.SubprocessError) as exc:
+        state['error'] = diagnostic(exc)
+        return 'DATA_PARITY_MISMATCH'
+
+
+def _safe_rmtree_under(parent: Path, target: Path) -> None:
+    """Safely remove a temporary child directory under `parent`, clearing read-only bits only inside it."""
+    if not target.exists():
+        return
+    parent_res = parent.resolve()
+    target_res = target.resolve()
+    if target_res == parent_res or not target_res.is_relative_to(parent_res):
+        raise ValueError(f'拒绝清理越界目录：{target}')
+
+    def _handle_readonly(func, path, exc_info):
+        p = Path(path).resolve()
+        if not p.is_relative_to(target_res):
+            raise PermissionError(f'拒绝修改越界文件权限：{path}')
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+        func(path)
+
+    shutil.rmtree(target, onerror=_handle_readonly)
+
+
+def _copy_frozen_workspace_for_parity(
+    src_work: Path,
+    dst_work: Path,
+    *,
+    frozen_paths: set[str],
+    exclude_rel_paths: tuple[str, ...] = (),
+    static_data_files: tuple[str, ...] = (),
+) -> None:
+    skip_root_names = (
+        set(OUTPUTS)
+        | set(CACHE_DIRECTORIES)
+        | {'submission_evidence.json', 'submission_evidence_draft.json', 'live_data_provenance.json',
+           'live_replay.json', 'offline_replay.json'}
+    )
+    def key(path):
+        return os.path.normcase(path).replace('\\', '/')
+
+    exclude_norm = {key(path) for path in exclude_rel_paths}
+    static = {key(path) for path in static_data_files}
+    allowed = {key(path) for path in frozen_paths
+               if not key(path).startswith('data/') or key(path) in static}
+    ancestors = {key(parent.as_posix()) for path in allowed for parent in Path(path).parents}
+    src_res = src_work.resolve()
+
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        dir_path = Path(directory).resolve()
+        rel_dir = '' if dir_path == src_res else dir_path.relative_to(src_res).as_posix()
+        ignored: set[str] = set()
+        for n in names:
+            if key(n) in CACHE_DIRECTORIES:
+                ignored.add(n)
+                continue
+            if not rel_dir and n in skip_root_names:
+                ignored.add(n)
+                continue
+            rel_file = key(f'{rel_dir}/{n}' if rel_dir else n)
+            if rel_file in exclude_norm or rel_file not in allowed and rel_file not in ancestors:
+                ignored.add(n)
+        return ignored
+
+    shutil.copytree(src_work, dst_work, ignore=_ignore)
+
+
+def _parity_rule_files(work, request, fee_rel, live_files, static_files):
+    rules = set(request['files']) - live_files
+    rules.update(static_files)
+    rules.update({'replay_strategy.py', 'protocol.json', 'freeze_receipt.json', 'source.txt',
+                  'execution_profile.json', 'non_fatal_edge_policies.json', fee_rel})
+    rules.update(path.relative_to(work).as_posix() for path in work.rglob('*.py')
+                 if not CACHE_DIRECTORIES.intersection(path.relative_to(work).parts))
+    if rules & live_files:
+        raise ValueError('Stage 4.5 实时输入与冻结规则重叠')
+    return {rel: handoff.digest(delivery_file(work, rel)) for rel in sorted(rules)}
+
+
+def run_live_parity_reverification(job, work, config, state, request, protocol, cache_v1, cache_ledger_path):
+    """Stage 4.5: Re-run frozen strategy rules on freshly fetched live data (QUANT_DATA_LAKE_BYPASS=1)."""
+    parity_job = child(job, 'live_parity')
+    if parity_job.exists():
+        archive = child(job, f'live_parity.previous-{uuid4().hex}')
+        parity_job.rename(archive)
+        old_report = child(job, 'live_parity_report.json')
+        if old_report.exists():
+            old_report.rename(archive / old_report.name)
+    parity_job.mkdir()
+    parity_work = parity_job / 'workspace'
+    shutil.copyfile(child(job, 'source.txt', file=True), parity_job / 'source.txt')
+
+    cache_ev_spec = json_object(child(work, 'account_evidence.json', file=True))
+    cache_quotes_rel = delivery_file(work, cache_ev_spec['quotes']).relative_to(work).as_posix()
+    cache_fee_rel = delivery_file(work, cache_ev_spec['fee_schedule']).relative_to(work).as_posix()
+
+    input_manifest = json_object(child(work, 'replay_inputs.json', file=True))
+    base_seal = handoff.check_replay_seal(work, protocol)
+    declarations = {}
+    for label in ('live_data_files', 'static_data_files'):
+        names = input_manifest.get(label, [])
+        if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+            raise ValueError(f'{label} 须为相对文件路径数组')
+        declarations[label] = {delivery_file(work, name).relative_to(work).as_posix() for name in names}
+    live_files = declarations['live_data_files'] | {cache_quotes_rel}
+    static_files = declarations['static_data_files']
+    protected = set(request['files']) - set(base_seal['files'])
+    protected.update({'replay_inputs.json', 'replay_seal.json', cache_fee_rel})
+    sample_freeze = child(work, 'replay_sample_freeze.json')
+    if sample_freeze.is_file():
+        protected.update(json_object(sample_freeze)['references'])
+    if live_files & protected or not live_files <= set(base_seal['files']):
+        raise ValueError('Stage 4.5 实时输入必须来自主封存的数据文件')
+    if any(Path(rel).suffix.lower() not in {'.csv', '.parquet', '.json', '.jsonl', '.npy', '.npz'}
+           for rel in live_files):
+        raise ValueError('Stage 4.5 实时输入类型无效')
+    frozen_before = _parity_rule_files(work, request, cache_fee_rel, live_files, static_files)
+    if any(frozen_before.get(rel) != sha for rel, sha in request['files'].items() if rel not in live_files):
+        raise ValueError('Stage 4.5 原冻结规则与主回放请求指纹不一致')
+    _copy_frozen_workspace_for_parity(
+        work,
+        parity_work,
+        frozen_paths=set(frozen_before),
+        exclude_rel_paths=tuple(live_files),
+        static_data_files=tuple(static_files | {rel for rel in frozen_before if rel.endswith('.py')}),
+    )
+
+    if _parity_rule_files(parity_work, request, cache_fee_rel, live_files, static_files) != frozen_before:
+        raise ValueError('Stage 4.5 实时复核前策略代码或规则指纹不一致')
+
+    provenance_path = parity_work / 'live_data_provenance.json'
+    started = datetime.now(timezone.utc)
+    run_id = uuid4().hex
+    parity_env = {
+        'QUANT_DATA_LAKE_BYPASS': '1',
+        'QUANT_LIVE_PARITY_MODE': '1',
+        'QUANT_LIVE_PARITY_PROVENANCE_PATH': str(provenance_path),
+        'QUANT_LIVE_PARITY_RUN_ID': run_id,
+    }
+    # Pass bypass/credentials strictly via child process extra_env (NEVER mutate parent os.environ)
+    live_replay(parity_job, parity_work, config, extra_env=parity_env)
+
+    # Verify strategy code, protocol, fee schedule, and date rules stayed byte-for-byte frozen
+    validate_tree(parity_work)
+    if _parity_rule_files(parity_work, request, cache_fee_rel, live_files, static_files) != frozen_before:
+        raise ValueError('Stage 4.5 实时复核期间策略源码、协议或费用规则发生变动')
+
+    live_ev_spec = json_object(child(parity_work, 'account_evidence.json', file=True))
+    live_quotes_rel = delivery_file(parity_work, live_ev_spec['quotes']).relative_to(parity_work).as_posix()
+    live_fee_rel = delivery_file(parity_work, live_ev_spec['fee_schedule']).relative_to(parity_work).as_posix()
+    if (live_fee_rel, live_quotes_rel) != (cache_fee_rel, cache_quotes_rel):
+        raise ValueError('Stage 4.5 实时复核修改了行情或费率清单引用')
+
+    # Enforce true fresh live-data provenance and seal the freshly fetched live inputs separately
+    preflight = protocol['v1_preflight']
+    provenance = live_parity_gate.validate_live_data_provenance(
+        parity_work,
+        provenance_path,
+        required_consumed_rel=live_quotes_rel,
+        required_inputs=tuple(sorted(live_files)),
+        run_id=run_id,
+        stage45_start_utc=started,
+        planned_start=preflight['planned_start'],
+        planned_end=preflight['planned_end'],
+    )
+    if set(provenance['input_hashes']) != live_files or set(provenance['consumed_hashes']) != live_files:
+        raise ValueError('Stage 4.5 实时溯源包含未声明输入')
+    handoff.save_json(parity_work / 'replay_inputs.json', input_manifest, durable=True)
+    seal = handoff.replay_fingerprints(parity_work, protocol)
+    if 'sample_check_sha256' in base_seal:
+        seal['sample_check_sha256'] = base_seal['sample_check_sha256']
+    if seal['files'] != {**base_seal['files'], **provenance['input_hashes']}:
+        raise ValueError('Stage 4.5 重封存输入超出允许的变更')
+    handoff.save_json(parity_work / 'replay_seal.json', seal, durable=True)
+    live_request = managed_replay.request_for(parity_work, job.name)
+    live_sealed_files = live_request['files']
+    handoff.save_json(
+        parity_job / 'live_replay_inputs.json',
+        dict(
+            candidate=job.name,
+            base_request_sha256=handoff.digest(child(job, 'implementation.json', file=True)),
+            provenance=provenance,
+            files=live_sealed_files,
+        ),
+        durable=True,
+    )
+
+    live_outputs = verify_outputs(parity_work, live_sealed_files)
+    live_ledger_path, _ = managed_replay.validate_ledger(parity_work, live_request)
+    # Re-bind evidence fresh from the live run's submission_evidence_draft.json (never cached submission_evidence.json)
+    bind_err = managed_replay.bind_evidence(parity_work, live_outputs['ledger.csv'])
+    if bind_err:
+        raise ValueError(f'Stage 4.5 实时证据绑定失败：{bind_err}')
+    live_protocol = handoff.check_research_freeze(parity_work, job.name)
+
+    live_account_ok = False
+    live_v1_path = parity_job / 'v1_result.json'
+    live_v1: dict = dict(
+        screening_status='BLOCKED_ACCOUNT',
+        evidence_status='missing',
+        cagr=float(cache_v1['cagr']),
+        mdd=float(cache_v1['mdd']),
+    )
+    try:
+        live_manifest = runner.prepare_v1(
+            parity_job, parity_work, live_protocol, live_ledger_path, job.name, None,
+            allow_small_suspended_valuation=True,
+        )
+        live_quality = json_object(plain_file(parity_job / 'v1_quality.json'))
+        live_account_ok = (live_quality.get('account_status') == 'verified')
+        if live_account_ok:
+            live_submission = parity_job / 'official_submission.json'
+            handoff.save_json(live_submission, live_manifest, durable=True)
+            live_v1 = runner.evaluate_verified(parity_job, live_submission, live_v1_path)
+    except account_checks.AccountMismatch:
+        live_account_ok = False
+
+    preflight = protocol['v1_preflight']
+    date_col = preflight['date_column']
+    equity_col = preflight['equity_column']
+    cache_ledger_df = pd.read_csv(cache_ledger_path)
+    live_ledger_df = pd.read_csv(live_ledger_path)
+    cache_trades_count = int(len(pd.read_csv(child(work, 'trades.csv', file=True))))
+    live_trades_count = int(len(pd.read_csv(child(parity_work, 'trades.csv', file=True))))
+
+    report = live_parity_gate.evaluate_live_parity(
+        cache_v1,
+        live_v1,
+        cache_ledger_df,
+        live_ledger_df,
+        cache_trade_count=cache_trades_count,
+        live_trade_count=live_trades_count,
+        live_account_checks_ok=bool(live_account_ok),
+        date_col=date_col,
+        equity_col=equity_col,
+        expected_start_date=state['ledger']['start'],
+        expected_end_date=state['ledger']['end'],
+    )
+    report['bindings'] = dict(
+        request_sha256=handoff.digest(child(job, 'implementation.json', file=True)),
+        cache_ledger_sha256=state['ledger']['sha256'],
+        live_ledger_sha256=live_outputs['ledger.csv'],
+        cache_v1_sha256=state['v1']['sha256'],
+        live_v1_sha256=handoff.digest(live_v1_path) if live_v1_path.is_file() else None,
+        live_data_provenance=provenance,
+        bypass_env='QUANT_DATA_LAKE_BYPASS=1',
+    )
+    report_path = child(job, 'live_parity_report.json')
+    live_parity_gate.save_parity_report(report_path, report)
+    state['live_parity'] = dict(
+        status=report['status'],
+        passed=bool(report['passed']),
+        path=report_path.name,
+        sha256=handoff.digest(report_path),
+        request_sha256=report['bindings']['request_sha256'],
+        live_ledger_sha256=live_outputs['ledger.csv'],
+        live_v1_sha256=report['bindings']['live_v1_sha256'],
+    )
+    if not report['passed']:
+        state['error'] = '；'.join(report['violations'])
+        return 'DATA_PARITY_MISMATCH'
     return S4
 
 
@@ -761,6 +1042,7 @@ def build_audit(job, state, config=None, routing_overrides=None):
             != ('verified', 'PASS', 'clear') or handoff.digest(ledger) != state['ledger']['sha256']
             or handoff.digest(score) != state['v1']['sha256']):
         raise ValueError('盲审资料缺已核准账本')
+    live_parity_gate.validate_live_parity_receipt(job, state, require_r1=False)
     if handoff.digest(child(job, 'source.txt', file=True)) != handoff.digest(
             child(ledger.parent, 'source.txt', file=True)):
         raise ValueError('盲审原文与已封存的回放原文不一致')
@@ -771,10 +1053,11 @@ def build_audit(job, state, config=None, routing_overrides=None):
     runner.check_audit_coverage(job, ledger, audit)
     packet = child(audit, 'r1_blind_packet.txt')
     shutil.copyfile(child(audit, 'audit_packet.txt', file=True), packet)
-    for name in ('v1_result.json', 'v1_quality.json'):
+    for name in ('v1_result.json', 'v1_quality.json', 'live_parity_report.json'):
         shutil.copyfile(child(job, name, file=True), child(audit, name))
     state['r1'] = dict(path=packet.relative_to(job).as_posix(), sha256=handoff.digest(packet),
                        score_sha256=handoff.digest(score), model=route['model'], effort=route['effort'])
+    live_parity_gate.validate_live_parity_receipt(job, state)
     return 'NEED_WEB_R1'
 
 
@@ -891,6 +1174,12 @@ def tick(job, *, retry_blocked=False, routing_overrides=None):
         path = child(job, STATE, file=True)
         state = json_object(path)
         stage = state['state']
+        if retry_blocked and stage == 'DATA_PARITY_MISMATCH':
+            state.setdefault('recoveries', []).append(dict(
+                state=stage, error=state.pop('error', None), live_parity=state.pop('live_parity', None),
+            ))
+            stage = state['state'] = S3
+            handoff.save_json(path, state, durable=True)
         if retry_blocked and stage in ('BLOCKED_S2', 'BLOCKED_IMPLEMENTATION', 'QUOTA_PAUSED'):
             previous = state.pop('attempts', [])
             state.pop('quota_limited', None)
@@ -967,7 +1256,8 @@ def main(argv=None):
             )
             print(json.dumps(results, ensure_ascii=False, indent=2))
             failed = any(
-                item.get('state', '').startswith('BLOCKED_') or item.get('state') == 'ERROR'
+                item.get('state', '').startswith('BLOCKED_')
+                or item.get('state') in ('ERROR', 'DATA_PARITY_MISMATCH')
                 for item in results.values()
             )
             return int(failed)
@@ -987,7 +1277,7 @@ def main(argv=None):
             if (args.command == 'run-full' or getattr(args, 'auto_audit', False)) and state['state'] == 'NEED_WEB_R1':
                 state = run_post_v1_audit(job, routing_overrides=overrides)
         print(json.dumps(state, ensure_ascii=False, indent=2))
-        return int(state['state'].startswith('BLOCKED_'))
+        return int(state['state'].startswith('BLOCKED_') or state['state'] == 'DATA_PARITY_MISMATCH')
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(2, diagnostic(exc) + '\n')
 

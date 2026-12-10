@@ -233,6 +233,11 @@ def parse_opencode_jsonl(stdout: str, stderr: str, exit_code: int | None, sessio
     )
 
 
+def _wsl_lake_env() -> dict[str, str]:
+    root = os.environ.get('QUANT_DATA_LAKE_ROOT')
+    return {'QUANT_DATA_LAKE_ROOT': runtime_placement.win_to_wsl_path(root)} if root else {}
+
+
 def build_wsl_codex_command(
     work: Path,
     model: str,
@@ -249,7 +254,8 @@ def build_wsl_codex_command(
     # Ensure POSIX path string inside WSL command
     inner = [work_wsl if item == str(Path(work_wsl)) else item for item in inner]
     return runtime_placement.build_wsl_command(
-        inner, work_wsl=work_wsl, timeout_seconds=timeout_seconds, placement=placement,
+        inner, work_wsl=work_wsl, timeout_seconds=timeout_seconds,
+        extra_env=_wsl_lake_env(), placement=placement,
     )
 
 
@@ -277,7 +283,7 @@ def build_wsl_opencode_command(
         inner.extend(['-f', prompt_file_wsl])
     return runtime_placement.build_wsl_command(
         inner, work_wsl=work_wsl, timeout_seconds=timeout_seconds,
-        extra_env=opencode_max_permission_env(), placement=placement,
+        extra_env={**opencode_max_permission_env(), **_wsl_lake_env()}, placement=placement,
     )
 
 
@@ -304,7 +310,8 @@ def build_wsl_agy_command(
         inner.extend(['--resume', conversation_id])
     inner.append(f'-p={prompt}')
     return runtime_placement.build_wsl_command(
-        inner, work_wsl=work_wsl, timeout_seconds=timeout_seconds, placement=placement,
+        inner, work_wsl=work_wsl, timeout_seconds=timeout_seconds,
+        extra_env=_wsl_lake_env(), placement=placement,
     )
 
 

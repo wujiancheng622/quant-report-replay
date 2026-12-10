@@ -1,0 +1,142 @@
+"""Candidate-local reader for fixed lake snapshots and Stage 4.5 fresh inputs."""
+
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+from urllib.parse import urlsplit
+
+import pandas as pd
+
+import data_lake_updater as sources
+import shared_data_lake as lake
+
+
+TUSHARE_APIS = {
+    'daily_raw': 'daily', 'etf_daily_raw': 'fund_daily', 'cb_daily_raw': 'cb_daily',
+    'trade_cal': 'trade_cal', 'stock_basic': 'stock_basic', 'namechange': 'namechange',
+    'adj_factor': 'adj_factor', 'stk_limit': 'stk_limit', 'suspend_d': 'suspend_d',
+    'daily_basic': 'daily_basic', 'dividend': 'dividend', 'financial_pit': 'fina_indicator',
+    'industry_pit': 'index_member_all', 'index_daily': 'index_daily', 'index_weight': 'index_weight',
+}
+
+
+class LakeAdapter:
+    def __init__(self, work=None, *, lake_root=None):
+        self.work = Path(work or Path.cwd()).resolve()
+        self.live = os.environ.get('QUANT_DATA_LAKE_BYPASS') == '1'
+        self.fetches = []
+        self.files = {}
+        self.coverage = {}
+        if self.live:
+            self.run_id = os.environ['QUANT_LIVE_PARITY_RUN_ID']
+            self.receipt = self.work / 'live_data_provenance.json'
+            configured = os.environ.get('QUANT_LIVE_PARITY_PROVENANCE_PATH')
+            if not self.run_id or (configured and Path(configured).resolve() != self.receipt):
+                raise ValueError('实时溯源需要本轮 run_id 和候选目录内的标准回执路径')
+        else:
+            root = str(lake_root or os.environ.get('QUANT_DATA_LAKE_ROOT') or lake.DEFAULT_LAKE_ROOT)
+            drive = re.fullmatch(r'/mnt/([a-zA-Z])/(.*)', root)
+            windows = re.fullmatch(r'([a-zA-Z]):[\\/](.*)', root)
+            if os.name == 'nt' and drive:
+                root = f'{drive[1]}:/{drive[2]}'
+            elif os.name != 'nt' and windows:
+                root = '/mnt/' + windows[1].lower() + '/' + windows[2].replace('\\', '/')
+            root_path = Path(root).resolve()
+            if self.work.is_relative_to(root_path):
+                raise ValueError('候选工作目录必须位于共享数据湖之外')
+            self.snapshot = lake.open_snapshot(root_path)
+
+    def read_table(self, table, *, start_date=None, end_date=None, symbols=None,
+                   source='tushare', params=None, fields=''):
+        if not self.live:
+            return self.snapshot.read_table(table, start_date=start_date, end_date=end_date, symbols=symbols)
+        spec = lake.CORE_TABLES[table]
+        start = lake.normalize_iso_date(start_date) if start_date else None
+        end = lake.normalize_iso_date(end_date) if end_date else None
+        if start and end and start > end:
+            raise ValueError('实时数据请求日期倒置')
+        codes = list(symbols or ())
+        if source == 'qmt_8002':
+            if table not in ('daily_raw', 'etf_daily_raw', 'cb_daily_raw') or not (codes and start and end):
+                raise ValueError('QMT 8002 仅支持指定标的及区间的原始日线')
+            if urlsplit(sources.QMT_BASE_URL).port != 8002:
+                raise ValueError('实时 QMT 只允许 8002 只读行情端口')
+            frame = sources.qmt_fetch_raw_close(codes, start, end)
+            endpoint = '/api/v1/market_data'
+        elif source == 'tushare':
+            query = dict(params or {})
+            if start and end:
+                query.update(start_date=start.replace('-', ''), end_date=end.replace('-', ''))
+            batches = [{**query, 'ts_code': code} for code in codes] or [query]
+            api = TUSHARE_APIS[table]
+            if table == 'financial_pit':
+                api = query.pop('statement_type', 'fina_indicator')
+                if api not in ('fina_indicator', 'income', 'balancesheet', 'cashflow'):
+                    raise ValueError('未知财务报表接口')
+                batches = [{key: val for key, val in batch.items() if key != 'statement_type'}
+                           for batch in batches]
+            frame = pd.concat([sources.tushare_query(api, batch, fields=fields) for batch in batches],
+                              ignore_index=True)
+            endpoint = api
+        else:
+            raise ValueError('实时读取只允许 tushare 或 qmt_8002')
+
+        if codes and 'ts_code' in frame:
+            frame = frame[frame['ts_code'].isin(codes)]
+        date_col = spec.get('date_col')
+        if date_col in frame and not frame.empty:
+            frame[date_col] = frame[date_col].map(lake.normalize_iso_date)
+            if start:
+                frame = frame[frame[date_col] >= start]
+            if end:
+                frame = frame[frame[date_col] <= end]
+        self.fetches.append(dict(source=source, endpoint=endpoint, table=table, rows=len(frame),
+                                 start_date=start, end_date=end,
+                                 fetched_at=datetime.now(timezone.utc).isoformat(),
+                                 sha256=sha256(frame.to_csv(index=False).encode('utf-8')).hexdigest()))
+        return frame.reset_index(drop=True)
+
+    def write_input(self, relative, frame, *, date_column=None):
+        """Materialize a replay input and bind the exact bytes the replay will consume."""
+        rel = Path(relative)
+        path = (self.work / rel).resolve()
+        if rel.is_absolute() or '..' in rel.parts or not path.is_relative_to(self.work):
+            raise ValueError('回放输入必须位于候选目录内')
+        if not self.live and path.is_relative_to(self.snapshot.lake_root):
+            raise ValueError('共享数据湖禁止写入')
+        if self.live and (not self.fetches or not any(fetch['rows'] for fetch in self.fetches)):
+            raise ValueError('缺少本轮实时拉取结果')
+        if path.suffix not in ('.csv', '.parquet'):
+            raise ValueError('回放输入须为 CSV 或 Parquet')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=path.suffix)
+        os.close(fd)
+        try:
+            if path.suffix == '.parquet':
+                frame.to_parquet(tmp, index=False)
+            else:
+                frame.to_csv(tmp, index=False)
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        if self.live:
+            key = rel.as_posix()
+            self.files[key] = lake.sha256_file(path)
+            if date_column and not frame.empty:
+                dates = frame[date_column].map(lake.normalize_iso_date)
+                self.coverage[key] = dict(start_date=dates.min(), end_date=dates.max(), rows=len(frame))
+            if self.coverage:
+                lake._atomic_write_json(self.receipt, dict(
+                    run_id=self.run_id,
+                    sources=sorted({fetch['source'] for fetch in self.fetches}),
+                    fetched_at=self.fetches[-1]['fetched_at'],
+                    coverage_by_file=self.coverage,
+                    fetches=self.fetches,
+                    input_hashes=self.files,
+                    consumed_hashes=self.files,
+                ))
+        return path

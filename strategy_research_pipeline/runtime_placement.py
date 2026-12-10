@@ -12,6 +12,9 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
+from time import monotonic
+import uuid
 
 
 DEFAULT_PLACEMENT = Path(__file__).with_name('runtime_placement.json')
@@ -98,30 +101,57 @@ def build_wsl_command(
     extra_env: dict[str, str] | None = None,
     placement: dict | None = None,
 ) -> list[str]:
-    """Wrap a native Linux command for deterministic, isolated WSL2 execution."""
+    """Wrap a native Linux command for deterministic, isolated WSL2 execution with orphan cleanup."""
     cfg = placement if placement is not None else load_placement()
     wsl = cfg['wsl']
+    run_tag = f'qwl_{uuid.uuid4().hex}'
     env_pairs = {
         'HOME': wsl['home'],
         'USER': wsl['user'],
         'PATH': wsl['clean_path'],
         'LANG': 'C.UTF-8',
         'LC_ALL': 'C.UTF-8',
+        'QUANT_WSL_RUN_TAG': run_tag,
     }
     if extra_env:
+        if 'QUANT_WSL_RUN_TAG' in extra_env:
+            raise ValueError('QUANT_WSL_RUN_TAG 由启动器保留')
         for k, v in extra_env.items():
             if isinstance(k, str) and isinstance(v, str):
                 env_pairs[k] = v
     env_cmd = ['env', '-i', *(f'{k}={v}' for k, v in env_pairs.items())]
-    cmd_parts = list(inner_argv)
-    if timeout_seconds is not None and timeout_seconds > 0:
-        cmd_parts = ['timeout', '-k', '10s', f'{int(timeout_seconds)}s', *cmd_parts]
-    quoted_exec = ' '.join(shlex.quote(p) for p in (*env_cmd, *cmd_parts))
-    bash_script = f'cd {shlex.quote(work_wsl)} && exec {quoted_exec}'
     return [
-        'wsl.exe', '-d', wsl['distro'], '-u', wsl['user'],
-        '--', 'bash', '-lc', bash_script,
+        sys.executable, '-B', str(Path(__file__).resolve()), '--wsl-lease', run_tag,
+        wsl['distro'], wsl['user'], '--exec', '/usr/bin/python3', '-B',
+        win_to_wsl_path(Path(__file__).with_name('wsl_run_guard.py').resolve()),
+        'run' if wsl.get('systemd_scope', True) else 'run-session',
+        run_tag, str(max(0, int(timeout_seconds or 0))), work_wsl, *env_cmd, *inner_argv,
     ]
+
+
+def _run_with_windows_lease(tag, distro, user, *command):
+    wsl = ['wsl.exe', '-d', distro, '-u', user]
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    worker = subprocess.Popen([*wsl, *command], stdin=sys.stdin, creationflags=flags)
+    refresh = [*wsl, '--exec', '/usr/bin/touch', '-c', f'/tmp/qwl_hb_{tag}']
+    next_refresh = monotonic() + 5
+    try:
+        while True:
+            try:
+                return worker.wait(timeout=max(0, next_refresh - monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+            next_refresh += 5
+            try:
+                subprocess.run(refresh, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=2, creationflags=flags)
+            except (OSError, subprocess.TimeoutExpired):
+                # Linux independently expires the lease when renewals stop.
+                pass
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait()
 
 
 def preflight_wsl(
@@ -169,3 +199,7 @@ def preflight_wsl(
         binary=bin_path,
         python_venv=wsl['python_venv'] if check_venv else None,
     )
+
+
+if __name__ == '__main__' and len(sys.argv) > 1 and sys.argv[1] == '--wsl-lease':
+    sys.exit(_run_with_windows_lease(*sys.argv[2:]))

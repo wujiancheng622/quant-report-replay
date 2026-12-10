@@ -1,0 +1,529 @@
+"""Deterministic pure-Python post-market updater for Shared Data Lake (cn_daily_v1).
+
+Zero LLM calls, zero model quota consumption.
+Supports:
+- `--mode incremental`: daily post-market update (e.g. 17:30 via Windows Task Scheduler),
+  fetches trailing `lookback_days` OPEN trading days via trade_cal (default 5 open days),
+  stages all updates inside an isolated generational snapshot transaction, automatically
+  performs chunked full-history per-symbol refetch on historical drift, verifies strict
+  cross-source QMT 8002 (GET) vs Tushare reconciliation, and ONLY THEN atomically flips
+  the published snapshot pointer and manifest.json.
+- `--mode verify`: read-only SHA-256 integrity audit of the active data lake snapshot.
+"""
+
+from __future__ import annotations
+
+import argparse
+from calendar import monthrange
+from datetime import date, datetime, timedelta, timezone
+import json
+import math
+import os
+from pathlib import Path
+import time
+from typing import Callable
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import pandas as pd
+
+import shared_data_lake as lake
+
+
+TUSHARE_URL = 'https://api.tushare.pro'
+QMT_BASE_URL = os.environ.get('QMT_MARKET_URL', 'http://127.0.0.1:8002')
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+TUSHARE_TRUNCATION_THRESHOLD = 5000
+TUSHARE_PAGE_SIZE = 6000
+
+REQUIRED_DAILY_TABLES = ('daily_raw', 'adj_factor', 'stk_limit', 'daily_basic')
+SPARSE_EVENT_TABLES = ('suspend_d',)
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = 'GET',
+    payload: dict | None = None,
+    timeout: int = 60,
+    max_retries: int = 3,
+    retry_backoff_s: float = 0.5,
+) -> dict:
+    data = json.dumps(payload).encode('utf-8') if payload is not None else None
+    headers = {'Content-Type': 'application/json'} if payload is not None else {}
+    last_exc: Exception | None = None
+    for attempt in range(max(1, int(max_retries))):
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode('utf-8'))
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
+                time.sleep(retry_backoff_s * (2 ** attempt))
+                continue
+            raise
+        except (TimeoutError, urllib.error.URLError, OSError) as exc:
+            last_exc = exc
+            if attempt + 1 < max_retries:
+                time.sleep(retry_backoff_s * (2 ** attempt))
+                continue
+            raise
+    raise last_exc if last_exc is not None else RuntimeError(f'HTTP 请求失败：{url}')
+
+
+def _post_json(url: str, payload: dict, *, timeout: int = 60, max_retries: int = 3) -> dict:
+    return _http_json(url, method='POST', payload=payload, timeout=timeout, max_retries=max_retries)
+
+
+def _get_json(url: str, *, timeout: int = 30, max_retries: int = 3) -> dict:
+    return _http_json(url, method='GET', timeout=timeout, max_retries=max_retries)
+
+
+def _tushare_token() -> str:
+    tok = os.environ.get('TUSHARE_OFFICIAL_TOKEN') or os.environ.get('TUSHARE_TOKEN') or ''
+    if not tok:
+        raise RuntimeError('缺少环境变量 TUSHARE_OFFICIAL_TOKEN / TUSHARE_TOKEN')
+    return tok
+
+
+def tushare_query(
+    api_name: str,
+    params: dict,
+    *,
+    fields: str = '',
+    timeout: int = 60,
+    sleep_s: float = 0.15,
+    max_retries: int = 3,
+) -> pd.DataFrame:
+    """Rate-limited deterministic Tushare Pro POST query with bounded transient retries."""
+    token = _tushare_token()
+    if api_name == 'stock_basic' and not fields:
+        fields = 'ts_code,symbol,name,area,industry,market,exchange,list_status,list_date,delist_date'
+    offset = 0
+    pages = []
+    seen = set()
+    while True:
+        page_params = {**params, 'limit': TUSHARE_PAGE_SIZE, 'offset': offset}
+        payload = {'api_name': api_name, 'token': token, 'params': page_params, 'fields': fields}
+        body = _post_json(TUSHARE_URL, payload, timeout=timeout, max_retries=max_retries)
+        if body.get('code') != 0:
+            raise RuntimeError(f'Tushare {api_name} 报错(code={body.get("code")}): {body.get("msg")}')
+        data = body.get('data') or {}
+        cols, items = data.get('fields') or [], data.get('items') or []
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+        if len(items) > TUSHARE_PAGE_SIZE:
+            raise RuntimeError(f'Tushare {api_name} 分页超出 limit')
+        if items:
+            page_keys = {tuple(row) for row in items}
+            if offset and (seen & page_keys or cols != list(pages[0].columns)):
+                raise RuntimeError(f'Tushare {api_name} 分页重叠或字段变化，疑似截断：offset={offset}')
+            seen.update(page_keys)
+            pages.append(pd.DataFrame(items, columns=cols))
+        if len(items) < TUSHARE_PAGE_SIZE:
+            return pd.concat(pages, ignore_index=True) if pages else pd.DataFrame(columns=cols)
+        offset += len(items)
+
+
+def _parse_qmt_bar_date(raw_time) -> str:
+    """Parse QMT bar timestamp (ms epoch, s epoch, YYYYMMDD, or YYYY-MM-DD) in Asia/Shanghai."""
+    if raw_time is None:
+        raise ValueError('QMT 行情记录缺少时间字段')
+    if isinstance(raw_time, (int, float)) and not isinstance(raw_time, bool):
+        num = int(raw_time)
+        if num >= 10_000_000_000:  # millisecond epoch (e.g. 1735574400000)
+            return datetime.fromtimestamp(num / 1000.0, tz=SHANGHAI_TZ).strftime('%Y-%m-%d')
+        if num >= 1_000_000_000:  # second epoch
+            return datetime.fromtimestamp(num, tz=SHANGHAI_TZ).strftime('%Y-%m-%d')
+        return lake.normalize_iso_date(str(num))
+    s = str(raw_time).strip()
+    if s.isdigit():
+        num = int(s)
+        if len(s) >= 12:
+            return datetime.fromtimestamp(num / 1000.0, tz=SHANGHAI_TZ).strftime('%Y-%m-%d')
+        if len(s) == 10:
+            return datetime.fromtimestamp(num, tz=SHANGHAI_TZ).strftime('%Y-%m-%d')
+        return lake.normalize_iso_date(s)
+    return lake.normalize_iso_date(s[:10])
+
+
+def qmt_fetch_raw_close(
+    symbols: list[str],
+    start_iso: str,
+    end_iso: str,
+    *,
+    timeout: int = 30,
+    max_retries: int = 3,
+) -> pd.DataFrame:
+    """Fetch unadjusted raw daily closes from read-only QMT 8002 gateway via GET /api/v1/market_data."""
+    if urllib.parse.urlsplit(QMT_BASE_URL).port != 8002:
+        raise ValueError('QMT 行情只允许 8002 端口')
+    rows = []
+    s_compact = lake.normalize_iso_date(start_iso).replace('-', '')
+    e_compact = lake.normalize_iso_date(end_iso).replace('-', '')
+    for sym in symbols:
+        qs = urllib.parse.urlencode({
+            'stock_code': sym,
+            'period': '1d',
+            'start_time': s_compact,
+            'end_time': e_compact,
+            'dividend_type': 'none',
+            'fill_data': 'false',
+            'download': 'false',
+        })
+        url = f'{QMT_BASE_URL.rstrip("/")}/api/v1/market_data?{qs}'
+        body = _get_json(url, timeout=timeout, max_retries=max_retries)
+        if not isinstance(body, dict):
+            raise RuntimeError(f'QMT 8002 返回非 JSON 对象：{type(body).__name__}')
+        bars = body.get('bars')
+        if bars is None:
+            bars = body.get('data')
+        if isinstance(bars, list):
+            sym_bars = bars
+        elif isinstance(bars, dict) and isinstance(bars.get(sym), list):
+            sym_bars = bars[sym]
+        else:
+            raise RuntimeError(f'QMT 8002 响应形状异常（期望 bars 为列表）：sym={sym}, keys={list(body.keys())}')
+        for b in sym_bars:
+            if not isinstance(b, dict):
+                continue
+            raw_t = b.get('time') if b.get('time') is not None else (b.get('date') or b.get('trade_date'))
+            close_val = b.get('close')
+            if raw_t is None or close_val is None:
+                continue
+            c = float(close_val)
+            if not math.isfinite(c) or c <= 0:
+                continue
+            td = _parse_qmt_bar_date(raw_t)
+            rows.append({'ts_code': sym, 'trade_date': td, 'close': c})
+    return pd.DataFrame(rows, columns=['ts_code', 'trade_date', 'close'])
+
+
+def _chunked_date_ranges(start_iso: str, end_iso: str, *, chunk_years: int = 5) -> list[tuple[str, str]]:
+    s = date.fromisoformat(lake.normalize_iso_date(start_iso))
+    e = date.fromisoformat(lake.normalize_iso_date(end_iso))
+    if s > e:
+        return []
+    ranges: list[tuple[str, str]] = []
+    cur = s
+    while cur <= e:
+        end_year = min(cur.year + chunk_years - 1, e.year)
+        chunk_end = min(date(end_year, 12, 31), e)
+        ranges.append((cur.strftime('%Y%m%d'), chunk_end.strftime('%Y%m%d')))
+        cur = chunk_end + timedelta(days=1)
+    return ranges
+
+
+def _fetch_symbol_range_recursive(
+    fetch_fn: Callable[[str, dict], pd.DataFrame],
+    api_name: str,
+    sym: str,
+    start_ymd: str,
+    end_ymd: str,
+) -> list[pd.DataFrame]:
+    df = fetch_fn(api_name, {'ts_code': sym, 'start_date': start_ymd, 'end_date': end_ymd})
+    if df is None or df.empty:
+        return []
+    if len(df) >= TUSHARE_TRUNCATION_THRESHOLD:
+        s = date(int(start_ymd[:4]), int(start_ymd[4:6]), int(start_ymd[6:8]))
+        e = date(int(end_ymd[:4]), int(end_ymd[4:6]), int(end_ymd[6:8]))
+        if (e - s).days <= 1:
+            raise RuntimeError(f'源接口在单日区间仍触及截断阈值({len(df)}行)：{api_name} {sym} {start_ymd}')
+        mid = s + timedelta(days=(e - s).days // 2)
+        left = _fetch_symbol_range_recursive(fetch_fn, api_name, sym, start_ymd, mid.strftime('%Y%m%d'))
+        right = _fetch_symbol_range_recursive(fetch_fn, api_name, sym, (mid + timedelta(days=1)).strftime('%Y%m%d'), end_ymd)
+        return left + right
+    return [df]
+
+
+def _fetch_stock_universe(fetch_fn):
+    frames = []
+    for status in ('L', 'D', 'P'):
+        frame = fetch_fn('stock_basic', {'list_status': status})
+        if frame is not None and not frame.empty:
+            frames.append(frame.assign(list_status=status))
+        elif status == 'L':
+            raise RuntimeError('stock_basic 缺少在市名录，阻断发布')
+    return lake._normalize_df('stock_basic', pd.concat(frames, ignore_index=True))
+
+
+def _daily_keys(frame):
+    return set(zip(frame['ts_code'], frame['trade_date']))
+
+
+def _full_day_suspensions(events, daily_keys):
+    if events.empty:
+        return set()
+    keys = _daily_keys(events[events['suspend_type'] == 'S'])
+    full = {'', 'none', 'nan', 'full', '全天'}
+    partial = ~events['suspend_timing'].str.lower().isin(full)
+    disqualified = _daily_keys(events[(events['suspend_type'] != 'S') | partial])
+    return keys - disqualified - daily_keys
+
+
+def _validate_daily_coverage(fetched, dates, universe, existing_trades):
+    active = set()
+    delist = universe.get('delist_date', pd.Series('', index=universe.index))
+    for day in dates:
+        mask = (universe['list_date'] <= day) & ((delist == '') | (delist > day))
+        codes = universe.loc[mask, 'ts_code']
+        if codes.empty:
+            raise RuntimeError(f'stock_basic 无法证明 {day} PIT 在市范围')
+        active.update((code, day) for code in codes)
+    daily = _daily_keys(fetched['daily_raw']) | existing_trades
+    full_day = _full_day_suspensions(fetched.get('suspend_d', pd.DataFrame()), daily) & active
+    expected = active - full_day
+    for table in REQUIRED_DAILY_TABLES:
+        keys = _daily_keys(fetched[table])
+        missing = sorted(expected - keys)
+        extra = sorted(keys - active)
+        if missing or extra:
+            raise RuntimeError(f'{table} 全市场键覆盖不符，阻断发布：缺 {len(missing)} {missing[:5]}，'
+                               f'越界 {len(extra)} {extra[:5]}')
+
+
+def run_incremental_update(
+    lake_root: Path,
+    *,
+    trade_dates: list[str],
+    fetch_fn: Callable[[str, dict], pd.DataFrame] = tushare_query,
+    qmt_reconcile_fn: Callable[[list[str], str, str], pd.DataFrame] | None = qmt_fetch_raw_close,
+    reconcile_symbols: list[str] | None = None,
+    lookback_dates: int = 5,
+    history_start_date: str = '2005-01-01',
+    stock_universe: pd.DataFrame | None = None,
+    bootstrap_tables: dict[str, pd.DataFrame] | None = None,
+) -> dict:
+    """Run transactional incremental update for core daily tables inside an isolated snapshot."""
+    del lookback_dates  # All overlapping incoming keys are checked automatically
+    if not trade_dates:
+        raise ValueError('trade_dates 不能为空')
+    norm_dates = sorted({lake.normalize_iso_date(d) for d in trade_dates})
+    summary: dict[str, dict] = {}
+
+    def _refetch_full_symbol_history(table: str, symbols: list[str]) -> pd.DataFrame:
+        api_map = {'daily_raw': 'daily', 'adj_factor': 'adj_factor'}
+        api_name = api_map.get(table)
+        if not api_name:
+            raise RuntimeError(f'表 {table} 不支持按单股全历史重拉')
+        chunks = _chunked_date_ranges(history_start_date, norm_dates[-1], chunk_years=5)
+        frames: list[pd.DataFrame] = []
+        for sym in symbols:
+            sym_frames: list[pd.DataFrame] = []
+            for c_start, c_end in chunks:
+                sym_frames.extend(_fetch_symbol_range_recursive(fetch_fn, api_name, sym, c_start, c_end))
+            if not sym_frames:
+                raise RuntimeError(f'全历史重拉 {table} 标的 {sym} 返回空数据，中止事务')
+            frames.extend(sym_frames)
+        return pd.concat(frames, ignore_index=True)
+
+    table_apis = [
+        ('daily_raw', 'daily', True),
+        ('adj_factor', 'adj_factor', True),
+        ('stk_limit', 'stk_limit', True),
+        ('suspend_d', 'suspend_d', False),
+        ('daily_basic', 'daily_basic', True),
+    ]
+
+    fetched_by_table: dict[str, pd.DataFrame] = {}
+    for table, api_name, is_required in table_apis:
+        frames = []
+        missing_dates = []
+        for d_iso in norm_dates:
+            df = fetch_fn(api_name, {'trade_date': d_iso.replace('-', '')})
+            if df is not None and not df.empty:
+                clean = lake._normalize_df(table, df)
+                if len(clean) != len(df) or set(clean['trade_date']) != {d_iso}:
+                    raise RuntimeError(f'{table} 返回重复键或未请求交易日，阻断发布：{d_iso}')
+                frames.append(clean)
+            elif is_required:
+                missing_dates.append(d_iso)
+        if is_required and missing_dates:
+            raise RuntimeError(
+                f'必需表 {table}({api_name}) 在以下开市日返回空数据，阻断发布：{", ".join(missing_dates)}'
+            )
+        if frames:
+            fetched_by_table[table] = pd.concat(frames, ignore_index=True)
+    universe = _fetch_stock_universe(fetch_fn) if stock_universe is None else stock_universe
+
+    # Stage ALL writes + QMT reconciliation inside one isolated generational snapshot transaction
+    with lake.staged_transaction(lake_root) as tx:
+        existing = tx.read_staged_table('daily_raw', start_date=norm_dates[0], end_date=norm_dates[-1])
+        _validate_daily_coverage(fetched_by_table, norm_dates, universe, _daily_keys(existing))
+        summary['stock_basic'] = tx.upsert('stock_basic', universe)
+        for table, frame in (bootstrap_tables or {}).items():
+            if not frame.empty:
+                summary[table] = tx.upsert(table, frame)
+        summary['suspend_d'] = tx.replace_suspension_dates(norm_dates, fetched_by_table.get('suspend_d', pd.DataFrame()))
+        for table, _, _ in table_apis:
+            if table == 'suspend_d':
+                continue
+            res = tx.upsert(
+                table,
+                fetched_by_table[table],
+                full_refetch_fn=_refetch_full_symbol_history if table in ('daily_raw', 'adj_factor') else None,
+            )
+            summary[table] = res
+
+        reconcile_report = None
+        if qmt_reconcile_fn is not None:
+            syms = list(reconcile_symbols or ['000001.SZ', '600519.SH', '601318.SH'])
+            staged_daily = tx.read_staged_table(
+                'daily_raw',
+                start_date=norm_dates[0],
+                end_date=norm_dates[-1],
+                symbols=syms,
+            )
+            staged_daily_keys = _daily_keys(staged_daily)
+
+            expected_keys = sorted(key for key in _daily_keys(fetched_by_table['daily_raw']) if key[0] in syms)
+            if not expected_keys:
+                raise RuntimeError(f'跨源对账抽样标的在目标日期全部停牌或为空，无法验证数据一致性：{syms}')
+
+            missing_in_staged = sorted(set(expected_keys) - staged_daily_keys)
+            if missing_in_staged:
+                raise RuntimeError(
+                    f'暂存快照 daily_raw 缺失非全天停牌对账样本，阻断发布：{missing_in_staged[:10]}'
+                )
+
+            qmt_sub = qmt_reconcile_fn(syms, norm_dates[0], norm_dates[-1])
+            reconcile_report = lake.reconcile_cross_source(
+                qmt_sub,
+                staged_daily,
+                expected_keys=expected_keys,
+                min_overlap_rows=len(expected_keys),
+                min_coverage_ratio=1.0,
+            )
+            if not reconcile_report['ok']:
+                raise RuntimeError(f'QMT vs Tushare 跨源对账失败，已回滚暂存快照：{reconcile_report}')
+
+        manifest = tx.commit()
+
+    return dict(
+        ok=True,
+        trade_dates=norm_dates,
+        tables=summary,
+        reconcile=reconcile_report,
+        snapshot_id=manifest['snapshot_id'],
+        manifest_sha256=manifest['manifest_sha256'],
+    )
+
+
+def select_recent_open_trade_dates(
+    end_d: date,
+    *,
+    lookback_open_days: int = 5,
+    calendar_window_days: int = 35,
+    fetch_fn: Callable[[str, dict], pd.DataFrame] = tushare_query,
+) -> list[str]:
+    """Select the trailing N open trading days via trade_cal (safe across National Day / Spring Festival)."""
+    start_d = end_d - timedelta(days=max(calendar_window_days, lookback_open_days * 4))
+    cal = fetch_fn('trade_cal', {
+        'exchange': 'SSE',
+        'start_date': start_d.strftime('%Y%m%d'),
+        'end_date': end_d.strftime('%Y%m%d'),
+        'is_open': '1',
+    })
+    if cal is None or cal.empty or 'cal_date' not in cal.columns:
+        raise RuntimeError(
+            f'trade_cal 在 {start_d.isoformat()}..{end_d.isoformat()} 返回空交易日历，拒绝静默跳过'
+        )
+    open_dates = sorted({lake.normalize_iso_date(x) for x in cal['cal_date'].tolist()})
+    if not open_dates:
+        raise RuntimeError('trade_cal 解析后无有效开市日')
+    return open_dates[-max(1, int(lookback_open_days)):]
+
+
+def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tushare_query,
+                  qmt_reconcile_fn=qmt_fetch_raw_close):
+    universe = _fetch_stock_universe(fetch_fn)
+    results = []
+    for start, end in _chunked_date_ranges(start_date, end_date, chunk_years=1):
+        interval = {'start_date': start, 'end_date': end}
+        calendars = [fetch_fn('trade_cal', {**interval, 'exchange': exchange})
+                     for exchange in ('SSE', 'SZSE')]
+        if any(calendar.empty for calendar in calendars):
+            raise RuntimeError(f'bootstrap 缺少年度交易日历：{start}..{end}')
+        calendar = lake._normalize_df('trade_cal', pd.concat(calendars, ignore_index=True))
+        days = sorted(calendar.loc[calendar['is_open'] == 1, 'cal_date'].unique())
+        if not days:
+            continue
+        annual = {'trade_cal': [calendar]}
+
+        def collect(table, api, params, **columns):
+            frame = fetch_fn(api, params)
+            if frame is not None and not frame.empty:
+                annual.setdefault(table, []).append(frame.assign(**columns))
+
+        first_year = not results
+        if first_year:
+            for status in ('Y', 'N'):
+                collect('industry_pit', 'index_member_all', {'is_new': status}, src='SW2021')
+        for code in index_codes:
+            collect('index_daily', 'index_daily', {**interval, 'ts_code': code})
+            for month in range(int(start[4:6]), int(end[4:6]) + 1):
+                prefix = f'{start[:4]}{month:02d}'
+                last_day = monthrange(int(start[:4]), month)[1]
+                collect('index_weight', 'index_weight', {'index_code': code,
+                        'start_date': max(start, prefix + '01'), 'end_date': min(end, prefix + str(last_day))})
+        for day in days:
+            params = {'trade_date': day.replace('-', '')}
+            collect('etf_daily_raw', 'fund_daily', params)
+            collect('cb_daily_raw', 'cb_daily', params)
+        active = universe[universe['list_date'] <= days[-1]]
+        if 'delist_date' in active:
+            active = active[(active['delist_date'] == '') | (active['delist_date'] >= days[0])]
+        for code in active['ts_code']:
+            params = {**interval, 'ts_code': code}
+            collect('namechange', 'namechange', params)
+            collect('dividend', 'dividend', params)
+            for api in ('income', 'balancesheet', 'cashflow'):
+                collect('financial_pit', api, params, statement_type=api)
+        tables = {table: pd.concat(frames, ignore_index=True) for table, frames in annual.items()}
+        results.append(run_incremental_update(
+            lake_root, trade_dates=days, fetch_fn=fetch_fn, qmt_reconcile_fn=qmt_reconcile_fn,
+            history_start_date=start_date, stock_universe=universe, bootstrap_tables=tables,
+        ))
+    if not results:
+        raise RuntimeError('bootstrap 区间内没有可装载的交易日')
+    return dict(ok=True, years=results, snapshot_id=results[-1]['snapshot_id'])
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Deterministic Shared Data Lake updater (0 LLM calls).')
+    parser.add_argument('--lake-root', type=Path, default=lake.DEFAULT_LAKE_ROOT)
+    parser.add_argument('--mode', choices=('verify', 'incremental', 'bootstrap'), required=True)
+    parser.add_argument('--start-date', default='2018-01-01')
+    parser.add_argument('--end-date', default=datetime.now(SHANGHAI_TZ).date().isoformat())
+    parser.add_argument('--index-codes', nargs='+', default=['000300.SH', '000905.SH', '000852.SH'])
+    parser.add_argument('--lookback-days', type=int, default=5, help='Number of trailing OPEN trading days to refresh.')
+    parser.add_argument('--no-qmt-reconcile', action='store_true')
+    args = parser.parse_args(argv)
+
+    if args.mode == 'verify':
+        res = lake.verify_manifest(args.lake_root)
+        printable = {k: v for k, v in res.items() if k != 'manifest'}
+        print(json.dumps(printable, ensure_ascii=False, indent=2))
+        return 0 if res['ok'] else 1
+
+    reconcile = None if args.no_qmt_reconcile else qmt_fetch_raw_close
+    if args.mode == 'bootstrap':
+        res = run_bootstrap(args.lake_root, start_date=args.start_date, end_date=args.end_date,
+                            index_codes=args.index_codes, qmt_reconcile_fn=reconcile)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    open_dates = select_recent_open_trade_dates(date.fromisoformat(args.end_date),
+                                                lookback_open_days=args.lookback_days)
+    res = run_incremental_update(
+        args.lake_root,
+        trade_dates=open_dates,
+        qmt_reconcile_fn=reconcile,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
