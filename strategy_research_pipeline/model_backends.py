@@ -193,6 +193,7 @@ def build_opencode_command(
 
 def parse_opencode_jsonl(stdout: str, stderr: str, exit_code: int | None, session: str | None = None) -> dict:
     errors, completed, chunks = [], False, []
+    finish_reason = None
     for line in stdout.splitlines():
         try:
             event = json.loads(line)
@@ -204,9 +205,16 @@ def parse_opencode_jsonl(stdout: str, stderr: str, exit_code: int | None, sessio
         part = event.get('part') if isinstance(event.get('part'), dict) else {}
         if kind == 'text' and isinstance(part.get('text'), str):
             chunks.append(part['text'])
-        elif kind == 'step_finish':
-            if part.get('reason') in ('stop', 'end_turn', 'completed', None):
+        elif kind in ('step_finish', 'step-finish'):
+            reason = part.get('reason') or event.get('reason')
+            finish_reason = reason
+            if reason in ('stop', 'end_turn', 'completed', None):
                 completed = True
+            elif reason == 'length':
+                tokens = part.get('tokens') or event.get('tokens') or {}
+                errors.append(
+                    f"模型输出触发 length 上限截断（reasoning={tokens.get('reasoning')}, output={tokens.get('output')}）"
+                )
         elif kind == 'error':
             msg = event.get('message') or (event.get('error') or {}).get('message') or str(event)
             errors.append(str(msg))
@@ -217,6 +225,7 @@ def parse_opencode_jsonl(stdout: str, stderr: str, exit_code: int | None, sessio
         session=session,
         exit_code=exit_code,
         completed=completed or (exit_code == 0 and bool(final)),
+        finish_reason=finish_reason,
         raw_message=raw_msg,
         final_text=final,
         quota_limited=bool(quota_reason),

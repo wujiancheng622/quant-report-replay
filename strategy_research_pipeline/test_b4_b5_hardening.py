@@ -38,6 +38,15 @@ def test_glm_1308_quota_detection():
     assert '1308' in parsed['quota_reason'] or '5-hour' in parsed['quota_reason']
 
 
+def test_opencode_length_truncation_surfaced():
+    stdout = '{"type":"step_finish","sessionID":"ses_1","part":{"reason":"length","tokens":{"reasoning":31999,"output":1}}}\n'
+    parsed = model_backends.parse_opencode_jsonl(stdout, '', 0)
+    assert parsed['completed'] is False
+    assert parsed['finish_reason'] == 'length'
+    assert 'length' in parsed['raw_message']
+    assert '31999' in parsed['raw_message']
+
+
 def test_glm54_temp_profile_routes_gemini_to_web_no_fallback(tmp_path):
     cfg = Path(__file__).with_name('model_routing_glm54_temp.json')
     routes = model_routing.load({'model_config': cfg})
