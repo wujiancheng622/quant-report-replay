@@ -222,7 +222,10 @@ def run_dual_audit_and_health(
     if v1_score.get('screening_status') != 'PASS':
         raise ValueError('V1 未 PASS，禁止进入双模型盲审与体检')
 
+    import runtime_placement
     audit_backend = audit_route.get('backend', model_backends.CODEX_BACKEND)
+    audit_host = (config or {}).get('execution_host') or runtime_placement.require_stage_host('stage_5_dual_audit')
+    prompt_packet_str = runtime_placement.win_to_wsl_path(packet_path) if audit_host == 'wsl' else str(packet_path)
 
     def _call_codex(prompt: str) -> dict:
         if codex_runner is not None:
@@ -270,8 +273,8 @@ def run_dual_audit_and_health(
 
     # 1. R1 Independent Parallel Blind Audit
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_c = pool.submit(_call_codex, _r1_prompt(packet_path, 'Codex'))
-        f_g = pool.submit(_call_gemini, _r1_prompt(packet_path, 'Gemini'))
+        f_c = pool.submit(_call_codex, _r1_prompt(prompt_packet_str, 'Codex'))
+        f_g = pool.submit(_call_gemini, _r1_prompt(prompt_packet_str, 'Gemini'))
         r1_codex = f_c.result()
         r1_gemini = f_g.result()
 
@@ -282,9 +285,9 @@ def run_dual_audit_and_health(
     disputes = detect_r1_disputes(r1_codex, r1_gemini)
     r2_codex, r2_gemini = None, None
     if disputes:
-        r2_gemini = _call_gemini(_r2_prompt(packet_path, 'Gemini', r1_codex, r1_gemini, disputes))
+        r2_gemini = _call_gemini(_r2_prompt(prompt_packet_str, 'Gemini', r1_codex, r1_gemini, disputes))
         handoff.save_json(audit_dir / 'r2_gemini.json', r2_gemini, durable=True)
-        r2_codex = _call_codex(_r2_prompt(packet_path, 'Codex', r1_codex, r1_gemini, disputes, peer_r2=r2_gemini))
+        r2_codex = _call_codex(_r2_prompt(prompt_packet_str, 'Codex', r1_codex, r1_gemini, disputes, peer_r2=r2_gemini))
         handoff.save_json(audit_dir / 'r2_codex.json', r2_codex, durable=True)
 
     adjudication = adjudicate_audit(r1_codex, r1_gemini, disputes, r2_codex, r2_gemini)
@@ -298,8 +301,8 @@ def run_dual_audit_and_health(
             'cagr', 'mdd', 'volatility', 'screening_status', 'bucket',
         )}
         with ThreadPoolExecutor(max_workers=2) as pool:
-            fh_c = pool.submit(_call_codex, _health_prompt(packet_path, 'Codex', v1_compact, adjudication))
-            fh_g = pool.submit(_call_gemini, _health_prompt(packet_path, 'Gemini', v1_compact, adjudication))
+            fh_c = pool.submit(_call_codex, _health_prompt(prompt_packet_str, 'Codex', v1_compact, adjudication))
+            fh_g = pool.submit(_call_gemini, _health_prompt(prompt_packet_str, 'Gemini', v1_compact, adjudication))
             health_codex = _validate_health_report(fh_c.result(), 'Codex')
             health_gemini = _validate_health_report(fh_g.result(), 'Gemini')
         handoff.save_json(audit_dir / 'health_codex.json', health_codex, durable=True)

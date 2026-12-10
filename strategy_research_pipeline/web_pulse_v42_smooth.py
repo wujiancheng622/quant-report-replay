@@ -569,11 +569,15 @@ def mount_kernel(work):
 
 
 def model_turn(job, work, config, effort, session=None):
+    import runtime_placement
     route = model_routes(config)['coding']
     model = config.get('resolved_coding_model') or route['model']
     backend = config.get('resolved_coding_backend') or route.get('backend', model_backends.CODEX_BACKEND)
-    folder = str(work/'.kernel') + os.sep
+    host = config.get('execution_host') or runtime_placement.require_stage_host('stage_3_coding')
+    folder = '.kernel/' if host == 'wsl' else (str(work/'.kernel') + os.sep)
     prompt = session_prompt(job, work).replace(str(KERNEL) + os.sep, folder)
+    if host == 'wsl':
+        prompt = prompt.replace(str(work), '.')
     if session:
         prompt = ('Continue in the same workspace and preserve the frozen protocol. '
                   'Complete any missing implementation and micro-sample evidence.\n\n' + prompt)
