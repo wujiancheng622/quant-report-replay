@@ -582,6 +582,7 @@ def mount_kernel(work):
         'lake_adapter.py',
         'shared_data_lake.py',
         'data_lake_updater.py',
+        'data_source_router.py',
     ):
         src = plain_file(KERNEL/name)
         path = child(kernel, name)

@@ -49,7 +49,7 @@
         "is_open",
         "pretrade_date"
       ],
-      "caveat": "QMT SH/SZ 未来样本为空。Tushare SSE 2026-12-09 至 31 返回 23 个自然日，用 is_open 筛选。"
+      "caveat": "QMT start_time/end_time 仅返回历史开市日。请求完整自然日日历、休市日、pretrade_date 或未来日期时直读 Tushare trade_cal。"
     },
     "a_share_universe_with_delisted": {
       "status": "supported",
@@ -228,12 +228,12 @@
     },
     "cn_index_daily_and_constituent_weights": {
       "status": "supported",
-      "primary": "qmt_8002:market_data(日线)+index/weight+history/index_weight",
+      "primary": "qmt_8002:market_data(日线) + tushare_5000:index_weight",
       "backup": [
         "tushare_5000:index_daily+index_weight",
         "ftshare_free:指数K线"
       ],
-      "aliases": [],
+      "aliases": ["index_daily", "index_weight"],
       "key_fields": [
         "time",
         "open",
@@ -243,7 +243,7 @@
         "trade_date",
         "weight"
       ],
-      "caveat": "月度权重按发布日期使用；index_dailybasic 只覆盖指定指数。"
+      "caveat": "QMT history/index_weight 样本 HTTP 200 且零行。历史月度权重直读 Tushare index_weight，按发布日期使用。QMT market_data 用于指数日线。"
     },
     "cn_etf_and_fund_daily_nav_adj": {
       "status": "supported",
@@ -271,7 +271,7 @@
       "backup": [
         "ftshare_free:可转债历史K线（用途见既有验收）"
       ],
-      "aliases": [],
+      "aliases": ["cb_daily", "cb_daily_raw"],
       "key_fields": [
         "open",
         "close",
@@ -281,7 +281,7 @@
         "conv_price",
         "call_type"
       ],
-      "caveat": "QMT 该日期窗五只转债均空；Tushare cb_daily 有数据，cb_price_chg 权限拒绝。"
+      "caveat": "QMT 该日期窗五只转债均空。Stage 4.5 直读 Tushare cb_daily，单页 2000 行、成交额单位万元。cb_price_chg 权限拒绝。"
     },
     "a_share_intraday_1m_5m_and_live_tick": {
       "status": "partial_coverage",
@@ -2477,7 +2477,7 @@
         "name": "history/index_weight",
         "path": "/api/v1/history/index_weight",
         "method": "GET",
-        "status": "ok_with_data",
+        "status": "ok_empty",
         "input_params": [
           {
             "name": "index_code",
@@ -2496,7 +2496,7 @@
           "mode": "no_page_parameter",
           "max_rows": null
         },
-        "pit_semantics": "指定历史日期的指数成分股权重快照。",
+        "pit_semantics": "历史权重样本 HTTP 200、零行。Stage 4.5 使用 Tushare index_weight。",
         "coverage": {
           "sample_request": {
             "index_code": "000300.SH",
@@ -32231,7 +32231,8 @@
     "qmt_8002": {
       "total_tested": 32,
       "status_counts": {
-        "ok_with_data": 32
+        "ok_with_data": 31,
+        "ok_empty": 1
       }
     },
     "tushare_5000": {

@@ -26,6 +26,21 @@ class NonFallbackClientError(ValueError):
         self.source = source
 
 
+def raise_if_nonfallback_http(exc: HTTPError, source: str) -> None:
+    if exc.code in NEVER_FALLBACK_HTTP_STATUSES:
+        raise NonFallbackClientError(
+            f"{source} rejected request with HTTP {exc.code}",
+            status_code=exc.code,
+            source=source,
+        ) from exc
+
+
+def normalize_fields(fields) -> tuple[str, ...]:
+    if isinstance(fields, str):
+        fields = fields.split(",")
+    return tuple(dict.fromkeys(str(field).strip() for field in (fields or ()) if str(field).strip()))
+
+
 def load_profile(profile: Mapping[str, Any] | Path | None = None) -> dict[str, Any]:
     if isinstance(profile, Mapping):
         return dict(profile)
@@ -62,7 +77,7 @@ def evaluate_qmt_quality_gate(
 ) -> tuple[bool, str | None]:
     """Return (eligible_for_qmt, skip_reason_if_ineligible)."""
     ctx = dict(query_context or {})
-    fields = {str(f).strip().lower() for f in (ctx.get("fields") or ()) if str(f).strip()}
+    fields = {f.lower() for f in normalize_fields(ctx.get("fields"))}
     start_date = str(ctx.get("start_date") or "").replace("-", "").strip()
     end_date = str(ctx.get("end_date") or "").replace("-", "").strip()
     today = str(ctx.get("today") or _beijing_today_yyyymmdd()).replace("-", "").strip()
@@ -71,7 +86,16 @@ def evaluate_qmt_quality_gate(
     if canonical_domain == "cn_trading_calendar":
         if end_date and len(end_date) == 8 and end_date > today:
             return False, "qmt_no_future_calendar"
+        if "pretrade_date" in fields:
+            return False, "qmt_no_pretrade_date"
+        if str(ctx.get("is_open")).lower() not in ("1", "1.0", "true"):
+            return False, "qmt_open_dates_only"
         return True, None
+
+    if canonical_domain == "cn_index_daily_and_constituent_weights":
+        if (ctx.get("table") == "index_weight" or ctx.get("index_code")
+                or fields & {"index_code", "con_code", "weight"}):
+            return False, "qmt_historical_index_weight_sample_empty"
 
     if canonical_domain == "a_share_universe_with_delisted":
         return False, "qmt_survivorship_bias_no_delisted_universe"
@@ -122,6 +146,9 @@ def build_routing_plan(
     """Compute a deterministic source-routing plan strictly ordered qmt_8002 -> tushare_5000 -> ftshare_free."""
     loaded = load_profile(profile)
     canonical, spec = resolve_domain_name(loaded, domain_or_alias)
+    context = dict(query_context or {})
+    if domain_or_alias == "index_weight":
+        context["table"] = "index_weight"
     status = str(spec.get("status") or "unknown")
     if canonical is None or status not in ("supported", "partial_coverage", "partial_quota_limited"):
         return {
@@ -143,7 +170,7 @@ def build_routing_plan(
             skipped.append({"source": source, "reason": "domain_not_covered_by_source"})
             continue
         if source == "qmt_8002":
-            ok, reason = evaluate_qmt_quality_gate(canonical, query_context)
+            ok, reason = evaluate_qmt_quality_gate(canonical, context)
             if not ok:
                 skipped.append({"source": "qmt_8002", "reason": reason or "qmt_quality_boundary"})
                 continue
@@ -210,12 +237,7 @@ def execute_with_fallback(
         except NonFallbackClientError:
             raise
         except HTTPError as exc:
-            if exc.code in NEVER_FALLBACK_HTTP_STATUSES:
-                raise NonFallbackClientError(
-                    f"{source} rejected request with HTTP {exc.code}",
-                    status_code=exc.code,
-                    source=source,
-                ) from exc
+            raise_if_nonfallback_http(exc, source)
             attempts.append({"source": source, "status": "error", "http_status": exc.code, "error": type(exc).__name__})
             continue
         except (OSError, TimeoutError, RuntimeError, ValueError, KeyError, TypeError) as exc:

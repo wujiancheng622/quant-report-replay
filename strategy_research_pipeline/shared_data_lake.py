@@ -43,6 +43,12 @@ LOCK_NAME = 'lake.lock'
 SNAPSHOTS_DIR = 'snapshots'
 STAGING_DIR = 'staging'
 
+OHLCV_COLUMNS = ('ts_code', 'trade_date', 'open', 'high', 'low', 'close',
+                 'pre_close', 'change', 'pct_chg', 'vol', 'amount')
+OHLCV_TABLES = ('daily_raw', 'etf_daily_raw', 'cb_daily_raw', 'index_daily')
+DIVIDEND_PLAN_COLUMNS = ('cash_div_tax', 'cash_div', 'stk_div', 'stk_bo_rate', 'stk_co_rate')
+DAILY_UPDATE_TABLES = ('stock_basic', 'daily_raw', 'adj_factor', 'stk_limit', 'suspend_d', 'daily_basic')
+
 # Strictly allowlisted high-frequency core tables (2005..latest, ~2-2.5 GB total in Zstd Parquet)
 CORE_TABLES: dict[str, dict] = {
     'trade_cal': {
@@ -50,6 +56,7 @@ CORE_TABLES: dict[str, dict] = {
         'pk': ('exchange', 'cal_date'),
         'date_col': 'cal_date',
         'date_cols': ('cal_date',),
+        'optional_date_cols': ('pretrade_date',),
         'required_cols': ('exchange', 'cal_date', 'is_open'),
     },
     'stock_basic': {
@@ -92,8 +99,7 @@ CORE_TABLES: dict[str, dict] = {
         'date_col': 'trade_date',
         'date_cols': ('trade_date',),
         'required_cols': ('ts_code', 'trade_date', 'up_limit', 'down_limit'),
-        'positive_price_cols': ('up_limit',),
-        'non_negative_cols': ('down_limit',),
+        'non_negative_cols': ('up_limit', 'down_limit'),
     },
     'suspend_d': {
         'partitioned': True,
@@ -117,7 +123,7 @@ CORE_TABLES: dict[str, dict] = {
     },
     'dividend': {
         'partitioned': False,
-        'pk': ('ts_code', 'end_date', 'ann_date', 'div_proc', 'imp_ann_date'),
+        'pk': ('ts_code', 'end_date', 'ann_date', 'div_proc', 'imp_ann_date', *DIVIDEND_PLAN_COLUMNS),
         'date_col': 'pit_date',
         'date_cols': ('end_date', 'ann_date'),
         'optional_date_cols': ('imp_ann_date', 'ex_date', 'pay_date', 'record_date', 'div_listdate'),
@@ -126,7 +132,8 @@ CORE_TABLES: dict[str, dict] = {
     },
     'financial_pit': {
         'partitioned': True,
-        'pk': ('ts_code', 'statement_type', 'end_date', 'f_ann_date', 'ann_date', 'report_type', 'update_flag'),
+        'pk': ('ts_code', 'statement_type', 'end_date', 'f_ann_date', 'ann_date',
+               'report_type', 'comp_type', 'update_flag'),
         'date_col': 'pit_date',
         'date_cols': ('end_date', 'ann_date'),
         'optional_date_cols': ('f_ann_date',),
@@ -155,6 +162,7 @@ CORE_TABLES: dict[str, dict] = {
         'pk': ('index_code', 'con_code', 'trade_date'),
         'date_col': 'trade_date',
         'date_cols': ('trade_date',),
+        'symbol_col': 'index_code',
         'required_cols': ('index_code', 'con_code', 'trade_date', 'weight'),
         'non_negative_cols': ('weight',),
     },
@@ -223,7 +231,7 @@ def normalize_iso_date(val) -> str:
 
 
 def normalize_optional_iso_date(val) -> str:
-    if val is None or (isinstance(val, float) and np.isnan(val)):
+    if pd.isna(val):
         return ''
     s = str(val).strip()
     if not s or s.lower() in ('none', 'nan', 'nat'):
@@ -284,10 +292,28 @@ def _normalize_df(table: str, df: pd.DataFrame) -> pd.DataFrame:
     if table == 'dividend':
         if 'imp_ann_date' not in out.columns:
             out['imp_ann_date'] = ''
+        for col in DIVIDEND_PLAN_COLUMNS:
+            if col not in out:
+                out[col] = np.nan
 
     if table == 'financial_pit':
         if 'f_ann_date' not in out.columns:
             out['f_ann_date'] = out['ann_date']
+        comp_type = out.get('comp_type', pd.Series('', index=out.index))
+        out['comp_type'] = comp_type.astype('string').fillna('').str.replace(r'^(\d+)\.0+$', r'\1', regex=True)
+
+    if table in ('namechange', 'stock_basic'):
+        for col in spec['optional_date_cols']:
+            if col not in out:
+                out[col] = ''
+
+    if table in ('cb_daily_raw', 'etf_daily_raw'):
+        close = _coerce_numeric_col(out, 'close')
+        zero_turnover = (_coerce_numeric_col(out, 'vol').eq(0)
+                         & _coerce_numeric_col(out, 'amount').eq(0) & close.gt(0))
+        for col in ('open', 'high', 'low'):
+            price = _coerce_numeric_col(out, col)
+            out[col] = price.mask(zero_turnover & price.eq(0), close)
 
     # Normalize required date columns (real calendar date validation)
     for dcol in spec.get('date_cols', ()):
@@ -301,33 +327,20 @@ def _normalize_df(table: str, df: pd.DataFrame) -> pd.DataFrame:
         if dcol in out.columns:
             out[dcol] = out[dcol].map(normalize_optional_iso_date)
 
-    # Compute strict PIT visibility timestamps
+    # Compute strict PIT visibility timestamps.
     if table == 'dividend':
-        # Implementation records (imp_ann_date present or div_proc == '实施') are only visible on max(ann_date, imp_ann_date)
-        pit_dates = []
-        for idx in range(len(out)):
-            ann_d = out['ann_date'].iloc[idx]
-            imp_d = out['imp_ann_date'].iloc[idx]
-            ex_d = out['ex_date'].iloc[idx] if 'ex_date' in out.columns else ''
-            proc = str(out['div_proc'].iloc[idx]).strip()
-            if imp_d:
-                pit_dates.append(max(ann_d, imp_d))
-            elif proc == '实施' and ex_d:
-                pit_dates.append(max(ann_d, ex_d))
-            else:
-                pit_dates.append(ann_d)
-        out['pit_date'] = pit_dates
+        implementation = out['imp_ann_date']
+        if 'ex_date' in out:
+            implementation = implementation.mask(
+                implementation.eq('') & out['div_proc'].astype(str).str.strip().eq('实施'),
+                out['ex_date'],
+            )
+        out['pit_date'] = out['ann_date'].where(out['ann_date'].ge(implementation), implementation)
 
     if table == 'financial_pit':
-        f_dates = []
-        pit_dates = []
-        for idx in range(len(out)):
-            ann_d = out['ann_date'].iloc[idx]
-            f_d = out['f_ann_date'].iloc[idx] or ann_d
-            f_dates.append(f_d)
-            pit_dates.append(max(ann_d, f_d))
-        out['f_ann_date'] = f_dates
-        out['pit_date'] = pit_dates
+        ann = out['ann_date']
+        out['f_ann_date'] = out['f_ann_date'].mask(out['f_ann_date'].eq(''), ann)
+        out['pit_date'] = ann.where(ann.ge(out['f_ann_date']), out['f_ann_date'])
 
     # Canonicalize & validate numeric columns (write coerced float64 back to DataFrame)
     for col in spec.get('positive_price_cols', ()):
@@ -351,10 +364,18 @@ def _normalize_df(table: str, df: pd.DataFrame) -> pd.DataFrame:
             raise ValueError(f'表 {table} 存在 high < low 异常行情')
 
     if table == 'stk_limit':
-        if (out['up_limit'] < out['down_limit']).any():
+        # Tushare publishes both zero and a large upper cap on no-limit days.
+        limited = out['up_limit'].gt(0) & out['up_limit'].lt(99999) & out['down_limit'].gt(0)
+        if (limited & out['up_limit'].lt(out['down_limit'])).any():
             raise ValueError('表 stk_limit 存在 up_limit < down_limit 异常记录')
-        # Explicitly encode no-limit days (e.g. .BJ or IPO day with down_limit=0.0 / up_limit>=99999)
-        out['has_price_limit'] = ((out['down_limit'] > 0.0) & (out['up_limit'] < 99999.0)).astype(bool)
+        out['has_price_limit'] = limited.astype(bool)
+
+    if table in OHLCV_TABLES:
+        for col in ('pre_close', 'change', 'pct_chg'):
+            if col not in out:
+                out[col] = np.nan
+            out[col] = _coerce_numeric_col(out, col, allow_null=True)
+        out = out.reindex(columns=[*OHLCV_COLUMNS, *out.columns.difference(OHLCV_COLUMNS, sort=False)])
 
     if table == 'trade_cal':
         def _canon_is_open(val) -> int:
@@ -379,14 +400,33 @@ def _normalize_df(table: str, df: pd.DataFrame) -> pd.DataFrame:
     for pk_col in spec['pk']:
         if pk_col not in out.columns:
             raise ValueError(f'表 {table} 缺少主键列 {pk_col}')
+        if table == 'dividend' and pk_col in DIVIDEND_PLAN_COLUMNS:
+            continue
         if out[pk_col].isna().any():
             raise ValueError(f'表 {table} 主键列 {pk_col} 存在空值')
         if pk_col not in spec.get('positive_price_cols', ()) and pk_col not in spec.get('non_negative_cols', ()):
             out[pk_col] = out[pk_col].astype(str).str.strip()
 
-    out = out.drop_duplicates(subset=list(spec['pk']), keep='last')
+    if table == 'dividend':
+        out = _deduplicate_dividend(out)
+    else:
+        out = out.drop_duplicates(subset=list(spec['pk']), keep='last')
     out = out.sort_values(list(spec['pk'])).reset_index(drop=True)
     return out
+
+
+def _deduplicate_dividend(frame):
+    """Preserve distinct plans and rank duplicate metadata independently of source order."""
+    pk = list(CORE_TABLES['dividend']['pk'])
+    tied = frame.duplicated(pk, keep=False)
+    if not tied.any():
+        return frame
+    candidates = frame.loc[tied].copy()
+    values = candidates.reindex(sorted(candidates.columns), axis=1).fillna('').astype(str)
+    candidates['_populated'] = values.ne('').sum(axis=1)
+    candidates['_tie_break'] = values.apply(lambda row: json.dumps(row.tolist()), axis=1)
+    winners = candidates.sort_values(['_populated', '_tie_break']).drop_duplicates(pk, keep='last')
+    return pd.concat([frame.loc[~tied], winners[frame.columns]], ignore_index=True)
 
 
 def validate_table_and_columns(table: str, df: pd.DataFrame) -> dict:
@@ -711,7 +751,10 @@ def _upsert_into_tables_dir(
         for y in years:
             p = tables_root / table / f'year={y}.parquet'
             if p.exists():
-                existing_parts[y] = pd.read_parquet(p)
+                previous = pd.read_parquet(p)
+                if table == 'financial_pit':
+                    previous = _normalize_df(table, previous)
+                existing_parts[y] = previous
         existing_overlap = pd.concat(existing_parts.values(), ignore_index=True) if existing_parts else pd.DataFrame()
         drifts = detect_historical_drift(existing_overlap, clean, table=table, rel_tol=drift_rel_tol)
         if drifts:
@@ -788,6 +831,8 @@ def _upsert_into_tables_dir(
         p = tables_root / f'{table}.parquet'
         if p.exists():
             existing = pd.read_parquet(p)
+            if table == 'dividend':
+                existing = _normalize_df(table, existing)
             drifts = detect_historical_drift(existing, clean, table=table, rel_tol=drift_rel_tol)
             if drifts:
                 drifted_syms = sorted({d['ts_code'] for d in drifts if d.get('ts_code')})
@@ -824,6 +869,8 @@ def _upsert_into_tables_dir(
                 drifted_resolved = drifted_syms
             else:
                 merged = pd.concat([existing, clean], ignore_index=True)
+            if table == 'dividend':
+                merged = _deduplicate_dividend(merged)
             merged = merged.drop_duplicates(subset=pk, keep='last').sort_values(pk).reset_index(drop=True)
         else:
             merged = clean
@@ -864,7 +911,10 @@ def _build_manifest_for_snapshot(lake_root: Path, snapshot_dir: Path, snapshot_i
                 max_date=max_d,
                 sha256=sha256_file(fp),
             ))
-        tables_meta[table] = dict(total_rows=total_rows, files=entries)
+        tables_meta[table] = dict(
+            total_rows=total_rows, files=entries,
+            update_scope='daily' if table in DAILY_UPDATE_TABLES else 'bootstrap_extension',
+        )
 
     if not tables_meta:
         raise RuntimeError('禁止发布空数据湖快照（没有任何有效核心表）')
@@ -1181,10 +1231,12 @@ def _read_manifest_table(lake_root, manifest, table, start_date, end_date, symbo
     date_col = spec.get('date_col')
     s_iso = normalize_iso_date(start_date) if start_date else None
     e_iso = normalize_iso_date(end_date) if end_date else None
+    if s_iso and e_iso and s_iso > e_iso:
+        raise ValueError('数据请求日期倒置')
 
     table_meta = (manifest.get('tables') or {}).get(table)
     if not table_meta or not table_meta.get('files'):
-        return pd.DataFrame(columns=list(spec['required_cols']))
+        return empty_table(table)
 
     selected: list[Path] = []
     for item in table_meta['files']:
@@ -1198,27 +1250,68 @@ def _read_manifest_table(lake_root, manifest, table, start_date, end_date, symbo
                 continue
         selected.append(fp)
     if not selected:
-        return pd.DataFrame(columns=list(spec['required_cols']))
+        return empty_table(table)
 
     df = pd.concat([pd.read_parquet(fp) for fp in selected], ignore_index=True)
+    df = filter_table_window(table, df, s_iso, e_iso, symbols)
+    if df.empty:
+        empty = empty_table(table)
+        if table == 'suspend_d':
+            return empty
+        df = empty.reindex(columns=list(dict.fromkeys([*empty.columns, *df.columns])))
+    elif table in ('financial_pit', 'dividend', 'stk_limit', 'trade_cal', 'stock_basic', 'namechange', *OHLCV_TABLES):
+        df = _normalize_df(table, df)
+    return sort_table(table, df)
 
-    if table == 'industry_pit':
+def empty_table(table):
+    spec = CORE_TABLES[table]
+    columns = list(dict.fromkeys((*spec['required_cols'], *spec['pk'])))
+    if table in OHLCV_TABLES:
+        columns = list(OHLCV_COLUMNS)
+    extra = {
+        'trade_cal': {'pretrade_date': 'object', 'is_open': 'int8'},
+        'stk_limit': {'has_price_limit': 'bool'},
+        'financial_pit': {'pit_date': 'object'},
+        'dividend': {'pit_date': 'object'},
+    }
+    types = dict.fromkeys(columns, 'object')
+    types.update(extra.get(table, {}))
+    return pd.DataFrame({col: pd.Series(dtype=dtype) for col, dtype in types.items()})
+
+
+def sort_table(table, df):
+    pk = CORE_TABLES[table]['pk']
+    if table in OHLCV_TABLES:
+        lead = [col for col in OHLCV_COLUMNS if col in df]
+    else:
+        lead = list(dict.fromkeys((*CORE_TABLES[table]['required_cols'], *pk)))
+        lead = [col for col in lead if col in df]
+    columns = [*lead, *sorted(set(df.columns) - set(lead))]
+    return df.loc[:, columns].sort_values(list(pk)).reset_index(drop=True)
+
+
+def filter_table_window(table, df, s_iso, e_iso, symbols):
+    spec = CORE_TABLES[table]
+    date_col = spec.get('date_col')
+    if table in ('industry_pit', 'namechange'):
+        out_col = 'out_date' if table == 'industry_pit' else 'end_date'
         if e_iso:
-            df = df[df['in_date'] <= e_iso]
-        if s_iso:
-            df = df[(df['out_date'] == '') | df['out_date'].isna() | (df['out_date'] > s_iso)]
-        elif e_iso:
-            df = df[(df['out_date'] == '') | df['out_date'].isna() | (df['out_date'] > e_iso)]
+            df = df[df[date_col] <= e_iso]
+        lower = s_iso or e_iso
+        if lower and out_col in df:
+            stop = df[out_col].fillna('')
+            still_active = stop.gt(lower) if table == 'industry_pit' else stop.ge(lower)
+            df = df[stop.eq('') | still_active]
     else:
         if date_col and s_iso:
             df = df[df[date_col] >= s_iso]
         if date_col and e_iso:
             df = df[df[date_col] <= e_iso]
 
-    if symbols is not None and 'ts_code' in df.columns:
-        sym_set = set(symbols)
-        df = df[df['ts_code'].isin(sym_set)]
-    return df.reset_index(drop=True)
+    symbol_col = spec.get('symbol_col', 'ts_code')
+    if symbols is not None and symbol_col in df:
+        df = df[df[symbol_col].isin(symbols)]
+    return df
 
 
 def reconcile_cross_source(

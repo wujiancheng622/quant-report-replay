@@ -14,13 +14,16 @@ import subprocess
 import sys
 from time import monotonic, sleep
 import urllib.parse
+from urllib.error import HTTPError
 
 import numpy as np
 import pandas as pd
 import pytest
 
 import data_lake_updater as updater
+import data_source_router as router
 import dual_audit_runner
+from lake_adapter import LakeAdapter
 import live_parity_gate as parity
 import runtime_placement
 import shared_data_lake as lake
@@ -80,6 +83,369 @@ def _make_ledger(n=40, start='2024-01-02', drift=0.0, fmt='%Y-%m-%d') -> pd.Data
 
 def _universe(*codes):
     return pd.DataFrame({'ts_code': list(codes), 'list_date': '2000-01-01', 'list_status': 'L'})
+
+
+def _live_adapter(tmp_path, monkeypatch):
+    monkeypatch.setenv('QUANT_DATA_LAKE_BYPASS', '1')
+    monkeypatch.setenv('QUANT_LIVE_PARITY_RUN_ID', 'schema-test')
+    monkeypatch.delenv('QUANT_LIVE_PARITY_PROVENANCE_PATH', raising=False)
+    return LakeAdapter(tmp_path / 'work')
+
+
+def test_schema_historical_price_limits_and_zero_turnover():
+    limits = _sample_stk_limit(('2014-01-09',)).iloc[[0]]
+    for upper, lower in [(0, 0), (0, 5), (999999, 5), (10, 0)]:
+        row = lake._normalize_df('stk_limit', limits.assign(up_limit=upper, down_limit=lower))
+        assert row.has_price_limit.dtype == bool
+        assert row.has_price_limit.tolist() == [False]
+    assert lake._normalize_df('stk_limit', limits).has_price_limit.tolist() == [True]
+    for upper, lower in [(-1, 0), (999999, -1), (8, 9)]:
+        with pytest.raises(ValueError):
+            lake._normalize_df('stk_limit', limits.assign(up_limit=upper, down_limit=lower))
+
+    quote = _sample_daily(('2014-01-02',)).iloc[[0]].assign(
+        ts_code='110009.SH', open=0, high=0, low=0, close=95.22, pre_close=95.22, vol=0, amount=0,
+    )
+    for table in ('cb_daily_raw', 'etf_daily_raw'):
+        out = lake._normalize_df(table, quote)
+        assert out[['open', 'high', 'low', 'close']].iloc[0].tolist() == [95.22] * 4
+        for invalid in (quote.assign(vol=1), quote.assign(amount=1), quote.assign(low=-1)):
+            with pytest.raises(ValueError, match='非正值'):
+                lake._normalize_df(table, invalid)
+    with pytest.raises(ValueError, match='非正值'):
+        lake._normalize_df('daily_raw', quote)
+
+
+def test_schema_historical_coverage_checks_remap_and_each_provider_table(caplog):
+    day = '2014-01-02'
+    current = '001914.SZ'
+    prior = '000043.SZ'
+    suspended = '555555.SZ'
+    missing_master = '666666.SZ'
+    codes = [current, *(f'{code:06}.SZ' for code in range(1, 304) if code not in (22, 43))]
+    universe = _universe(*codes, suspended, missing_master)
+    frames = {
+        'daily_raw': _sample_daily((day,)),
+        'adj_factor': _sample_adj((day,)),
+        'stk_limit': _sample_stk_limit((day,)),
+        'daily_basic': _sample_daily_basic((day,)),
+    }
+    for table, frame in frames.items():
+        extras = [] if table == 'adj_factor' else [prior]
+        if table in ('adj_factor', 'stk_limit'):
+            extras.append(suspended)
+        table_codes = codes + extras
+        if table == 'stk_limit':
+            table_codes = [code for code in table_codes if code != current]
+        frame = frame.iloc[[0] * len(table_codes)].assign(ts_code=table_codes)
+        frames[table] = updater._align_historical_codes(table, frame, {day})
+    frames['suspend_d'] = pd.DataFrame([dict(
+        ts_code=suspended, trade_date=day, suspend_type='S', suspend_timing='',
+    )])
+    warnings = updater._validate_daily_coverage(frames, [day], universe, set(), historical_dates={day})
+    assert warnings[0]['missing'] == [missing_master]
+    assert missing_master in caplog.text
+    assert current in set(frames['stk_limit'].ts_code)
+    assert not any(prior in set(frame.ts_code) for frame in frames.values())
+    with pytest.raises(RuntimeError, match='全市场键覆盖不符'):
+        updater._validate_daily_coverage(frames, [day], universe, set())
+    for table in updater.REQUIRED_DAILY_TABLES:
+        truncated = {**frames, table: frames[table][frames[table].ts_code.ne(current)]}
+        with pytest.raises(RuntimeError, match='全市场键覆盖不符'):
+            updater._validate_daily_coverage(truncated, [day], universe, set(), historical_dates={day})
+    truncated = {table: frame[frame.ts_code.isin([current, suspended])] for table, frame in frames.items()}
+    with pytest.raises(RuntimeError, match='历史主档差异'):
+        updater._validate_daily_coverage(truncated, [day], universe, set(), historical_dates={day})
+    conflicting = _sample_stk_limit((day,)).assign(ts_code=[current, prior])
+    with pytest.raises(RuntimeError, match='历史代码映射字段冲突'):
+        updater._align_historical_codes('stk_limit', conflicting, {day})
+
+
+def test_schema_bootstrap_first_batch_loads_prior_name_baseline(tmp_path, monkeypatch):
+    calls, loaded = [], []
+    prior_name = pd.DataFrame([dict(
+        ts_code='000001.SZ', name='ST Sample', start_date='20130101', end_date='20140601',
+    )])
+
+    def fetch(api, params):
+        calls.append((api, params))
+        if api == 'stock_basic' and params['list_status'] == 'L':
+            return _universe('000001.SZ')
+        if api == 'trade_cal':
+            return pd.DataFrame([dict(exchange=params['exchange'], cal_date=params['start_date'], is_open=1)])
+        return prior_name if api == 'namechange' else pd.DataFrame()
+
+    def update(root, **kwargs):
+        loaded.append(kwargs)
+        return {'snapshot_id': f'snapshot-{len(loaded)}'}
+
+    monkeypatch.setattr(updater, 'run_incremental_update', update)
+    updater.run_bootstrap(tmp_path, start_date='20140102', end_date='20150102',
+                          index_codes=[], fetch_fn=fetch, qmt_reconcile_fn=None)
+    assert [params for api, params in calls if api == 'namechange'] == [{}]
+    assert loaded[0]['bootstrap_tables']['namechange'].equals(prior_name)
+    assert 'namechange' not in loaded[1]['bootstrap_tables']
+    assert loaded[0]['historical_dates'] == ('2014-01-02',)
+
+
+def test_schema_out_of_scope_inputs_do_not_relax_recent_coverage():
+    day = '2026-12-09'
+    active, delisted, prelisted, b_share = '000001.SZ', '000016.SZ', '920014.BJ', '200011.SZ'
+    universe = _universe(active, delisted, prelisted).assign(
+        list_date=['2000-01-01', '2000-01-01', '2026-12-10'],
+        delist_date=['', '2026-10-23', ''],
+    )
+    frames = {
+        'daily_raw': _sample_daily((day,)).assign(ts_code=[active, prelisted]),
+        'adj_factor': _sample_adj((day,)).assign(ts_code=[active, delisted]),
+        'stk_limit': _sample_stk_limit((day,)).assign(ts_code=[active, b_share]),
+        'daily_basic': _sample_daily_basic((day,)).iloc[[0]],
+    }
+    scoped, excluded = updater._scope_daily_tables(frames, universe)
+    assert excluded == {'daily_raw': 1, 'adj_factor': 1, 'stk_limit': 1}
+    assert updater._validate_daily_coverage(scoped, [day], universe, set()) == []
+    scoped['adj_factor'] = scoped['adj_factor'].iloc[:0]
+    with pytest.raises(RuntimeError, match='全市场键覆盖不符'):
+        updater._validate_daily_coverage(scoped, [day], universe, set())
+
+
+def test_schema_only_archived_full_day_halts_explain_historical_auxiliary_keys():
+    day = '2014-12-31'
+    active, halted = '000001.SZ', '601268.SH'
+    universe = _universe(active, halted).assign(delist_date=['', '2015-05-21'])
+    frames = {
+        'daily_raw': _sample_daily((day,)).iloc[[0]],
+        'adj_factor': _sample_adj((day,)).iloc[[0]],
+        'stk_limit': _sample_stk_limit((day,)).assign(ts_code=[active, halted]),
+        'daily_basic': _sample_daily_basic((day,)).iloc[[0]],
+    }
+
+    def archive(api, params):
+        assert (api, params) == ('suspend', {'ts_code': halted})
+        return pd.DataFrame([dict(ts_code=halted, suspend_date='20140429', resume_date='19000101')])
+
+    assert updater._restore_archived_suspensions(dict(frames), (), universe, set(), never) == []
+    previous_trade = {(halted, day)}
+    assert updater._restore_archived_suspensions(dict(frames), {day}, universe, previous_trade, never) == []
+    split = {**frames, 'daily_basic': _sample_daily_basic((day,)).assign(ts_code=[active, halted])}
+    assert updater._restore_archived_suspensions(split, {day}, universe, set(), never) == []
+    with pytest.raises(RuntimeError, match='全市场键覆盖不符'):
+        updater._validate_daily_coverage(split, [day], universe, set(), historical_dates={day})
+    recovered = updater._restore_archived_suspensions(frames, {day}, universe, set(), archive)
+    assert [(row['ts_code'], row['trade_date']) for row in recovered] == [(halted, day)]
+    assert updater._validate_daily_coverage(frames, [day], universe, set(), historical_dates={day}) == []
+
+
+def test_schema_live_reads_original_limit_key_for_historical_successor(tmp_path, monkeypatch):
+    live = _live_adapter(tmp_path, monkeypatch)
+    calls = []
+
+    def fetch(api, params, **kwargs):
+        calls.append((api, params['ts_code']))
+        if params['ts_code'] == '000043.SZ':
+            return _sample_stk_limit(('20140102',)).iloc[[0]].assign(ts_code='000043.SZ')
+        return pd.DataFrame()
+
+    monkeypatch.setattr(updater, 'tushare_query', fetch)
+    frame = live.read_table('stk_limit', symbols=['001914.SZ'], start_date='20140102', end_date='20140102')
+    assert calls == [('stk_limit', '001914.SZ'), ('stk_limit', '000043.SZ')]
+    assert frame[['ts_code', 'trade_date', 'has_price_limit']].values.tolist() == [['001914.SZ', '2014-01-02', True]]
+
+
+def test_schema_report_types_and_dividend_plans_survive_snapshot_upserts(tmp_path):
+    reports = pd.DataFrame([
+        dict(ts_code='002961.SZ', statement_type='balancesheet', end_date='20131231',
+             ann_date='20161209', report_type='1', update_flag='1', comp_type=kind, total_assets=assets)
+        for kind, assets in [(2, 200), (7, 700), (None, 0)]
+    ])
+    lake.upsert_table(tmp_path, 'financial_pit', reports.iloc[:1])
+    lake.upsert_table(tmp_path, 'financial_pit', reports.iloc[1:])
+    result = lake.read_table(tmp_path, 'financial_pit')
+    assert result[['comp_type', 'total_assets']].values.tolist() == [['', 0], ['2', 200], ['7', 700]]
+
+    plans = pd.DataFrame([
+        dict(ts_code='600519.SH', end_date='20241231', ann_date='20250403', div_proc='预案',
+             cash_div_tax=amount, stk_div=0, record_date=record)
+        for amount, record in [(27.673, ''), (27.624, ''), (27.673, '20250625')]
+    ])
+    forward = lake._normalize_df('dividend', plans)
+    backward = lake._normalize_df('dividend', plans.iloc[::-1])
+    pd.testing.assert_frame_equal(forward, backward)
+    lake.upsert_table(tmp_path, 'dividend', forward)
+    lake.upsert_table(tmp_path, 'dividend', plans.iloc[:1])
+    result = lake.read_table(tmp_path, 'dividend')
+    assert result[['cash_div_tax', 'record_date']].values.tolist() == [[27.624, ''], [27.673, '2025-06-25']]
+
+
+def test_schema_live_qmt_fields_sort_amount_and_422(tmp_path, monkeypatch):
+    monkeypatch.delenv('QUANT_DATA_LAKE_BYPASS', raising=False)
+    root = tmp_path / 'lake'
+    days = ['20241231', '20250102']
+    raw = _sample_daily(tuple(days)).assign(open=11., high=12., low=10., close=11.,
+                                            pre_close=10., change=1., pct_chg=10., vol=5., amount=12.34)
+    lake.upsert_table(root, 'daily_raw', raw)
+    cached = LakeAdapter(tmp_path / 'work', lake_root=root)
+    args = dict(start_date=days[0], end_date=days[-1], symbols=['600519.SH', '000001.SZ'])
+    expected = cached.read_table('daily_raw', **args)
+    projected = cached.read_table('daily_raw', **args, fields=['amount', 'ts_code', 'pct_chg'])
+    live = _live_adapter(tmp_path, monkeypatch)
+    monkeypatch.setattr(updater, 'QMT_BASE_URL', 'http://127.0.0.1:8002')
+    monkeypatch.setattr(updater, '_get_json', lambda url, **kwargs: {'bars': [
+        dict(date=day, open=11., high=12., low=10., close=11., preClose=10., volume=5., amount=12340.)
+        for day in reversed(days)
+    ]})
+    monkeypatch.setattr(updater, 'tushare_query', lambda api, params, **kwargs: raw.iloc[::-1])
+    assert tuple(expected.columns) == lake.OHLCV_COLUMNS
+    assert list(zip(expected.ts_code, expected.trade_date)) == sorted(zip(expected.ts_code, expected.trade_date))
+    pd.testing.assert_frame_equal(live.read_table('daily_raw', **args), expected)
+    pd.testing.assert_frame_equal(live.read_table('daily_raw', **args, source='tushare'), expected)
+    pd.testing.assert_frame_equal(
+        live.read_table('daily_raw', **args, fields=' amount,ts_code, pct_chg '),
+        projected,
+    )
+    cb = updater.qmt_fetch_raw_ohlcv(['110009.SH'], *days, amount_divisor=10000)
+    assert cb.amount.tolist() == [1.234, 1.234]
+
+    def illegal(url, **kwargs):
+        raise HTTPError(url, 422, 'invalid parameters', None, None)
+
+    monkeypatch.setattr(updater, '_get_json', illegal)
+    monkeypatch.setattr(updater, 'tushare_query', never)
+    for source in ('auto', 'qmt_8002'):
+        with pytest.raises(router.NonFallbackClientError) as error:
+            live.read_table('daily_raw', **args, source=source)
+        assert error.value.status_code == 422 and error.value.source == 'qmt_8002'
+
+
+def test_schema_calendar_and_etf_no_symbols_use_the_correct_query(tmp_path, monkeypatch):
+    live = _live_adapter(tmp_path, monkeypatch)
+    monkeypatch.setattr(updater, 'QMT_BASE_URL', 'http://127.0.0.1:8002')
+    calls, urls = [], []
+    calendar = pd.DataFrame([
+        dict(exchange='SSE', cal_date=day, is_open=opened, pretrade_date=previous)
+        for day, opened, previous in [('20241231', 1, '20241230'), ('20250101', 0, '20241231'),
+                                       ('20250102', 1, '20241231')]
+    ])
+
+    def fetch(api, params, **kwargs):
+        calls.append((api, dict(params)))
+        if api == 'trade_cal':
+            return calendar
+        assert api == 'fund_daily'
+        return _sample_daily((params['trade_date'],))
+
+    def qmt(url, **kwargs):
+        urls.append(url)
+        return {'calendar': ['20250102', '20241231']}
+
+    monkeypatch.setattr(updater, 'tushare_query', fetch)
+    monkeypatch.setattr(updater, '_get_json', qmt)
+    dates = dict(start_date='20241231', end_date='20250102')
+    opened = live.read_table('trade_cal', **dates, params={'exchange': 'SH', 'is_open': '1'})
+    assert urllib.parse.parse_qs(urllib.parse.urlsplit(urls[0]).query) == {
+        'market': ['SH'], 'start_time': ['20241231'], 'end_time': ['20250102'],
+    }
+    assert opened.cal_date.tolist() == ['2024-12-31', '2025-01-02']
+    assert str(opened.is_open.dtype) == 'int8'
+    complete = live.read_table('trade_cal', **dates, params={'exchange': 'SSE'})
+    assert complete.is_open.tolist() == [1, 0, 1]
+    prior = live.read_table('trade_cal', **dates, params={'exchange': 'SSE', 'is_open': 1},
+                            fields='cal_date,pretrade_date')
+    assert prior.pretrade_date.tolist() == ['2024-12-30', '2024-12-31']
+    live.read_table('trade_cal', start_date='20991230', end_date='20991231',
+                    params={'exchange': 'SSE', 'is_open': 1})
+    assert len(urls) == 1
+    result = live.read_table('etf_daily_raw', **dates)
+    assert len(result) == 4
+    assert [params for api, params in calls if api == 'fund_daily'] == [
+        {'trade_date': '20241231'}, {'trade_date': '20250102'},
+    ]
+
+
+def test_schema_tushare_pit_and_special_tables_match_cache(tmp_path, monkeypatch):
+    monkeypatch.delenv('QUANT_DATA_LAKE_BYPASS', raising=False)
+    code, index = '000001.SZ', '000300.SH'
+    dividend = pd.DataFrame([dict(ts_code=code, end_date='20231231', ann_date='20240401',
+                                  imp_ann_date='20250102', div_proc='实施', cash_div_tax=0.5)])
+    basic = _universe(code, '000002.SZ', '000003.SZ').assign(
+        list_status=['L', 'D', 'P'], list_date='20000101', delist_date=[None, '20241231', None],
+    )
+    names = pd.DataFrame([dict(ts_code=code, name='ST Sample', start_date='20200101', end_date=None)])
+    details = pd.DataFrame([dict(ts_code=code, end_date='20240930', ann_date='20241031',
+                                 f_ann_date='20250102', report_type='1', update_flag='1')])
+    industries = pd.DataFrame([
+        dict(ts_code=code, l1_code='801010.SI', l1_name='Old', in_date='20200101', out_date='20250102', is_new='N'),
+        dict(ts_code=code, l1_code='801020.SI', l1_name='New', in_date='20250102', out_date=None, is_new='Y'),
+    ])
+    weights = pd.DataFrame([dict(index_code=index, con_code=code, trade_date='20250102', weight=0.5)])
+    fixtures = {
+        'dividend': dividend, 'stock_basic': basic, 'namechange': names,
+        'industry_pit': lake.prepare_industry_pit(industries), 'index_weight': weights,
+        'financial_pit': pd.concat([details.assign(statement_type=api)
+                                    for api in ('income', 'balancesheet', 'cashflow')]),
+        'stk_limit': _sample_stk_limit(('20250102',)).iloc[[0]].assign(up_limit=0., down_limit=0.),
+        'cb_daily_raw': _sample_daily(('20250102',)).iloc[[0]],
+    }
+    root = tmp_path / 'lake'
+    with lake.staged_transaction(root) as tx:
+        for table, frame in fixtures.items():
+            tx.upsert(table, frame)
+        manifest = tx.commit()
+    assert manifest['tables']['stk_limit']['update_scope'] == 'daily'
+    assert manifest['tables']['financial_pit']['update_scope'] == 'bootstrap_extension'
+    cached = LakeAdapter(tmp_path / 'work', lake_root=root)
+    dates = dict(start_date='20250102', end_date='20250103')
+    args_by_table = {
+        table: {**dates, 'symbols': [index] if table == 'index_weight' else None if table == 'stock_basic' else [code]}
+        for table in (*fixtures, 'suspend_d')
+    }
+    expected = {table: cached.read_table(table, **args) for table, args in args_by_table.items()}
+    live = _live_adapter(tmp_path, monkeypatch)
+    calls = []
+
+    def fetch(api, params, **kwargs):
+        calls.append((api, params))
+        if api == 'stock_basic':
+            return basic[basic.list_status.eq(params['list_status'])]
+        if api == 'index_member_all':
+            return industries[industries.is_new.eq(params['is_new'])]
+        if api in ('income', 'balancesheet', 'cashflow'):
+            return details
+        if api == 'fina_indicator':
+            return details.drop(columns=['report_type', 'update_flag']).assign(roe=11.5)
+        if api == 'suspend_d':
+            return pd.DataFrame(columns=['suspend_type', 'trade_date', 'ts_code'])
+        if api == 'cb_daily':
+            return fixtures['cb_daily_raw']
+        return fixtures[api]
+
+    monkeypatch.setattr(updater, 'tushare_query', fetch)
+    monkeypatch.setattr(updater, '_get_json', never)
+    for table, args in args_by_table.items():
+        pd.testing.assert_frame_equal(live.read_table(table, **args), expected[table])
+    assert ('index_weight', {'index_code': index, 'start_date': '20250102', 'end_date': '20250103'}) in calls
+    assert [params for api, params in calls if api == 'dividend'] == [{'ts_code': code}]
+    assert [p['list_status'] for api, p in calls if api == 'stock_basic'] == ['L', 'D', 'P']
+    assert [p['is_new'] for api, p in calls if api == 'index_member_all'] == ['Y', 'N']
+    indicator = live.read_table('financial_pit', **dates, symbols=[code],
+                                params={'statement_type': 'fina_indicator'})
+    assert indicator[['statement_type', 'roe']].values.tolist() == [['fina_indicator', 11.5]]
+    assert live.read_table('industry_pit', **dates, symbols=[code]).out_date.tolist() == ['']
+
+
+def test_schema_cb_page_cap_and_fields_normalization(monkeypatch):
+    calls = []
+
+    def page(url, payload, **kwargs):
+        limit, offset = (payload['params'][name] for name in ('limit', 'offset'))
+        calls.append((limit, offset, payload['fields']))
+        return {'code': 0, 'data': {'fields': ['ts_code', 'trade_date'],
+                                   'items': [['110009.SH', str(i)] for i in range(offset, min(offset + limit, 2001))]}}
+
+    monkeypatch.setattr(updater, '_tushare_token', lambda: 'test-token')
+    monkeypatch.setattr(updater, '_post_json', page)
+    assert len(updater.tushare_query('cb_daily', {}, fields=['ts_code', 'trade_date'], sleep_s=0)) == 2001
+    assert calls == [(2000, 0, 'ts_code,trade_date'), (2000, 2000, 'ts_code,trade_date')]
 
 
 # --- DL-001: QMT 8002 GET contract + list bars + ms epoch in Asia/Shanghai ---

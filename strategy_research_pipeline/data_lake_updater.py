@@ -18,6 +18,7 @@ from calendar import monthrange
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -30,6 +31,7 @@ import urllib.request
 
 import pandas as pd
 
+from data_source_router import normalize_fields
 import shared_data_lake as lake
 
 
@@ -38,11 +40,34 @@ QMT_BASE_URL = os.environ.get('QMT_MARKET_URL', 'http://127.0.0.1:8002')
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 TUSHARE_TRUNCATION_THRESHOLD = 5000
 TUSHARE_PAGE_SIZE = 6000
+TUSHARE_PAGE_SIZES = {
+    'cb_daily': 2000,
+    'dividend': 2000,
+    'fina_indicator': 100,
+    'stk_limit': 5800,
+    'suspend_d': 5000,
+    'suspend': 1000,
+    'index_member_all': 2000,
+    'index_weight': 5000,
+    'fund_daily': 5000,
+}
 DEFAULT_BOOTSTRAP_RATE_LIMIT = 380
 DEFAULT_BOOTSTRAP_WORKERS = 4
 
 REQUIRED_DAILY_TABLES = ('daily_raw', 'adj_factor', 'stk_limit', 'daily_basic')
 SPARSE_EVENT_TABLES = ('suspend_d',)
+HISTORICAL_MASTER_MAX_GAP = 0.005
+BEIJING_EXCHANGE_FIRST_SESSION = '2021-11-15'
+B_SHARE_CODE = r'(?:20\d{4}\.SZ|900\d{3}\.(?:SH|BJ))'
+# Tushare backfills the successor codes into the current master and factor series.
+HISTORICAL_CODE_ALIASES = {
+    '000022.SZ': ('001872.SZ', '2018-12-26'),
+    '000043.SZ': ('001914.SZ', '2019-12-16'),
+    '300114.SZ': ('302132.SZ', '2025-02-17'),
+    '834415.BJ': ('920415.BJ', '2025-10-09'),
+    '836263.BJ': ('920263.BJ', '2025-10-09'),
+}
+LOGGER = logging.getLogger(__name__)
 
 
 class _RateLimiter:
@@ -117,7 +142,7 @@ def tushare_query(
     api_name: str,
     params: dict,
     *,
-    fields: str = '',
+    fields: str | list[str] = '',
     timeout: int = 60,
     sleep_s: float = 0.15,
     max_retries: int = 5,
@@ -125,13 +150,16 @@ def tushare_query(
 ) -> pd.DataFrame:
     """Rate-limited deterministic Tushare Pro POST query with bounded transient retries."""
     token = _tushare_token()
+    fields = ','.join(normalize_fields(fields))
     if api_name == 'stock_basic' and not fields:
         fields = 'ts_code,symbol,name,area,industry,market,exchange,list_status,list_date,delist_date'
-    offset = 0
-    pages = []
+    page_size = TUSHARE_PAGE_SIZES.get(api_name, TUSHARE_PAGE_SIZE)
+    offset = int(params.get('offset', 0))
+    rows = []
+    columns = None
     seen = set()
     while True:
-        page_params = {**params, 'limit': TUSHARE_PAGE_SIZE, 'offset': offset}
+        page_params = {**params, 'limit': page_size, 'offset': offset}
         payload = {'api_name': api_name, 'token': token, 'params': page_params, 'fields': fields}
         body = None
         for attempt in range(max(1, int(max_retries))):
@@ -150,16 +178,21 @@ def tushare_query(
         cols, items = data.get('fields') or [], data.get('items') or []
         if rate_limiter is None and sleep_s > 0:
             time.sleep(sleep_s)
-        if len(items) > TUSHARE_PAGE_SIZE:
+        if len(items) > page_size:
             raise RuntimeError(f'Tushare {api_name} 分页超出 limit')
+        if api_name == 'fina_indicator' and not fields and items and 'update_flag' not in cols:
+            # Default provider fields omit the version key. Request it before comparing pages.
+            fields = ','.join([*cols, 'update_flag'])
+            continue
         if items:
             page_keys = {tuple(row) for row in items}
-            if offset and (seen & page_keys or cols != list(pages[0].columns)):
+            if rows and (seen & page_keys or cols != columns):
                 raise RuntimeError(f'Tushare {api_name} 分页重叠或字段变化，疑似截断：offset={offset}')
+            columns = cols
             seen.update(page_keys)
-            pages.append(pd.DataFrame(items, columns=cols))
-        if len(items) < TUSHARE_PAGE_SIZE:
-            return pd.concat(pages, ignore_index=True) if pages else pd.DataFrame(columns=cols)
+            rows.extend(items)
+        if len(items) < page_size:
+            return pd.DataFrame(rows, columns=columns or cols)
         offset += len(items)
 
 
@@ -205,16 +238,18 @@ def qmt_fetch_raw_ohlcv(
     start_iso: str,
     end_iso: str,
     *,
+    amount_divisor: float = 1000.0,
     timeout: int = 30,
     max_retries: int = 3,
 ) -> pd.DataFrame:
     """Fetch unadjusted raw daily OHLCV from read-only QMT 8002 gateway via GET /api/v1/market_data.
 
-    Volume stays in lots (手) and amount is normalized from CNY to thousand-CNY (千元)
-    to match Tushare daily_raw units.
+    Volume stays in lots. Amount is converted from CNY to the target Tushare table's units.
     """
     if urllib.parse.urlsplit(QMT_BASE_URL).port != 8002:
         raise ValueError('QMT 行情只允许 8002 端口')
+    if not math.isfinite(amount_divisor) or amount_divisor <= 0:
+        raise ValueError('amount_divisor 必须为正有限值')
     rows = []
     s_compact = lake.normalize_iso_date(start_iso).replace('-', '')
     e_compact = lake.normalize_iso_date(end_iso).replace('-', '')
@@ -257,6 +292,9 @@ def qmt_fetch_raw_ohlcv(
             l = float(b.get('low', c) if b.get('low') is not None else c)
             vol = float(b.get('volume', b.get('vol', 0.0)) or 0.0)
             amt_raw = float(b.get('amount', 0.0) or 0.0)
+            prior = b.get('preClose', b.get('pre_close'))
+            prior = float(prior) if prior is not None else None
+            has_prior = prior is not None and math.isfinite(prior) and prior > 0
             rows.append({
                 'ts_code': sym,
                 'trade_date': td,
@@ -264,10 +302,13 @@ def qmt_fetch_raw_ohlcv(
                 'high': h,
                 'low': l,
                 'close': c,
-                'vol': max(0.0, vol),
-                'amount': max(0.0, amt_raw / 1000.0),
+                'pre_close': prior,
+                'change': round(c - prior, 4) if has_prior else None,
+                'pct_chg': round((c / prior - 1) * 100, 4) if has_prior else None,
+                'vol': vol,
+                'amount': amt_raw / amount_divisor,
             })
-    return pd.DataFrame(rows, columns=['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'vol', 'amount'])
+    return pd.DataFrame(rows, columns=lake.OHLCV_COLUMNS)
 
 
 def _chunked_date_ranges(start_iso: str, end_iso: str, *, chunk_years: int = 5) -> list[tuple[str, str]]:
@@ -332,25 +373,145 @@ def _full_day_suspensions(events, daily_keys):
     return keys - disqualified - daily_keys
 
 
-def _validate_daily_coverage(fetched, dates, universe, existing_trades):
-    active = set()
-    delist = universe.get('delist_date', pd.Series('', index=universe.index))
-    for day in dates:
-        mask = (universe['list_date'] <= day) & ((delist == '') | (delist > day))
-        codes = universe.loc[mask, 'ts_code']
-        if codes.empty:
-            raise RuntimeError(f'stock_basic 无法证明 {day} PIT 在市范围')
-        active.update((code, day) for code in codes)
+def _align_historical_codes(table, frame, historical_dates):
+    cutovers = frame['ts_code'].map({old: change for old, (_, change) in HISTORICAL_CODE_ALIASES.items()})
+    alias = cutovers.notna() & frame['trade_date'].lt(cutovers.fillna('')) & frame['trade_date'].isin(historical_dates)
+    if not alias.any():
+        return frame
+    keys = ['ts_code', 'trade_date']
+    original = frame.loc[~alias]
+    successor = {old: new for old, (new, _) in HISTORICAL_CODE_ALIASES.items()}
+    remapped = frame.loc[alias].assign(ts_code=lambda part: part.ts_code.map(successor))
+    if table == 'suspend_d':
+        return lake._normalize_df(table, pd.concat([original, remapped], ignore_index=True))
+    check_columns = {
+        'daily_raw': lake.CORE_TABLES['daily_raw']['drift_check_cols'],
+        'daily_basic': ('close', 'total_mv', 'circ_mv'),
+        'adj_factor': ('adj_factor',),
+        'stk_limit': ('up_limit', 'down_limit'),
+    }[table]
+    overlap = remapped.merge(original, on=keys, suffixes=('_old', '_new'))
+    for col in check_columns:
+        if not overlap.empty and not all(
+            math.isclose(old, new, rel_tol=1e-6)
+            for old, new in zip(overlap[f'{col}_old'], overlap[f'{col}_new'])
+        ):
+            raise RuntimeError(f'{table} 历史代码映射字段冲突：{col} {overlap[keys].to_dict("records")}')
+    LOGGER.info('%s 已对齐历史更码记录 %d 行；同日别名重叠 %d 行', table, len(remapped), len(overlap))
+    return pd.concat([remapped, original], ignore_index=True).drop_duplicates(keys, keep='last')
+
+
+def _scope_daily_tables(fetched, universe):
+    """Keep the A-share session population after removing identifiable provider spillover."""
+    master = universe.set_index('ts_code')
+    has_trade = pd.MultiIndex.from_frame(fetched['daily_raw'][['ts_code', 'trade_date']])
+    scoped, excluded = {}, {}
+    for table, frame in fetched.items():
+        codes, dates = frame['ts_code'], frame['trade_date']
+        b_shares = codes.str.fullmatch(B_SHARE_CODE)
+        listed = codes.map(master['list_date']).fillna('')
+        pre_bse = codes.str.endswith('.BJ') & (
+            dates.lt(BEIJING_EXCHANGE_FIRST_SESSION) | (listed.ne('') & dates.lt(listed))
+        )
+        outside = b_shares | pre_bse
+        if table in ('adj_factor', 'stk_limit') and 'delist_date' in master:
+            delisted = codes.map(master['delist_date']).fillna('')
+            has_daily = pd.MultiIndex.from_frame(frame[['ts_code', 'trade_date']]).isin(has_trade)
+            outside |= delisted.ne('') & dates.ge(delisted) & ~has_daily
+        scoped[table] = frame.loc[~outside]
+        if outside.any():
+            excluded[table] = int(outside.sum())
+    if excluded:
+        LOGGER.info('已剔除跨市场及退市后无行情的辅助记录 %s', excluded)
+    return scoped, excluded
+
+
+def _restore_archived_suspensions(fetched, historical_dates, universe, existing_trades, fetch_fn):
+    """Recover confirmed full-day halts missing from the daily feed using dated archive records."""
+    if not historical_dates:
+        return []
+    events = fetched.get('suspend_d', lake.empty_table('suspend_d'))
+    quoted = _daily_keys(fetched['daily_raw']) | _daily_keys(fetched['daily_basic']) | existing_trades
+    auxiliary = _daily_keys(fetched['adj_factor']) | _daily_keys(fetched['stk_limit'])
+    unexplained = auxiliary - quoted - _daily_keys(events)
+    historical = set(historical_dates)
+    master = universe.set_index('ts_code')
+    gaps = {}
+    for code, day in sorted(unexplained):
+        if day not in historical or code not in master.index:
+            continue
+        info = master.loc[code]
+        if info['list_date'] <= day and (not info['delist_date'] or day < info['delist_date']):
+            gaps.setdefault(code, []).append(day)
+    recovered = []
+    for code, days in gaps.items():
+        archive = fetch_fn('suspend', {'ts_code': code})
+        if archive is None or archive.empty:
+            continue
+        archive = archive.loc[archive['ts_code'].eq(code), ['suspend_date', 'resume_date']].copy()
+        archive['suspend_date'] = archive['suspend_date'].map(lake.normalize_iso_date)
+        archive['resume_date'] = archive['resume_date'].map(lake.normalize_optional_iso_date).replace('1900-01-01', '')
+        for day in days:
+            earlier = archive[archive['suspend_date'].le(day)]
+            latest = earlier.loc[earlier['suspend_date'].eq(earlier['suspend_date'].max()), 'resume_date']
+            # Same-day/inconsistent resumptions cannot establish a complete halt.
+            if not latest.empty and (latest.eq('') | latest.gt(day)).all():
+                recovered.append(dict(ts_code=code, trade_date=day, suspend_type='S', suspend_timing=''))
+    if recovered:
+        LOGGER.warning('历史停牌档案补证 %d 行，来源 Tushare suspend', len(recovered))
+        fetched['suspend_d'] = lake._normalize_df(
+            'suspend_d', pd.concat([events, pd.DataFrame(recovered)], ignore_index=True),
+        )
+    return recovered
+
+
+def _validate_daily_coverage(fetched, dates, universe, existing_trades, *, historical_dates=()):
+    by_date = {
+        table: {day: set(group['ts_code']) for day, group in fetched[table].groupby('trade_date')}
+        for table in REQUIRED_DAILY_TABLES
+    }
+    historical_dates = set(historical_dates)
     daily = _daily_keys(fetched['daily_raw']) | existing_trades
-    full_day = _full_day_suspensions(fetched.get('suspend_d', pd.DataFrame()), daily) & active
-    expected = active - full_day
-    for table in REQUIRED_DAILY_TABLES:
-        keys = _daily_keys(fetched[table])
-        missing = sorted(expected - keys)
-        extra = sorted(keys - active)
-        if missing or extra:
-            raise RuntimeError(f'{table} 全市场键覆盖不符，阻断发布：缺 {len(missing)} {missing[:5]}，'
-                               f'越界 {len(extra)} {extra[:5]}')
+    full_day = _full_day_suspensions(fetched.get('suspend_d', pd.DataFrame()), daily)
+    suspended_by_date = {}
+    for code, day in full_day:
+        suspended_by_date.setdefault(day, set()).add(code)
+    delist = universe.get('delist_date', pd.Series('', index=universe.index))
+    b_share = universe['ts_code'].str.fullmatch(B_SHARE_CODE)
+    beijing = universe['ts_code'].str.endswith('.BJ')
+    exceptions = []
+    for day in dates:
+        mask = universe['list_date'].le(day) & (delist.eq('') | delist.gt(day)) & ~b_share
+        if day < BEIJING_EXCHANGE_FIRST_SESSION:
+            mask &= ~beijing
+        active = set(universe.loc[mask, 'ts_code'])
+        if not active:
+            raise RuntimeError(f'stock_basic 无法证明 {day} PIT 在市范围')
+        suspended = suspended_by_date.get(day, set()) & active
+        expected = active - suspended
+        traded = by_date['daily_raw'].get(day, set())
+        for table in REQUIRED_DAILY_TABLES:
+            keys = by_date[table].get(day, set())
+            # Auxiliary data can exist for a confirmed full-day suspension with no OHLCV.
+            optional = suspended if table != 'daily_raw' else set()
+            reference = traded if day in historical_dates else expected
+            missing = sorted(reference - keys)
+            extra = sorted(keys - reference - optional)
+            if missing or extra:
+                raise RuntimeError(f'{table} 全市场键覆盖不符，阻断发布：{day} '
+                                   f'缺 {len(missing)} {missing[:10]}，越界 {len(extra)} {extra[:10]}')
+        if day in historical_dates:
+            missing = sorted(expected - traded)
+            extra = sorted(traded - active)
+            gap_ratio = (len(missing) + len(extra)) / max(1, len(expected))
+            if not traded or gap_ratio > HISTORICAL_MASTER_MAX_GAP:
+                raise RuntimeError(f'daily_raw 全市场键覆盖不符，阻断发布：{day} '
+                                   f'历史主档差异 {gap_ratio:.3%}，缺 {missing[:10]}，越界 {extra[:10]}')
+            if missing or extra:
+                LOGGER.warning('历史主档覆盖差异 %s %.3f%% 缺 %s 越界 %s',
+                               day, gap_ratio * 100, missing, extra)
+                exceptions.append(dict(trade_date=day, gap_ratio=gap_ratio, missing=missing, extra=extra))
+    return exceptions
 
 
 def run_incremental_update(
@@ -366,6 +527,7 @@ def run_incremental_update(
     bootstrap_tables: dict[str, pd.DataFrame] | None = None,
     max_workers: int = 1,
     rate_limiter: _RateLimiter | None = None,
+    historical_dates: tuple[str, ...] = (),
 ) -> dict:
     """Run transactional incremental update for core daily tables inside an isolated snapshot."""
     del lookback_dates  # All overlapping incoming keys are checked automatically
@@ -432,13 +594,22 @@ def run_incremental_update(
                 f'必需表 {table}({api_name}) 在以下开市日返回空数据，阻断发布：{", ".join(missing_dates)}'
             )
         if frames:
-            fetched_by_table[table] = pd.concat(frames, ignore_index=True)
-    universe = _fetch_stock_universe(_call_fetch) if stock_universe is None else stock_universe
+            frame = pd.concat(frames, ignore_index=True)
+            fetched_by_table[table] = _align_historical_codes(table, frame, historical_dates)
+    universe = (_fetch_stock_universe(_call_fetch) if stock_universe is None
+                else lake._normalize_df('stock_basic', stock_universe))
+    fetched_by_table, excluded_rows = _scope_daily_tables(fetched_by_table, universe)
 
     # Stage ALL writes + QMT reconciliation inside one isolated generational snapshot transaction
     with lake.staged_transaction(lake_root) as tx:
         existing = tx.read_staged_table('daily_raw', start_date=norm_dates[0], end_date=norm_dates[-1])
-        _validate_daily_coverage(fetched_by_table, norm_dates, universe, _daily_keys(existing))
+        existing_trades = _daily_keys(existing)
+        restored_suspensions = _restore_archived_suspensions(
+            fetched_by_table, historical_dates, universe, existing_trades, _call_fetch,
+        )
+        coverage_exceptions = _validate_daily_coverage(
+            fetched_by_table, norm_dates, universe, existing_trades, historical_dates=historical_dates,
+        )
         summary['stock_basic'] = tx.upsert('stock_basic', universe)
         for table, frame in (bootstrap_tables or {}).items():
             if not frame.empty:
@@ -493,6 +664,9 @@ def run_incremental_update(
         trade_dates=norm_dates,
         tables=summary,
         reconcile=reconcile_report,
+        historical_coverage_exceptions=coverage_exceptions,
+        archived_full_day_suspensions=restored_suspensions,
+        out_of_scope_rows=excluded_rows,
         snapshot_id=manifest['snapshot_id'],
         manifest_sha256=manifest['manifest_sha256'],
     )
@@ -612,6 +786,8 @@ def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tush
         if first_year:
             for status in ('Y', 'N'):
                 collect('industry_pit', 'index_member_all', {'is_new': status}, src='SW2021')
+        if not results:
+            collect('namechange', 'namechange', {})
         for code in index_codes:
             collect('index_daily', 'index_daily', {**interval, 'ts_code': code})
             month_params = []
@@ -628,9 +804,8 @@ def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tush
         collect_batch('etf_daily_raw', 'fund_daily', day_params)
         collect_batch('cb_daily_raw', 'cb_daily', day_params)
         if is_live_ts:
-            # Fast path for live Tushare 5000+: bulk namechange by year, bulk *_vip financials
+            # Fast path for live Tushare 5000+: bulk *_vip financials
             # once across all quarterly periods, and one-shot full-history dividend per symbol.
-            collect('namechange', 'namechange', interval)
             if first_year:
                 periods = _quarter_periods(year_ranges[0][0], year_ranges[-1][1])
                 for base_api, vip_api in (('income', 'income_vip'),
@@ -646,15 +821,19 @@ def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tush
                 active = active[(active['delist_date'] == '') | (active['delist_date'] >= days[0])]
             for code in active['ts_code']:
                 params = {**interval, 'ts_code': code}
-                collect('namechange', 'namechange', params)
                 collect('dividend', 'dividend', params)
                 for api in ('income', 'balancesheet', 'cashflow'):
                     collect('financial_pit', api, params, statement_type=api)
         tables = {table: pd.concat(frames, ignore_index=True) for table, frames in annual.items()}
+        today = datetime.now(SHANGHAI_TZ).date()
+        recent_open = set()
+        if date.fromisoformat(lake.normalize_iso_date(end)) >= today - timedelta(days=35):
+            recent_open = set(select_recent_open_trade_dates(today, fetch_fn=_call))
         res = run_incremental_update(
             lake_root, trade_dates=days, fetch_fn=fetch_fn, qmt_reconcile_fn=qmt_reconcile_fn,
             history_start_date=start_date, stock_universe=universe, bootstrap_tables=tables,
             max_workers=workers, rate_limiter=limiter,
+            historical_dates=tuple(day for day in days if day not in recent_open),
         )
         results.append(res)
         first_batch_done = True

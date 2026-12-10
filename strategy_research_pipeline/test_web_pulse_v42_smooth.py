@@ -166,6 +166,8 @@ def replay_fixture(work, extra_env, monkeypatch, *, adjustment=0):
             columns = ['open', 'high', 'low', 'close', 'upper', 'lower']
             quotes.loc[2:, columns] *= (1 + adjustment)
         raw = quotes.rename(columns={'date': 'trade_date', 'symbol': 'ts_code'})
+        quote_columns = raw.columns.tolist()
+        raw = raw.assign(vol=1000., amount=10000.)
         assert not (work/'quotes.parquet').exists()
         assert not (work/'submission_evidence.json').exists()
         assert not (work/'submission_evidence_draft.json').exists()
@@ -178,7 +180,8 @@ def replay_fixture(work, extra_env, monkeypatch, *, adjustment=0):
             patch.setattr(lake_adapter.sources, 'qmt_fetch_raw_ohlcv', lambda syms, s, e, **kwargs: raw)
             adapter = lake_adapter.LakeAdapter(work)
             frame = adapter.read_table('daily_raw', start_date=quotes['date'].iloc[0],
-                                       end_date=quotes['date'].iloc[-1], symbols=[SYMBOL])
+                                       end_date=quotes['date'].iloc[-1], symbols=[SYMBOL],
+                                       fields=quote_columns)
             adapter.write_input('quotes.parquet', frame.rename(columns={'trade_date': 'date', 'ts_code': 'symbol'}),
                                 date_column='date')
     output_book(work)
