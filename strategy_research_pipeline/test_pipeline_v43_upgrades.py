@@ -514,6 +514,22 @@ def test_proxy_and_window_gate_4metric_validation_and_hard_halt():
     assert gate.verify_protocol_window('2020-01-02', '2026-12-08', latest_trading_day='2026-12-08')['ok'] is True
     assert gate.verify_protocol_window('2021-01-04', '2026-12-08', latest_trading_day='2026-12-08')['ok'] is False
     assert gate.verify_protocol_window('2020-01-02', '2025-12-31', latest_trading_day='2026-12-08')['ok'] is False
+    # Prefer report's earlier start date; 2020-01-02 is only the latest-allowed fallback valve
+    resolved = gate.resolve_target_start_date('2015-01-05', '2016-01-04')
+    assert resolved['ok'] is True and resolved['target_start'] == '2016-01-04'
+    assert gate.verify_protocol_window(
+        '2016-01-04', '2026-12-08', latest_trading_day='2026-12-08',
+        report_start='2015-01-05', earliest_available_start='2016-01-04',
+    )['ok'] is True
+    truncated = gate.verify_protocol_window(
+        '2020-01-02', '2026-12-08', latest_trading_day='2026-12-08',
+        report_start='2015-01-05', earliest_available_start='2016-01-04',
+    )
+    assert truncated['ok'] is False and any('禁止人为截短' in r for r in truncated['reasons'])
+    assert gate.verify_protocol_window(
+        '2020-01-02', '2026-12-08', latest_trading_day='2026-12-08',
+        report_start='2015-01-05', earliest_available_start='2020-01-02',
+    )['ok'] is True
 
 
 def test_proxy_zero_mean_oscillation_passes_and_one_sided_drift_rejected():

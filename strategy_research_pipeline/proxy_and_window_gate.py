@@ -271,20 +271,82 @@ def evaluate_window_gate(
     )
 
 
+def resolve_target_start_date(
+    report_start: str | None = None,
+    earliest_available_start: str | None = None,
+    *,
+    max_start_valve: str = MIN_START_DATE,
+) -> dict:
+    """Resolve the preferred backtest start date: follow the report as early as data allows,
+    using `2020-01-02` strictly as the latest-allowed fallback valve (NOT a forced start date).
+    """
+    valve = date.fromisoformat(max_start_valve).isoformat()
+    rep = date.fromisoformat(report_start).isoformat() if report_start else None
+    avail = date.fromisoformat(earliest_available_start).isoformat() if earliest_available_start else None
+    if rep and avail:
+        preferred = max(rep, avail)
+        if preferred > valve:
+            return dict(
+                ok=False, target_start=None, max_start_valve=valve,
+                reason=f'可用数据最早起点 {avail} 晚于底线阀门 {valve}，判定 history_short',
+            )
+        return dict(
+            ok=True, target_start=preferred, max_start_valve=valve,
+            reason=f'按研报起点 {rep} 与可用数据最早起点 {avail} 对齐为 {preferred}（早于阀门 {valve} 优先尽量往前拉长）',
+        )
+    if rep:
+        target = min(rep, valve)
+        return dict(
+            ok=True, target_start=target, max_start_valve=valve,
+            reason=f'优先对齐研报起点 {target}（最晚不超过底线阀门 {valve}）',
+        )
+    if avail:
+        if avail > valve:
+            return dict(
+                ok=False, target_start=None, max_start_valve=valve,
+                reason=f'可用数据最早起点 {avail} 晚于底线阀门 {valve}，判定 history_short',
+            )
+        return dict(
+            ok=True, target_start=avail, max_start_valve=valve,
+            reason=f'无明确研报起点，优先从可用数据最早起点 {avail} 起跑（早于阀门 {valve}）',
+        )
+    return dict(
+        ok=True, target_start=valve, max_start_valve=valve,
+        reason=f'未提供更早研报/数据起点，使用底线阀门 {valve}',
+    )
+
+
 def verify_protocol_window(
     planned_start: str,
     planned_end: str,
     *,
     latest_trading_day: str | None = None,
     min_start: str = MIN_START_DATE,
+    report_start: str | None = None,
+    earliest_available_start: str | None = None,
+    max_truncation_days: int = 35,
 ) -> dict:
-    """Verify frozen protocol window starts by 2020-01-02 and runs through latest trading day."""
+    """Verify frozen protocol window:
+    1) Never later than the `2020-01-02` valve;
+    2) Must not artificially truncate to 2020-01-02 when both the report and verified data
+       support an earlier start date;
+    3) Runs all the way through the latest trading day.
+    """
     reasons = []
-    start_iso = date.fromisoformat(planned_start).isoformat()
+    start_d = date.fromisoformat(planned_start)
+    start_iso = start_d.isoformat()
     end_iso = date.fromisoformat(planned_end).isoformat()
     req_start = date.fromisoformat(min_start).isoformat()
     if start_iso > req_start:
-        reasons.append(f'回测起点 {start_iso} 晚于硬门槛 {req_start}（至少从2020年首个交易日起）')
+        reasons.append(f'回测起点 {start_iso} 晚于底线阀门 {req_start}（最晚不能晚于2020年首个交易日）')
+    if report_start and earliest_available_start:
+        target = resolve_target_start_date(report_start, earliest_available_start, max_start_valve=req_start)
+        if target['ok'] and target['target_start']:
+            target_d = date.fromisoformat(target['target_start'])
+            if (start_d - target_d).days > max_truncation_days:
+                reasons.append(
+                    f'研报与可用数据支持从 {target["target_start"]} 起跑，禁止人为截短到 {start_iso}（2020-01-02 仅作最晚底线阀门，能往前应尽量往前）'
+                )
     if latest_trading_day is not None:
         latest_iso = date.fromisoformat(latest_trading_day).isoformat()
         if end_iso < latest_iso:

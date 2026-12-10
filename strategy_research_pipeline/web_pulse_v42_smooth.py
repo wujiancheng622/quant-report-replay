@@ -438,14 +438,17 @@ In THIS session:
    screening_scope official, strategy_type, drawdown_scope, execution_profile_id=cn_daily_standard_v1,
    smooth_contract_version=42; rule_contract with universe,signal,rebalance,allocation,execution,
    data_availability (each kind paper/assumption/mixed, rule, basis). Do not add design_contract_version.
-   v1_preflight: planned_start/planned_end (HARD WINDOW GATE: planned_start MUST be <= 2020-01-02,
-   and planned_end MUST run all the way to the latest available trading day — never truncate early;
-   if any required symbol listed after 2020-01-02, you MUST validate any candidate proxy programmatically
-   via "{KERNEL/'proxy_and_window_gate.py'}" on >=250 overlap trading days [corr>=0.90, beta 0.85..1.15,
-   annual TE<=7%, CAGR diff<=2.5%, MDD diff<=4%, |drift_IR|<=0.60 (blocks persistent one-sided drift while
-   allowing zero-mean oscillation), 300k capital <=10% median daily amount] and save
-   proxy_validation.json; if no approved proxy covers 2020-01-02..latest, STOP immediately with
-   history_short without writing replay_strategy.py),
+   v1_preflight: planned_start/planned_end (HARD WINDOW GATE: DO NOT default mechanically to
+   2020-01-02! First follow the research report's own backtest start date and start AS EARLY AS
+   verified data/proxies support — longer verified history is better; 2020-01-02 is strictly the
+   LATEST-ALLOWED FALLBACK VALVE [planned_start <= 2020-01-02] only when earlier data is genuinely
+   unavailable, and planned_end MUST run all the way to the latest available trading day — never
+   truncate early; if any required symbol listed after 2020-01-02, you MUST validate any candidate
+   proxy programmatically via "{KERNEL/'proxy_and_window_gate.py'}" on >=250 overlap trading days
+   [corr>=0.90, beta 0.85..1.15, annual TE<=7%, CAGR diff<=2.5%, MDD diff<=4%, |drift_IR|<=0.60
+   (blocks persistent one-sided drift when |excess|>1% while allowing zero-mean oscillation), 300k
+   capital <=10% median daily amount] and save proxy_validation.json; if no approved proxy covers
+   at least 2020-01-02..latest, STOP immediately with history_short without writing replay_strategy.py),
    initial_capital (default 300000.0 / 30万 CNY unless brief specifies otherwise),
    cost_profile (MUST be a non-empty plain string, NOT a JSON object; default: stock & ETF commission_rate=0.0001 / 万1 with min_commission=5.0 CNY,
    SH stock transfer_rate=0.00001, stock sell tax_rate=0.0005, conservative slippage_rate=0.0015 / 15bp per side),
