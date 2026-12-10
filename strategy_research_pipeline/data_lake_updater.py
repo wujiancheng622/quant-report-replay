@@ -196,6 +196,18 @@ def tushare_query(
         offset += len(items)
 
 
+def concat_tushare_frames(frames: list[pd.DataFrame]) -> pd.DataFrame:
+    """Combine nonempty Tushare responses without all-null columns influencing dtype inference."""
+    pages = [frame for frame in frames if not frame.empty]
+    if not pages:
+        return pd.DataFrame()
+    if len(pages) == 1:
+        return pages[0].reset_index(drop=True)
+    columns = list(dict.fromkeys(col for page in pages for col in page.columns))
+    populated = [page.dropna(axis='columns', how='all') for page in pages]
+    return pd.concat(populated, ignore_index=True).reindex(columns=columns)
+
+
 def _parse_qmt_bar_date(raw_time) -> str:
     """Parse QMT bar timestamp (ms epoch, s epoch, YYYYMMDD, or YYYY-MM-DD) in Asia/Shanghai."""
     if raw_time is None:
@@ -356,7 +368,10 @@ def _fetch_stock_universe(fetch_fn):
             frames.append(frame.assign(list_status=status))
         elif status == 'L':
             raise RuntimeError('stock_basic 缺少在市名录，阻断发布')
-    return lake._normalize_df('stock_basic', pd.concat(frames, ignore_index=True))
+    universe = lake._normalize_df('stock_basic', concat_tushare_frames(frames))
+    if not universe['list_status'].eq('L').any():
+        raise RuntimeError('stock_basic 缺少有效上市日的在市名录，阻断发布')
+    return universe
 
 
 def _daily_keys(frame):
@@ -555,7 +570,7 @@ def run_incremental_update(
             if not sym_frames:
                 raise RuntimeError(f'全历史重拉 {table} 标的 {sym} 返回空数据，中止事务')
             frames.extend(sym_frames)
-        return pd.concat(frames, ignore_index=True)
+        return concat_tushare_frames(frames)
 
     table_apis = [
         ('daily_raw', 'daily', True),
@@ -594,7 +609,7 @@ def run_incremental_update(
                 f'必需表 {table}({api_name}) 在以下开市日返回空数据，阻断发布：{", ".join(missing_dates)}'
             )
         if frames:
-            frame = pd.concat(frames, ignore_index=True)
+            frame = concat_tushare_frames(frames)
             fetched_by_table[table] = _align_historical_codes(table, frame, historical_dates)
     universe = (_fetch_stock_universe(_call_fetch) if stock_universe is None
                 else lake._normalize_df('stock_basic', stock_universe))
@@ -759,7 +774,7 @@ def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tush
                      for exchange in ('SSE', 'SZSE')]
         if any(calendar.empty for calendar in calendars):
             raise RuntimeError(f'bootstrap 缺少年度交易日历：{start}..{end}')
-        calendar = lake._normalize_df('trade_cal', pd.concat(calendars, ignore_index=True))
+        calendar = lake._normalize_df('trade_cal', concat_tushare_frames(calendars))
         days = sorted(calendar.loc[calendar['is_open'] == 1, 'cal_date'].unique())
         if not days:
             continue
@@ -824,7 +839,7 @@ def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tush
                 collect('dividend', 'dividend', params)
                 for api in ('income', 'balancesheet', 'cashflow'):
                     collect('financial_pit', api, params, statement_type=api)
-        tables = {table: pd.concat(frames, ignore_index=True) for table, frames in annual.items()}
+        tables = {table: concat_tushare_frames(frames) for table, frames in annual.items()}
         today = datetime.now(SHANGHAI_TZ).date()
         recent_open = set()
         if date.fromisoformat(lake.normalize_iso_date(end)) >= today - timedelta(days=35):

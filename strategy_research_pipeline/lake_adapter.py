@@ -161,7 +161,8 @@ def _tushare_fetch_table(table, *, codes, start, end, params):
             if table == 'industry_pit':
                 frame = lake.prepare_industry_pit(frame)
             frames.append(frame)
-    return pd.concat(frames, ignore_index=True) if frames else lake.empty_table(table), '+'.join(endpoints or statements)
+    frame = sources.concat_tushare_frames(frames) if frames else lake.empty_table(table)
+    return frame, '+'.join(endpoints or statements)
 
 
 def _select_fields(table, frame, fields, params):

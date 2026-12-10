@@ -277,6 +277,102 @@ def test_schema_report_types_and_dividend_plans_survive_snapshot_upserts(tmp_pat
     assert result[['cash_div_tax', 'record_date']].values.tolist() == [[27.624, ''], [27.673, '2025-06-25']]
 
 
+def test_dividend_undated_proposal_removed_from_snapshot_and_live_read(tmp_path, monkeypatch, caplog):
+    proposal = dict(ts_code='600009.SH', end_date='20260630', ann_date=None, div_proc='股东提议',
+                    imp_ann_date=None, ex_date=None, record_date=None, pay_date=None,
+                    div_listdate=None, cash_div_tax=np.nan)
+    fallback = dict(proposal, div_proc='实施', imp_ann_date='20260820', ex_date='20260828',
+                    cash_div_tax=0.15)
+    raw = pd.DataFrame([proposal, fallback])
+    root = tmp_path / 'lake'
+    lake.upsert_table(root, 'dividend', raw)
+    expected_by_date = {'20260827': [], '20260828': [['实施', '', '2026-08-28']]}
+    columns = ['div_proc', 'ann_date', 'pit_date']
+    for end_date, expected in expected_by_date.items():
+        assert lake.read_table(root, 'dividend', end_date=end_date)[columns].values.tolist() == expected
+    with pytest.raises(ValueError, match='表 dividend 写入数据为空'):
+        lake.upsert_table(tmp_path / 'empty', 'dividend', raw.iloc[:1])
+
+    live = _live_adapter(tmp_path, monkeypatch)
+    monkeypatch.setattr(updater, 'tushare_query', lambda *args, **kwargs: raw)
+    for end_date, expected in expected_by_date.items():
+        remote = live.read_table('dividend', symbols=['600009.SH'], end_date=end_date, source='tushare')
+        assert remote[columns].values.tolist() == expected
+    assert '表 dividend 已剔除 1 条' in caplog.text
+    monkeypatch.setattr(updater, 'tushare_query', lambda *args, **kwargs: raw.iloc[:1])
+    with pytest.raises(ValueError, match='表 dividend 写入数据为空'):
+        live.read_table('dividend', symbols=['600009.SH'], source='tushare')
+
+
+@pytest.mark.parametrize('latest', lake.DIVIDEND_EVENT_DATES)
+def test_dividend_no_announcement_uses_latest_event_date(latest):
+    event_dates = dict.fromkeys(lake.DIVIDEND_EVENT_DATES, '20260828')
+    event_dates[latest] = '20260831'
+    raw = pd.DataFrame([dict(ts_code='600009.SH', end_date='20260630', ann_date=pd.NA,
+                             div_proc='实施', **event_dates)])
+    out = lake._normalize_df('dividend', raw)
+    assert out[['ann_date', 'pit_date']].values.tolist() == [['', '2026-08-31']]
+
+
+@pytest.mark.parametrize('status,imp,expected', [
+    ('实施', '20260825', '2026-08-25'),
+    ('实施', None, '2026-08-28'),
+    ('预案', None, '2026-08-20'),
+    ('实施', '20260810', '2026-08-20'),
+])
+def test_dividend_known_announcement_preserves_visibility(status, imp, expected):
+    raw = pd.DataFrame([dict(ts_code='600519.SH', end_date='20260630', ann_date='20260820',
+                             div_proc=status, imp_ann_date=imp, ex_date='20260828',
+                             record_date='20260827', pay_date='20260831')])
+    assert lake._normalize_df('dividend', raw).pit_date.tolist() == [expected]
+
+
+def test_dividend_duplicate_without_announcement_keeps_later_visibility(tmp_path):
+    early = pd.DataFrame([dict(ts_code='600009.SH', end_date='20260630', ann_date=None,
+                               div_proc='实施', ex_date='20260828', record_date='20260827')])
+    late = early.assign(ex_date='20260831', record_date=None)
+    for frame in (late, early):
+        lake.upsert_table(tmp_path, 'dividend', frame)
+    assert lake.read_table(tmp_path, 'dividend', end_date='20260828').empty
+    assert lake.read_table(tmp_path, 'dividend').pit_date.tolist() == ['2026-08-31']
+
+
+@pytest.mark.parametrize('table,valid,invalid,date_col,expected', [
+    ('financial_pit', dict(statement_type='income', end_date='20260630', ann_date=None,
+                           f_ann_date='20260831', report_type='1', update_flag='1'),
+     {'f_ann_date': None}, 'pit_date', '2026-08-31'),
+    ('namechange', dict(name='ST Sample', start_date='20260831', ann_date=None, end_date=None),
+     {'start_date': ''}, 'start_date', '2026-08-31'),
+    ('industry_pit', dict(src='SW2021', l1_code='801010.SI', l1_name='Sample', in_date='20260831', out_date=None),
+     {'in_date': pd.NA}, 'in_date', '2026-08-31'),
+    ('stock_basic', dict(list_date='20260831', list_status='L', delist_date=None),
+     {'list_date': None}, 'list_date', '2026-08-31'),
+    ('stock_basic', dict(list_date='20260831', list_status='D', delist_date='20261201'),
+     {'delist_date': ''}, 'delist_date', '2026-12-01'),
+])
+def test_historical_records_require_usable_visibility_dates(table, valid, invalid, date_col, expected):
+    raw = pd.DataFrame([dict(valid, ts_code='600009.SH'), {**valid, **invalid, 'ts_code': '600519.SH'}])
+    out = lake._normalize_df(table, raw)
+    assert out[['ts_code', date_col]].values.tolist() == [['600009.SH', expected]]
+    if table == 'financial_pit':
+        assert out.ann_date.tolist() == [expected]
+    with pytest.raises(ValueError, match=f'表 {table} 写入数据为空'):
+        lake._normalize_df(table, raw.iloc[1:])
+
+
+@pytest.mark.filterwarnings('error::FutureWarning')
+def test_concat_tushare_frames_skips_empty_pages_and_preserves_null_columns():
+    first = pd.DataFrame({'ts_code': ['600009.SH'], 'cash_div_tax': [None], 'ann_date': [None]})
+    second = pd.DataFrame({'ts_code': ['600519.SH'], 'cash_div_tax': [0.8], 'ann_date': [None]})
+    empty = pd.DataFrame(columns=['empty_page_only'])
+    out = updater.concat_tushare_frames([first, empty, second])
+    assert out.columns.tolist() == first.columns.tolist()
+    assert out.ts_code.tolist() == ['600009.SH', '600519.SH']
+    assert out.cash_div_tax.isna().tolist() == [True, False]
+    assert out.cash_div_tax.iloc[1] == 0.8
+    assert out.ann_date.isna().all()
+
+
 def test_schema_live_qmt_fields_sort_amount_and_422(tmp_path, monkeypatch):
     monkeypatch.delenv('QUANT_DATA_LAKE_BYPASS', raising=False)
     root = tmp_path / 'lake'

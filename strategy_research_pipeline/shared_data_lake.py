@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -47,7 +48,9 @@ OHLCV_COLUMNS = ('ts_code', 'trade_date', 'open', 'high', 'low', 'close',
                  'pre_close', 'change', 'pct_chg', 'vol', 'amount')
 OHLCV_TABLES = ('daily_raw', 'etf_daily_raw', 'cb_daily_raw', 'index_daily')
 DIVIDEND_PLAN_COLUMNS = ('cash_div_tax', 'cash_div', 'stk_div', 'stk_bo_rate', 'stk_co_rate')
+DIVIDEND_EVENT_DATES = ('imp_ann_date', 'ex_date', 'pay_date', 'record_date', 'div_listdate')
 DAILY_UPDATE_TABLES = ('stock_basic', 'daily_raw', 'adj_factor', 'stk_limit', 'suspend_d', 'daily_basic')
+LOGGER = logging.getLogger(__name__)
 
 # Strictly allowlisted high-frequency core tables (2005..latest, ~2-2.5 GB total in Zstd Parquet)
 CORE_TABLES: dict[str, dict] = {
@@ -70,8 +73,7 @@ CORE_TABLES: dict[str, dict] = {
         'partitioned': False,
         'pk': ('ts_code', 'start_date', 'name'),
         'date_col': 'start_date',
-        'date_cols': ('start_date',),
-        'optional_date_cols': ('end_date', 'ann_date'),
+        'optional_date_cols': ('start_date', 'end_date', 'ann_date'),
         'required_cols': ('ts_code', 'name', 'start_date'),
     },
     'daily_raw': {
@@ -125,8 +127,8 @@ CORE_TABLES: dict[str, dict] = {
         'partitioned': False,
         'pk': ('ts_code', 'end_date', 'ann_date', 'div_proc', 'imp_ann_date', *DIVIDEND_PLAN_COLUMNS),
         'date_col': 'pit_date',
-        'date_cols': ('end_date', 'ann_date'),
-        'optional_date_cols': ('imp_ann_date', 'ex_date', 'pay_date', 'record_date', 'div_listdate'),
+        'date_cols': ('end_date',),
+        'optional_date_cols': ('ann_date', *DIVIDEND_EVENT_DATES),
         'required_cols': ('ts_code', 'end_date', 'ann_date', 'div_proc'),
         'nullable_numeric_cols': ('stk_div', 'stk_bo_rate', 'stk_co_rate', 'cash_div', 'cash_div_tax', 'base_share'),
     },
@@ -135,16 +137,15 @@ CORE_TABLES: dict[str, dict] = {
         'pk': ('ts_code', 'statement_type', 'end_date', 'f_ann_date', 'ann_date',
                'report_type', 'comp_type', 'update_flag'),
         'date_col': 'pit_date',
-        'date_cols': ('end_date', 'ann_date'),
-        'optional_date_cols': ('f_ann_date',),
+        'date_cols': ('end_date',),
+        'optional_date_cols': ('ann_date', 'f_ann_date'),
         'required_cols': ('ts_code', 'statement_type', 'end_date', 'ann_date', 'report_type', 'update_flag'),
     },
     'industry_pit': {
         'partitioned': False,
         'pk': ('src', 'ts_code', 'l1_code', 'in_date'),
         'date_col': 'in_date',
-        'date_cols': ('in_date',),
-        'optional_date_cols': ('out_date',),
+        'optional_date_cols': ('in_date', 'out_date'),
         'required_cols': ('src', 'ts_code', 'l1_code', 'l1_name', 'in_date', 'out_date'),
     },
     'index_daily': {
@@ -315,32 +316,58 @@ def _normalize_df(table: str, df: pd.DataFrame) -> pd.DataFrame:
             price = _coerce_numeric_col(out, col)
             out[col] = price.mask(zero_turnover & price.eq(0), close)
 
-    # Normalize required date columns (real calendar date validation)
-    for dcol in spec.get('date_cols', ()):
-        if dcol in out.columns:
-            if out[dcol].isna().any():
-                raise ValueError(f'表 {table} 必填日期列 {dcol} 存在空值')
-            out[dcol] = out[dcol].map(normalize_iso_date)
-
     # Normalize optional date columns
     for dcol in spec.get('optional_date_cols', ()):
         if dcol in out.columns:
             out[dcol] = out[dcol].map(normalize_optional_iso_date)
 
-    # Compute strict PIT visibility timestamps.
+    # Compute strict PIT visibility timestamps, then remove records with no dated evidence.
+    keep = None
     if table == 'dividend':
+        ann = out['ann_date']
         implementation = out['imp_ann_date']
         if 'ex_date' in out:
             implementation = implementation.mask(
                 implementation.eq('') & out['div_proc'].astype(str).str.strip().eq('实施'),
                 out['ex_date'],
             )
-        out['pit_date'] = out['ann_date'].where(out['ann_date'].ge(implementation), implementation)
+        pit = ann.where(ann.ge(implementation), implementation)
+        missing_ann = ann.eq('')
+        if missing_ann.any():
+            fallback = out.loc[missing_ann, 'imp_ann_date'].copy()
+            for col in DIVIDEND_EVENT_DATES[1:]:
+                if col in out:
+                    candidate = out.loc[missing_ann, col]
+                    fallback = fallback.where(fallback.ge(candidate), candidate)
+            pit.loc[missing_ann] = fallback
+        out['pit_date'] = pit
+        keep = pit.ne('')
 
     if table == 'financial_pit':
-        ann = out['ann_date']
+        ann = out['ann_date'] = out['ann_date'].mask(out['ann_date'].eq(''), out['f_ann_date'])
         out['f_ann_date'] = out['f_ann_date'].mask(out['f_ann_date'].eq(''), ann)
         out['pit_date'] = ann.where(ann.ge(out['f_ann_date']), out['f_ann_date'])
+        keep = out['pit_date'].ne('')
+
+    if table == 'namechange':
+        keep = out['start_date'].ne('')
+    if table == 'industry_pit':
+        keep = out['in_date'].ne('')
+    if table == 'stock_basic':
+        keep = out['list_date'].ne('') & ~(out['list_status'].eq('D') & out['delist_date'].eq(''))
+
+    if keep is not None and not keep.all():
+        LOGGER.warning('表 %s 已剔除 %d 条缺少有效可见日期或资格区间的记录', table, int((~keep).sum()))
+        out = out.loc[keep].copy()
+        if out.empty:
+            raise ValueError(f'表 {table} 写入数据为空')
+
+    # Strictly validate required dates on the remaining records.
+    for dcol in spec.get('date_cols', ()):
+        if dcol in out.columns:
+            if out[dcol].isna().any():
+                raise ValueError(f'表 {table} 必填日期列 {dcol} 存在空值')
+            out[dcol] = out[dcol].map(normalize_iso_date)
 
     # Canonicalize & validate numeric columns (write coerced float64 back to DataFrame)
     for col in spec.get('positive_price_cols', ()):
@@ -423,9 +450,12 @@ def _deduplicate_dividend(frame):
         return frame
     candidates = frame.loc[tied].copy()
     values = candidates.reindex(sorted(candidates.columns), axis=1).fillna('').astype(str)
+    candidates['_fallback_visibility'] = candidates['pit_date'].where(candidates['ann_date'].eq(''), '')
     candidates['_populated'] = values.ne('').sum(axis=1)
     candidates['_tie_break'] = values.apply(lambda row: json.dumps(row.tolist()), axis=1)
-    winners = candidates.sort_values(['_populated', '_tie_break']).drop_duplicates(pk, keep='last')
+    winners = candidates.sort_values(
+        ['_fallback_visibility', '_populated', '_tie_break'],
+    ).drop_duplicates(pk, keep='last')
     return pd.concat([frame.loc[~tied], winners[frame.columns]], ignore_index=True)
 
 
