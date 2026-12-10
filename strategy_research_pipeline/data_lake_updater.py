@@ -57,7 +57,9 @@ DEFAULT_BOOTSTRAP_WORKERS = 4
 REQUIRED_DAILY_TABLES = ('daily_raw', 'adj_factor', 'stk_limit', 'daily_basic')
 SPARSE_EVENT_TABLES = ('suspend_d',)
 HISTORICAL_MASTER_MAX_GAP = 0.005
+HISTORICAL_AUX_MAX_GAP = 0.01
 BEIJING_EXCHANGE_FIRST_SESSION = '2021-11-15'
+BEIJING_ARCHIVE_GAP_END = '2021-12-31'
 B_SHARE_CODE = r'(?:20\d{4}\.SZ|900\d{3}\.(?:SH|BJ))'
 # Tushare backfills the successor codes into the current master and factor series.
 HISTORICAL_CODE_ALIASES = {
@@ -496,6 +498,7 @@ def _validate_daily_coverage(fetched, dates, universe, existing_trades, *, histo
     beijing = universe['ts_code'].str.endswith('.BJ')
     exceptions = []
     for day in dates:
+        historical = day in historical_dates
         mask = universe['list_date'].le(day) & (delist.eq('') | delist.gt(day)) & ~b_share
         if day < BEIJING_EXCHANGE_FIRST_SESSION:
             mask &= ~beijing
@@ -505,17 +508,36 @@ def _validate_daily_coverage(fetched, dates, universe, existing_trades, *, histo
         suspended = suspended_by_date.get(day, set()) & active
         expected = active - suspended
         traded = by_date['daily_raw'].get(day, set())
+        archive_bj = (
+            set(universe.loc[mask & beijing, 'ts_code'])
+            if historical and BEIJING_EXCHANGE_FIRST_SESSION <= day <= BEIJING_ARCHIVE_GAP_END
+            else set()
+        )
         for table in REQUIRED_DAILY_TABLES:
             keys = by_date[table].get(day, set())
             # Auxiliary data can exist for a confirmed full-day suspension with no OHLCV.
             optional = suspended if table != 'daily_raw' else set()
-            reference = traded if day in historical_dates else expected
+            reference = traded if historical else expected
             missing = sorted(reference - keys)
             extra = sorted(keys - reference - optional)
             if missing or extra:
+                # Confirmed omission on the first STAR Market session.
+                eligible = archive_bj
+                if table == 'stk_limit' and day == '2019-07-22':
+                    eligible = eligible | {'688033.SH'}
+                if (historical and table != 'daily_raw' and missing and not extra
+                        and 0 < len(keys) < TUSHARE_PAGE_SIZE
+                        and len(missing) <= HISTORICAL_AUX_MAX_GAP * len(traded)
+                        and eligible.issuperset(missing)):
+                    gap_ratio = len(missing) / len(traded)
+                    LOGGER.warning('历史辅表覆盖差异 %s %s %.3f%% 缺 %s',
+                                   table, day, gap_ratio * 100, missing)
+                    exceptions.append(dict(table=table, trade_date=day, gap_ratio=gap_ratio,
+                                           missing=missing, extra=extra))
+                    continue
                 raise RuntimeError(f'{table} 全市场键覆盖不符，阻断发布：{day} '
                                    f'缺 {len(missing)} {missing[:10]}，越界 {len(extra)} {extra[:10]}')
-        if day in historical_dates:
+        if historical:
             missing = sorted(expected - traded)
             extra = sorted(traded - active)
             gap_ratio = (len(missing) + len(extra)) / max(1, len(expected))

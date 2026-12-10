@@ -161,6 +161,51 @@ def test_schema_historical_coverage_checks_remap_and_each_provider_table(caplog)
         updater._align_historical_codes('stk_limit', conflicting, {day})
 
 
+@pytest.mark.parametrize('day,code,tables', [
+    ('2019-07-22', '688033.SH', ('stk_limit',)),
+    ('2021-11-15', '920045.BJ', ('adj_factor', 'stk_limit', 'daily_basic')),
+])
+def test_historical_auxiliary_gaps_are_audited_only_during_bootstrap(day, code, tables, caplog):
+    codes = [*(f'{number:06}.SZ' for number in range(1, 100)), code]
+    universe = _universe(*codes)
+    universe.loc[universe.ts_code.eq(code), 'list_date'] = day
+    keys = pd.DataFrame({'ts_code': codes, 'trade_date': day})
+    frames = {table: keys.iloc[:-1] if table in tables else keys for table in updater.REQUIRED_DAILY_TABLES}
+
+    exceptions = updater._validate_daily_coverage(frames, [day], universe, set(), historical_dates={day})
+
+    assert exceptions == [
+        dict(table=table, trade_date=day, gap_ratio=0.01, missing=[code], extra=[])
+        for table in tables
+    ]
+    for table in tables:
+        assert f'历史辅表覆盖差异 {table} {day} 1.000% 缺' in caplog.text
+        assert code not in set(frames[table].ts_code)
+        recent = {**dict.fromkeys(updater.REQUIRED_DAILY_TABLES, keys), table: frames[table]}
+        with pytest.raises(RuntimeError, match=rf'{table} .*缺 1'):
+            updater._validate_daily_coverage(recent, [day], universe, set())
+
+
+@pytest.mark.parametrize('day,listed_count,missing_count,extra', [
+    ('2021-11-15', 100, 2, False),  # Two otherwise eligible BJ omissions exceed 1%.
+    ('2021-11-15', 100, 100, False),  # Empty required table.
+    ('2021-11-15', 6001, 1, False),  # Exactly 6000 rows and only one eligible omission.
+    ('2021-11-15', 100, 1, True),  # An eligible omission never excuses an extra key.
+    ('2022-01-04', 100, 1, False),  # Outside the launch-year archive window.
+])
+def test_historical_auxiliary_gaps_outside_exception_abort(day, listed_count, missing_count, extra):
+    codes = [*(f'{number:06}.SZ' for number in range(1, listed_count - 1)), '920045.BJ', '920046.BJ']
+    universe = _universe(*codes)
+    keys = pd.DataFrame({'ts_code': codes, 'trade_date': day})
+    aux = keys.iloc[:-missing_count]
+    if extra:
+        aux = pd.concat([aux, pd.DataFrame([dict(ts_code='689999.SH', trade_date=day)])], ignore_index=True)
+    frames = {**dict.fromkeys(updater.REQUIRED_DAILY_TABLES, keys), 'adj_factor': aux}
+
+    with pytest.raises(RuntimeError, match=rf'adj_factor .*缺 {missing_count} .*越界 {int(extra)}'):
+        updater._validate_daily_coverage(frames, [day], universe, set(), historical_dates={day})
+
+
 def test_schema_bootstrap_first_batch_loads_prior_name_baseline(tmp_path, monkeypatch):
     calls, loaded = [], []
     prior_name = pd.DataFrame([dict(
