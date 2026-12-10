@@ -430,3 +430,94 @@ def test_proxy_zero_mean_oscillation_passes_and_one_sided_drift_rejected():
     assert drift_res['metrics']['drift_ir'] > 0.60
     assert any('单边漂移' in r for r in drift_res['reasons'])
 
+
+def test_post_v1_dual_audit_r1_r2_health_end_to_end(tmp_path):
+    import dual_audit_runner
+    import v1_handoff as handoff
+
+    def make_health_items():
+        return [
+            {'id': i + 1, 'name': name, 'status': 'pass', 'observation': 'ok', 'evidence': 'ledger.csv'}
+            for i, name in enumerate(dual_audit_runner.HEALTH_ITEM_NAMES)
+        ]
+
+    # Case 1: Green path (R1 both PASS -> skip R2 -> 16-item healthcheck -> COMPLETED_PUBLISHED)
+    job = tmp_path / 'sim_pass_green'
+    audit_dir = job / 'dual-audit'
+    audit_dir.mkdir(parents=True)
+    packet = audit_dir / 'r1_blind_packet.txt'
+    packet.write_text('--- frozen blind packet ---\nstrategy=sim_pass_green\n', encoding='utf-8')
+    v1_path = job / 'v1_result.json'
+    handoff.save_json(v1_path, {
+        'name': 'sim_pass_green', 'benchmark_revision': 'V1-R6-20261125',
+        'screening_status': 'PASS', 'evidence_status': 'clear',
+        'start': '2020-01-02', 'end': '2026-12-09', 'years': 6.9,
+        'cagr': 0.18, 'mdd': 0.15, 'volatility': 0.14, 'bucket': '平衡',
+    })
+    handoff.save_json(job / 'config.json', {'codex': 'codex.exe', 'model_overrides': {}})
+    handoff.save_json(job / 'pipeline_state.json', {
+        'version': '4.2', 'candidate': 'sim_pass_green', 'state': 'NEED_WEB_R1', 'history': [],
+        'v1': {'path': 'v1_result.json', 'screening_status': 'PASS', 'evidence_status': 'clear'},
+        'r1': {'path': 'dual-audit/r1_blind_packet.txt', 'sha256': handoff.digest(packet)},
+    })
+
+    calls = []
+
+    def fake_codex(prompt, route):
+        calls.append(('codex', route['effort']))
+        if '16 项' in prompt:
+            return {'items': make_health_items(), 'overall_score': 88, 'summary': '实盘就绪'}
+        return {'verdict': 'PASS', 'key_evidence_complete': True, 'findings': [], 'summary': '无违规'}
+
+    def fake_gemini(prompt, model):
+        calls.append(('gemini', model))
+        if '16 项' in prompt:
+            return {'items': make_health_items(), 'overall_score': 86, 'summary': '稳健可上'}
+        return {'verdict': 'PASS', 'key_evidence_complete': True, 'findings': [], 'summary': '逻辑清晰'}
+
+    st = smooth.run_post_v1_audit(
+        job,
+        routing_overrides={'audit_effort': 'medium'},
+        codex_runner=fake_codex,
+        gemini_runner=fake_gemini,
+    )
+    assert st['state'] == 'COMPLETED_PUBLISHED'
+    assert st['final_report']['conclusion'] == 'PUBLISHABLE'
+    assert st['final_report']['adjudication_tier'] == 'green'
+    assert ('codex', 'medium') in calls
+    final = handoff.read_json(job / 'final_report.json')
+    assert final['r2']['triggered'] is False
+    assert final['health']['items_count'] == 16
+
+    # Case 2: Red path (R1 P0 dispute -> R2 triggered -> P0 confirmed -> STOPPED_AUDIT_FAIL)
+    job_red = tmp_path / 'sim_pass_red'
+    (job_red / 'dual-audit').mkdir(parents=True)
+    p2 = job_red / 'dual-audit' / 'r1_blind_packet.txt'
+    p2.write_text('packet red', encoding='utf-8')
+    handoff.save_json(job_red / 'v1_result.json', {'screening_status': 'PASS', 'cagr': 0.25, 'mdd': 0.10})
+    handoff.save_json(job_red / 'config.json', {'codex': 'codex.exe', 'model_overrides': {}})
+    handoff.save_json(job_red / 'pipeline_state.json', {
+        'version': '4.2', 'candidate': 'sim_pass_red', 'state': 'NEED_WEB_R1', 'history': [],
+        'v1': {'path': 'v1_result.json', 'screening_status': 'PASS', 'evidence_status': 'clear'},
+        'r1': {'path': 'dual-audit/r1_blind_packet.txt', 'sha256': handoff.digest(p2)},
+    })
+
+    def fake_codex_red(prompt, route):
+        if 'R2 交叉质证' in prompt:
+            return {'verdict': 'FAIL', 'resolutions': [{'id': 'F1', 'assessment': 'confirmed', 'evidence': '确认未来函数'}], 'late_p0': [], 'summary': '确认P0'}
+        return {'verdict': 'FAIL', 'key_evidence_complete': True,
+                'findings': [{'id': 'F1', 'severity': 'P0', 'actual_violation': 'yes', 'evidence': '使用收盘价信号同日成交', 'reference': 'replay_strategy.py'}],
+                'summary': '发现P0'}
+
+    def fake_gemini_red(prompt, model):
+        if 'R2 交叉质证' in prompt:
+            return {'verdict': 'FAIL', 'resolutions': [{'id': 'F1', 'assessment': 'confirmed', 'evidence': '复核属实'}], 'late_p0': [], 'summary': '同意驳回'}
+        return {'verdict': 'PASS', 'key_evidence_complete': True, 'findings': [], 'summary': '初看通过'}
+
+    st_red = smooth.run_post_v1_audit(job_red, codex_runner=fake_codex_red, gemini_runner=fake_gemini_red)
+    assert st_red['state'] == 'STOPPED_AUDIT_FAIL'
+    final_red = handoff.read_json(job_red / 'final_report.json')
+    assert final_red['r2']['triggered'] is True
+    assert final_red['conclusion'] == 'NOT_PUBLISHABLE'
+
+

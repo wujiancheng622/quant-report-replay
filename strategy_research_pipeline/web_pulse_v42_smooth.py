@@ -20,6 +20,7 @@ from time import monotonic, time
 
 import account_checks
 import document_extract
+import dual_audit_runner
 import execution_profiles
 import managed_replay
 import model_backends
@@ -411,11 +412,13 @@ Apply non_fatal_edge_policies.json to suspended ex-rights/dividend days, fractio
 shares, missing suspended marks and missing delisting receipts. Use the specified
 deterministic handling and log non_fatal_edge_warnings.json without aborting the
 main replay for qualifying small exceptions. Cross-sectional minor missingness
-tolerance: if <= 2% of universe stocks on a rebalance date lack industry
-classification (e.g. SW2021/CITIC L1) or a non-core auxiliary field, deterministically
-exclude those <= 2% stocks from that cross-section and log the excluded count/ratio in
-non_fatal_edge_warnings.json instead of halting the whole strategy. Keep hard
-accounting, timing and core data failures visible.
+tolerance: if a small fraction of universe stocks on a rebalance date lack CITIC L1
+industry classification (or SW2021 L1), first try falling back to the alternate
+industry taxonomy (SW2021 <-> CITIC) when available; for any remaining <= 5% of
+universe stocks lacking industry classification or a non-core auxiliary field,
+deterministically exclude those <= 5% stocks from that cross-section and log the
+excluded count/ratio in non_fatal_edge_warnings.json instead of halting the whole
+strategy. Keep hard accounting, timing and core data failures visible.
 
 Do not access D:/src/new_policy_test, D:/qr-preflight-20261206, trading ports 8001/8003,
 or formal 163 mail. Do not trade, send email, write outside this candidate, access
@@ -753,18 +756,82 @@ def build_audit(job, state, config=None, routing_overrides=None):
     return 'NEED_WEB_R1'
 
 
-def run_candidate_to_v1(root, candidate, *, retry_blocked=False, routing_overrides=None):
+def run_post_v1_audit(
+    job,
+    *,
+    routing_overrides=None,
+    codex_runner=None,
+    gemini_runner=None,
+):
+    """Continue from NEED_WEB_R1 through R1 blind audit -> conditional R2 -> 16-item healthcheck -> final_report.json."""
+    with state_lease(job, time()) as owner:
+        if owner is None:
+            raise RuntimeError('已有进程处理候选')
+        path = child(job, STATE, file=True)
+        state = json_object(path)
+        if state['state'] != 'NEED_WEB_R1':
+            return state
+        config = json_object(child(job, 'config.json', file=True))
+        audit_route = model_routes(config, routing_overrides)['audit']
+        try:
+            report = dual_audit_runner.run_dual_audit_and_health(
+                job,
+                config,
+                state,
+                audit_route=audit_route,
+                capture_fn=capture,
+                diagnostic_fn=diagnostic,
+                plain_file_fn=plain_file,
+                codex_runner=codex_runner,
+                gemini_runner=gemini_runner,
+            )
+            next_stage = report['final_state']
+            state['final_report'] = dict(
+                path='final_report.json',
+                sha256=handoff.digest(child(job, 'final_report.json', file=True)),
+                conclusion=report['conclusion'],
+                adjudication_tier=report['adjudication_tier'],
+                health=report.get('health'),
+            )
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+                subprocess.SubprocessError) as exc:
+            next_stage = 'BLOCKED_AUDIT'
+            state['error'] = diagnostic(exc)
+        state['history'].append(dict(stage='NEED_WEB_R1', outcome=next_stage,
+                                     at=datetime.now(timezone.utc).isoformat()))
+        state['state'] = next_stage
+        handoff.save_json(path, state, durable=True)
+        return state
+
+
+def run_candidate_to_v1(
+    root,
+    candidate,
+    *,
+    retry_blocked=False,
+    routing_overrides=None,
+    auto_audit=False,
+    codex_runner=None,
+    gemini_runner=None,
+):
     job = job_path(root, candidate)
     state = tick(job, retry_blocked=retry_blocked, routing_overrides=routing_overrides)
     while state['state'] in ACTIVE:
         state = tick(job, routing_overrides=routing_overrides)
+    if auto_audit and state['state'] == 'NEED_WEB_R1':
+        state = run_post_v1_audit(
+            job,
+            routing_overrides=routing_overrides,
+            codex_runner=codex_runner,
+            gemini_runner=gemini_runner,
+        )
     return state
 
 
 MAX_CONCURRENT_WORKERS = 10
 
 
-def run_parallel(root, candidates, *, workers=3, retry_blocked=False, routing_overrides=None):
+def run_parallel(root, candidates, *, workers=3, retry_blocked=False, routing_overrides=None, auto_audit=False):
     """Run multiple independent candidates concurrently (up to MAX_CONCURRENT_WORKERS=10)."""
     unique = list(dict.fromkeys(candidates))
     if not unique:
@@ -772,13 +839,15 @@ def run_parallel(root, candidates, *, workers=3, retry_blocked=False, routing_ov
     max_workers = max(1, min(int(workers), MAX_CONCURRENT_WORKERS, len(unique)))
     results = {}
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        kwargs = dict(retry_blocked=retry_blocked, routing_overrides=routing_overrides)
+        if auto_audit:
+            kwargs['auto_audit'] = True
         futures = {
             pool.submit(
                 run_candidate_to_v1,
                 root,
                 name,
-                retry_blocked=retry_blocked,
-                routing_overrides=routing_overrides,
+                **kwargs,
             ): name
             for name in unique
         }
@@ -845,16 +914,19 @@ def main(argv=None):
     init.add_argument('--data', type=Path)
     model_routing.add_cli_options(init)
     init.add_argument('candidate')
-    for command in ('tick', 'status', 'run-to-v1'):
+    for command in ('tick', 'status', 'run-to-v1', 'run-audit', 'run-full'):
         subcommand = commands.add_parser(command)
         subcommand.add_argument('candidate')
         if command != 'status':
             subcommand.add_argument('--retry-blocked', action='store_true')
+            if command in ('run-to-v1', 'run-full'):
+                subcommand.add_argument('--auto-audit', action='store_true')
             model_routing.add_cli_options(subcommand)
     batch = commands.add_parser('run-batch')
     batch.add_argument('candidates', nargs='+')
     batch.add_argument('--workers', type=int, default=3)
     batch.add_argument('--retry-blocked', action='store_true')
+    batch.add_argument('--auto-audit', action='store_true')
     model_routing.add_cli_options(batch)
     args = parser.parse_args(argv)
     try:
@@ -866,6 +938,7 @@ def main(argv=None):
                 workers=args.workers,
                 retry_blocked=args.retry_blocked,
                 routing_overrides=overrides,
+                auto_audit=args.auto_audit,
             )
             print(json.dumps(results, ensure_ascii=False, indent=2))
             failed = any(
@@ -878,11 +951,16 @@ def main(argv=None):
             state = initialize(job, args)
         elif args.command == 'status':
             state = json_object(child(job, STATE, file=True))
+        elif args.command == 'run-audit':
+            overrides = model_routing.cli_overrides(args)
+            state = run_post_v1_audit(job, routing_overrides=overrides)
         else:
             overrides = model_routing.cli_overrides(args)
             state = tick(job, retry_blocked=args.retry_blocked, routing_overrides=overrides)
-            while args.command == 'run-to-v1' and state['state'] in ACTIVE:
+            while args.command in ('run-to-v1', 'run-full') and state['state'] in ACTIVE:
                 state = tick(job, routing_overrides=overrides)
+            if (args.command == 'run-full' or getattr(args, 'auto_audit', False)) and state['state'] == 'NEED_WEB_R1':
+                state = run_post_v1_audit(job, routing_overrides=overrides)
         print(json.dumps(state, ensure_ascii=False, indent=2))
         return int(state['state'].startswith('BLOCKED_'))
     except (OSError, ValueError, RuntimeError) as exc:
