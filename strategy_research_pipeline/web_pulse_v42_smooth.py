@@ -464,8 +464,11 @@ In THIS session:
    The draft needs signal_timing, execution_and_cost, ledger_reconciliation (all path arrays) and
    v1_readiness (blockers and observations arrays; do not insert ledger_sha256 yourself).
    replay_inputs.json has entrypoint=replay_strategy.py, execution=pipeline-python-v1 and files
-   including all consumed code/data/metadata and data_columns_checked.json. Keep code and evidence
-   independently reviewable. Prefer Parquet for quotes (account_checks supports it).
+   including all consumed code/data/metadata and data_columns_checked.json. NEVER put required
+   scripts/data inside cache directories (.tmp/, .deps/, __pycache__/, .pytest_cache/, .pip-cache/)
+   and NEVER include any path from those cache directories in replay_inputs.json or replay_seal.json
+   (delivery checks reject cache-directory paths). Keep code and evidence independently reviewable.
+   Prefer Parquet for quotes (account_checks supports it).
 4. Write replay_sample_plan.json using the real-data sample contract in
    "{KERNEL/'replay_sample.py'}". Derive expected values independently from inputs (can use
    a separate small script or hand calculation); execute the real engine's
