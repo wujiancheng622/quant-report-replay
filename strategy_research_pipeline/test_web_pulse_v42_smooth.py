@@ -175,6 +175,7 @@ def replay_fixture(work, extra_env, monkeypatch, *, adjustment=0):
             for key, val in extra_env.items():
                 patch.setenv(key, val)
             patch.setattr(lake_adapter.sources, 'tushare_query', lambda api, params, **kwargs: raw)
+            patch.setattr(lake_adapter.sources, 'qmt_fetch_raw_ohlcv', lambda syms, s, e, **kwargs: raw)
             adapter = lake_adapter.LakeAdapter(work)
             frame = adapter.read_table('daily_raw', start_date=quotes['date'].iloc[0],
                                        end_date=quotes['date'].iloc[-1], symbols=[SYMBOL])

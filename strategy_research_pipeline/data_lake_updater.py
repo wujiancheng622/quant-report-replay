@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import argparse
 from calendar import monthrange
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 import json
 import math
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Callable
 import urllib.error
@@ -36,9 +38,32 @@ QMT_BASE_URL = os.environ.get('QMT_MARKET_URL', 'http://127.0.0.1:8002')
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 TUSHARE_TRUNCATION_THRESHOLD = 5000
 TUSHARE_PAGE_SIZE = 6000
+DEFAULT_BOOTSTRAP_RATE_LIMIT = 380
+DEFAULT_BOOTSTRAP_WORKERS = 4
 
 REQUIRED_DAILY_TABLES = ('daily_raw', 'adj_factor', 'stk_limit', 'daily_basic')
 SPARSE_EVENT_TABLES = ('suspend_d',)
+
+
+class _RateLimiter:
+    """Thread-safe pacing limiter capped below Tushare's per-minute ceiling."""
+
+    def __init__(self, calls_per_minute: int = DEFAULT_BOOTSTRAP_RATE_LIMIT):
+        self._interval = 60.0 / max(1, int(calls_per_minute))
+        self._lock = threading.Lock()
+        self._next_ts = 0.0
+
+    def wait(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            if now < self._next_ts:
+                sleep_for = self._next_ts - now
+                self._next_ts += self._interval
+            else:
+                sleep_for = 0.0
+                self._next_ts = now + self._interval
+        if sleep_for > 0:
+            time.sleep(sleep_for)
 
 
 def _http_json(
@@ -95,7 +120,8 @@ def tushare_query(
     fields: str = '',
     timeout: int = 60,
     sleep_s: float = 0.15,
-    max_retries: int = 3,
+    max_retries: int = 5,
+    rate_limiter: _RateLimiter | None = None,
 ) -> pd.DataFrame:
     """Rate-limited deterministic Tushare Pro POST query with bounded transient retries."""
     token = _tushare_token()
@@ -107,12 +133,22 @@ def tushare_query(
     while True:
         page_params = {**params, 'limit': TUSHARE_PAGE_SIZE, 'offset': offset}
         payload = {'api_name': api_name, 'token': token, 'params': page_params, 'fields': fields}
-        body = _post_json(TUSHARE_URL, payload, timeout=timeout, max_retries=max_retries)
-        if body.get('code') != 0:
-            raise RuntimeError(f'Tushare {api_name} 报错(code={body.get("code")}): {body.get("msg")}')
+        body = None
+        for attempt in range(max(1, int(max_retries))):
+            if rate_limiter is not None:
+                rate_limiter.wait()
+            body = _post_json(TUSHARE_URL, payload, timeout=timeout, max_retries=max_retries)
+            if body.get('code') == 0:
+                break
+            msg = str(body.get('msg') or '')
+            rate_hit = any(k in msg for k in ('每分钟', '频率', '频次', '频繁', 'too many', 'rate'))
+            if rate_hit and attempt + 1 < max_retries:
+                time.sleep(min(20.0, 2.0 * (2 ** attempt)))
+                continue
+            raise RuntimeError(f'Tushare {api_name} 报错(code={body.get("code")}): {msg}')
         data = body.get('data') or {}
         cols, items = data.get('fields') or [], data.get('items') or []
-        if sleep_s > 0:
+        if rate_limiter is None and sleep_s > 0:
             time.sleep(sleep_s)
         if len(items) > TUSHARE_PAGE_SIZE:
             raise RuntimeError(f'Tushare {api_name} 分页超出 limit')
@@ -158,6 +194,25 @@ def qmt_fetch_raw_close(
     max_retries: int = 3,
 ) -> pd.DataFrame:
     """Fetch unadjusted raw daily closes from read-only QMT 8002 gateway via GET /api/v1/market_data."""
+    ohlcv = qmt_fetch_raw_ohlcv(symbols, start_iso, end_iso, timeout=timeout, max_retries=max_retries)
+    if ohlcv.empty:
+        return pd.DataFrame(columns=['ts_code', 'trade_date', 'close'])
+    return ohlcv[['ts_code', 'trade_date', 'close']].copy()
+
+
+def qmt_fetch_raw_ohlcv(
+    symbols: list[str],
+    start_iso: str,
+    end_iso: str,
+    *,
+    timeout: int = 30,
+    max_retries: int = 3,
+) -> pd.DataFrame:
+    """Fetch unadjusted raw daily OHLCV from read-only QMT 8002 gateway via GET /api/v1/market_data.
+
+    Volume stays in lots (手) and amount is normalized from CNY to thousand-CNY (千元)
+    to match Tushare daily_raw units.
+    """
     if urllib.parse.urlsplit(QMT_BASE_URL).port != 8002:
         raise ValueError('QMT 行情只允许 8002 端口')
     rows = []
@@ -197,8 +252,22 @@ def qmt_fetch_raw_close(
             if not math.isfinite(c) or c <= 0:
                 continue
             td = _parse_qmt_bar_date(raw_t)
-            rows.append({'ts_code': sym, 'trade_date': td, 'close': c})
-    return pd.DataFrame(rows, columns=['ts_code', 'trade_date', 'close'])
+            o = float(b.get('open', c) if b.get('open') is not None else c)
+            h = float(b.get('high', c) if b.get('high') is not None else c)
+            l = float(b.get('low', c) if b.get('low') is not None else c)
+            vol = float(b.get('volume', b.get('vol', 0.0)) or 0.0)
+            amt_raw = float(b.get('amount', 0.0) or 0.0)
+            rows.append({
+                'ts_code': sym,
+                'trade_date': td,
+                'open': o,
+                'high': h,
+                'low': l,
+                'close': c,
+                'vol': max(0.0, vol),
+                'amount': max(0.0, amt_raw / 1000.0),
+            })
+    return pd.DataFrame(rows, columns=['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'vol', 'amount'])
 
 
 def _chunked_date_ranges(start_iso: str, end_iso: str, *, chunk_years: int = 5) -> list[tuple[str, str]]:
@@ -295,6 +364,8 @@ def run_incremental_update(
     history_start_date: str = '2005-01-01',
     stock_universe: pd.DataFrame | None = None,
     bootstrap_tables: dict[str, pd.DataFrame] | None = None,
+    max_workers: int = 1,
+    rate_limiter: _RateLimiter | None = None,
 ) -> dict:
     """Run transactional incremental update for core daily tables inside an isolated snapshot."""
     del lookback_dates  # All overlapping incoming keys are checked automatically
@@ -302,6 +373,11 @@ def run_incremental_update(
         raise ValueError('trade_dates 不能为空')
     norm_dates = sorted({lake.normalize_iso_date(d) for d in trade_dates})
     summary: dict[str, dict] = {}
+
+    def _call_fetch(api_name: str, params: dict) -> pd.DataFrame:
+        if fetch_fn is tushare_query and rate_limiter is not None:
+            return tushare_query(api_name, params, sleep_s=0.0, rate_limiter=rate_limiter)
+        return fetch_fn(api_name, params)
 
     def _refetch_full_symbol_history(table: str, symbols: list[str]) -> pd.DataFrame:
         api_map = {'daily_raw': 'daily', 'adj_factor': 'adj_factor'}
@@ -313,7 +389,7 @@ def run_incremental_update(
         for sym in symbols:
             sym_frames: list[pd.DataFrame] = []
             for c_start, c_end in chunks:
-                sym_frames.extend(_fetch_symbol_range_recursive(fetch_fn, api_name, sym, c_start, c_end))
+                sym_frames.extend(_fetch_symbol_range_recursive(_call_fetch, api_name, sym, c_start, c_end))
             if not sym_frames:
                 raise RuntimeError(f'全历史重拉 {table} 标的 {sym} 返回空数据，中止事务')
             frames.extend(sym_frames)
@@ -328,15 +404,26 @@ def run_incremental_update(
     ]
 
     fetched_by_table: dict[str, pd.DataFrame] = {}
+    use_pool = fetch_fn is tushare_query and max_workers > 1 and len(norm_dates) > 1
     for table, api_name, is_required in table_apis:
+        def _fetch_one_day(d_iso: str, _api=api_name, _tbl=table):
+            df = _call_fetch(_api, {'trade_date': d_iso.replace('-', '')})
+            if df is not None and not df.empty:
+                clean = lake._normalize_df(_tbl, df)
+                if len(clean) != len(df) or set(clean['trade_date']) != {d_iso}:
+                    raise RuntimeError(f'{_tbl} 返回重复键或未请求交易日，阻断发布：{d_iso}')
+                return d_iso, clean
+            return d_iso, None
+
         frames = []
         missing_dates = []
-        for d_iso in norm_dates:
-            df = fetch_fn(api_name, {'trade_date': d_iso.replace('-', '')})
-            if df is not None and not df.empty:
-                clean = lake._normalize_df(table, df)
-                if len(clean) != len(df) or set(clean['trade_date']) != {d_iso}:
-                    raise RuntimeError(f'{table} 返回重复键或未请求交易日，阻断发布：{d_iso}')
+        if use_pool:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                day_results = list(pool.map(_fetch_one_day, norm_dates))
+        else:
+            day_results = [_fetch_one_day(d_iso) for d_iso in norm_dates]
+        for d_iso, clean in day_results:
+            if clean is not None:
                 frames.append(clean)
             elif is_required:
                 missing_dates.append(d_iso)
@@ -346,7 +433,7 @@ def run_incremental_update(
             )
         if frames:
             fetched_by_table[table] = pd.concat(frames, ignore_index=True)
-    universe = _fetch_stock_universe(fetch_fn) if stock_universe is None else stock_universe
+    universe = _fetch_stock_universe(_call_fetch) if stock_universe is None else stock_universe
 
     # Stage ALL writes + QMT reconciliation inside one isolated generational snapshot transaction
     with lake.staged_transaction(lake_root) as tx:
@@ -436,13 +523,65 @@ def select_recent_open_trade_dates(
     return open_dates[-max(1, int(lookback_open_days)):]
 
 
+def _quarter_periods(start_ymd: str, end_ymd: str) -> list[str]:
+    """Generate quarterly report periods covering [start_year - 1 Q4 .. end_year Q4] for PIT alignment."""
+    s_year = int(start_ymd[:4]) - 1
+    e_year = int(end_ymd[:4])
+    periods = [f'{s_year}1231']
+    for y in range(s_year + 1, e_year + 1):
+        for md in ('0331', '0630', '0930', '1231'):
+            p = f'{y}{md}'
+            if p <= f'{e_year}1231':
+                periods.append(p)
+    return periods
+
+
+def _completed_bootstrap_years(lake_root: Path) -> set[str]:
+    """Return years already committed in an existing valid snapshot's daily_raw partitions."""
+    root = Path(lake_root)
+    if not (root / lake.CURRENT_POINTER_NAME).is_file():
+        return set()
+    verified = lake.verify_manifest(root)
+    if not verified.get('ok'):
+        return set()
+    manifest = verified['manifest']
+    daily_entry = (manifest.get('tables') or {}).get('daily_raw') or {}
+    parts = daily_entry.get('partitions') or {}
+    done: set[str] = set()
+    for year_key, meta in parts.items():
+        if int(meta.get('rows', 0)) > 0:
+            done.add(str(year_key))
+    return done
+
+
 def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tushare_query,
-                  qmt_reconcile_fn=qmt_fetch_raw_close):
-    universe = _fetch_stock_universe(fetch_fn)
+                  qmt_reconcile_fn=qmt_fetch_raw_close, resume: bool = False,
+                  rate_limit: int = DEFAULT_BOOTSTRAP_RATE_LIMIT,
+                  max_workers: int = DEFAULT_BOOTSTRAP_WORKERS):
+    is_live_ts = fetch_fn is tushare_query
+    limiter = _RateLimiter(rate_limit) if is_live_ts else None
+    workers = max(1, int(max_workers)) if is_live_ts else 1
+
+    def _call(api: str, params: dict) -> pd.DataFrame:
+        if is_live_ts and limiter is not None:
+            return tushare_query(api, params, sleep_s=0.0, rate_limiter=limiter)
+        return fetch_fn(api, params)
+
+    universe = _fetch_stock_universe(_call)
+    year_ranges = _chunked_date_ranges(start_date, end_date, chunk_years=1)
+    completed_years = _completed_bootstrap_years(Path(lake_root)) if resume else set()
+    final_year = year_ranges[-1][0][:4] if year_ranges else ''
     results = []
-    for start, end in _chunked_date_ranges(start_date, end_date, chunk_years=1):
+    first_batch_done = bool(completed_years)
+    t_total = time.perf_counter()
+    for start, end in year_ranges:
+        year_label = start[:4]
+        if resume and year_label in completed_years and year_label != final_year:
+            print(f'[bootstrap] {year_label} already committed in snapshot, skipping (resume=True)', flush=True)
+            continue
+        t_year = time.perf_counter()
         interval = {'start_date': start, 'end_date': end}
-        calendars = [fetch_fn('trade_cal', {**interval, 'exchange': exchange})
+        calendars = [_call('trade_cal', {**interval, 'exchange': exchange})
                      for exchange in ('SSE', 'SZSE')]
         if any(calendar.empty for calendar in calendars):
             raise RuntimeError(f'bootstrap 缺少年度交易日历：{start}..{end}')
@@ -453,42 +592,82 @@ def run_bootstrap(lake_root, *, start_date, end_date, index_codes, fetch_fn=tush
         annual = {'trade_cal': [calendar]}
 
         def collect(table, api, params, **columns):
-            frame = fetch_fn(api, params)
+            frame = _call(api, params)
             if frame is not None and not frame.empty:
                 annual.setdefault(table, []).append(frame.assign(**columns))
 
-        first_year = not results
+        def collect_batch(table, api, param_list, **columns):
+            if not param_list:
+                return
+            if workers > 1 and len(param_list) > 1:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    frames = list(pool.map(lambda p: _call(api, p), param_list))
+            else:
+                frames = [_call(api, p) for p in param_list]
+            for frame in frames:
+                if frame is not None and not frame.empty:
+                    annual.setdefault(table, []).append(frame.assign(**columns))
+
+        first_year = not first_batch_done
         if first_year:
             for status in ('Y', 'N'):
                 collect('industry_pit', 'index_member_all', {'is_new': status}, src='SW2021')
         for code in index_codes:
             collect('index_daily', 'index_daily', {**interval, 'ts_code': code})
+            month_params = []
             for month in range(int(start[4:6]), int(end[4:6]) + 1):
                 prefix = f'{start[:4]}{month:02d}'
                 last_day = monthrange(int(start[:4]), month)[1]
-                collect('index_weight', 'index_weight', {'index_code': code,
-                        'start_date': max(start, prefix + '01'), 'end_date': min(end, prefix + str(last_day))})
-        for day in days:
-            params = {'trade_date': day.replace('-', '')}
-            collect('etf_daily_raw', 'fund_daily', params)
-            collect('cb_daily_raw', 'cb_daily', params)
-        active = universe[universe['list_date'] <= days[-1]]
-        if 'delist_date' in active:
-            active = active[(active['delist_date'] == '') | (active['delist_date'] >= days[0])]
-        for code in active['ts_code']:
-            params = {**interval, 'ts_code': code}
-            collect('namechange', 'namechange', params)
-            collect('dividend', 'dividend', params)
-            for api in ('income', 'balancesheet', 'cashflow'):
-                collect('financial_pit', api, params, statement_type=api)
+                month_params.append({
+                    'index_code': code,
+                    'start_date': max(start, prefix + '01'),
+                    'end_date': min(end, prefix + str(last_day)),
+                })
+            collect_batch('index_weight', 'index_weight', month_params)
+        day_params = [{'trade_date': day.replace('-', '')} for day in days]
+        collect_batch('etf_daily_raw', 'fund_daily', day_params)
+        collect_batch('cb_daily_raw', 'cb_daily', day_params)
+        if is_live_ts:
+            # Fast path for live Tushare 5000+: bulk namechange by year, bulk *_vip financials
+            # once across all quarterly periods, and one-shot full-history dividend per symbol.
+            collect('namechange', 'namechange', interval)
+            if first_year:
+                periods = _quarter_periods(year_ranges[0][0], year_ranges[-1][1])
+                for base_api, vip_api in (('income', 'income_vip'),
+                                          ('balancesheet', 'balancesheet_vip'),
+                                          ('cashflow', 'cashflow_vip')):
+                    collect_batch('financial_pit', vip_api, [{'period': p} for p in periods],
+                                  statement_type=base_api)
+                all_codes = sorted(universe['ts_code'].dropna().unique().tolist())
+                collect_batch('dividend', 'dividend', [{'ts_code': c} for c in all_codes])
+        else:
+            active = universe[universe['list_date'] <= days[-1]]
+            if 'delist_date' in active:
+                active = active[(active['delist_date'] == '') | (active['delist_date'] >= days[0])]
+            for code in active['ts_code']:
+                params = {**interval, 'ts_code': code}
+                collect('namechange', 'namechange', params)
+                collect('dividend', 'dividend', params)
+                for api in ('income', 'balancesheet', 'cashflow'):
+                    collect('financial_pit', api, params, statement_type=api)
         tables = {table: pd.concat(frames, ignore_index=True) for table, frames in annual.items()}
-        results.append(run_incremental_update(
+        res = run_incremental_update(
             lake_root, trade_dates=days, fetch_fn=fetch_fn, qmt_reconcile_fn=qmt_reconcile_fn,
             history_start_date=start_date, stock_universe=universe, bootstrap_tables=tables,
-        ))
-    if not results:
+            max_workers=workers, rate_limiter=limiter,
+        )
+        results.append(res)
+        first_batch_done = True
+        print(
+            f'[bootstrap] {year_label} committed snapshot={res["snapshot_id"]} '
+            f'year_elapsed={time.perf_counter() - t_year:.1f}s '
+            f'total_elapsed={time.perf_counter() - t_total:.1f}s',
+            flush=True,
+        )
+    if not results and not completed_years:
         raise RuntimeError('bootstrap 区间内没有可装载的交易日')
-    return dict(ok=True, years=results, snapshot_id=results[-1]['snapshot_id'])
+    final_snap = results[-1]['snapshot_id'] if results else lake.verify_manifest(Path(lake_root))['manifest']['snapshot_id']
+    return dict(ok=True, years=results, snapshot_id=final_snap)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -500,6 +679,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--index-codes', nargs='+', default=['000300.SH', '000905.SH', '000852.SH'])
     parser.add_argument('--lookback-days', type=int, default=5, help='Number of trailing OPEN trading days to refresh.')
     parser.add_argument('--no-qmt-reconcile', action='store_true')
+    parser.add_argument('--resume', action=argparse.BooleanOptionalAction, default=True,
+                        help='Skip already committed years during bootstrap (default: True).')
+    parser.add_argument('--rate-limit', type=int, default=DEFAULT_BOOTSTRAP_RATE_LIMIT,
+                        help='Max Tushare calls per minute during bootstrap (default: 380).')
+    parser.add_argument('--workers', type=int, default=DEFAULT_BOOTSTRAP_WORKERS,
+                        help='Concurrent fetch workers during bootstrap (default: 4).')
     args = parser.parse_args(argv)
 
     if args.mode == 'verify':
@@ -511,7 +696,8 @@ def main(argv: list[str] | None = None) -> int:
     reconcile = None if args.no_qmt_reconcile else qmt_fetch_raw_close
     if args.mode == 'bootstrap':
         res = run_bootstrap(args.lake_root, start_date=args.start_date, end_date=args.end_date,
-                            index_codes=args.index_codes, qmt_reconcile_fn=reconcile)
+                            index_codes=args.index_codes, qmt_reconcile_fn=reconcile,
+                            resume=args.resume, rate_limit=args.rate_limit, max_workers=args.workers)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     open_dates = select_recent_open_trade_dates(date.fromisoformat(args.end_date),

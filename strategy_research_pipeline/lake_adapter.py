@@ -23,6 +23,61 @@ TUSHARE_APIS = {
     'industry_pit': 'index_member_all', 'index_daily': 'index_daily', 'index_weight': 'index_weight',
 }
 
+QMT_OHLCV_TABLES = ('daily_raw', 'etf_daily_raw', 'cb_daily_raw', 'index_daily')
+
+
+def _qmt_fetch_table(table, *, codes, start, end, params):
+    """Fetch a supported table from read-only QMT 8002 gateway.
+
+    Returns (frame, endpoint) when QMT 8002 supports the table and returns schema-valid
+    non-empty data; returns (None, reason) when QMT 8002 lacks the table, lacks required
+    PIT columns, or has missing/unavailable data so callers can fall back to Tushare.
+    """
+    if urlsplit(sources.QMT_BASE_URL).port != 8002:
+        raise ValueError('实时 QMT 只允许 8002 只读行情端口')
+    base = sources.QMT_BASE_URL.rstrip('/')
+    if table in QMT_OHLCV_TABLES:
+        if not (codes and start and end):
+            return None, 'qmt_requires_symbols_and_date_range'
+        frame = sources.qmt_fetch_raw_ohlcv(codes, start, end)
+        if frame.empty:
+            return None, 'qmt_empty_market_data'
+        return frame, '/api/v1/market_data'
+    if table == 'trade_cal':
+        if not (start and end):
+            return None, 'qmt_requires_date_range'
+        exchange = str((params or {}).get('exchange') or 'SSE').upper()
+        market = 'SZ' if exchange in ('SZ', 'SZSE') else 'SH'
+        qs = f'market={market}&start_date={start.replace("-", "")}&end_date={end.replace("-", "")}'
+        body = sources._get_json(f'{base}/api/v1/trading_calendar?{qs}')
+        cal = body.get('calendar') if isinstance(body, dict) else None
+        if not isinstance(cal, list) or not cal:
+            return None, 'qmt_empty_trading_calendar'
+        open_dates = [lake.normalize_iso_date(d) for d in cal]
+        open_dates = [d for d in open_dates if start <= d <= end]
+        if not open_dates:
+            return None, 'qmt_trading_calendar_out_of_range'
+        frame = pd.DataFrame({'exchange': exchange, 'cal_date': open_dates, 'is_open': 1})
+        return frame, '/api/v1/trading_calendar'
+    if table == 'index_weight':
+        index_code = (params or {}).get('index_code') or (codes[0] if len(codes) == 1 else None)
+        if not (index_code and start and end):
+            return None, 'qmt_requires_index_code_and_range'
+        qs = f'index_code={index_code}&start_date={start.replace("-", "")}&end_date={end.replace("-", "")}'
+        body = sources._get_json(f'{base}/api/v1/history/index_weight?{qs}')
+        items = body.get('weights') if isinstance(body, dict) else None
+        if items is None and isinstance(body, dict):
+            items = body.get('data')
+        if not isinstance(items, list) or not items:
+            return None, 'qmt_empty_index_weight'
+        frame = pd.DataFrame(items)
+        if not {'con_code', 'trade_date', 'weight'}.issubset(frame.columns):
+            return None, 'qmt_index_weight_schema_mismatch'
+        if 'index_code' not in frame.columns:
+            frame['index_code'] = index_code
+        return frame, '/api/v1/history/index_weight'
+    return None, 'qmt_unsupported_or_non_pit_table'
+
 
 class LakeAdapter:
     def __init__(self, work=None, *, lake_root=None):
@@ -51,7 +106,7 @@ class LakeAdapter:
             self.snapshot = lake.open_snapshot(root_path)
 
     def read_table(self, table, *, start_date=None, end_date=None, symbols=None,
-                   source='tushare', params=None, fields=''):
+                   source='auto', params=None, fields=''):
         if not self.live:
             return self.snapshot.read_table(table, start_date=start_date, end_date=end_date, symbols=symbols)
         spec = lake.CORE_TABLES[table]
@@ -60,14 +115,36 @@ class LakeAdapter:
         if start and end and start > end:
             raise ValueError('实时数据请求日期倒置')
         codes = list(symbols or ())
-        if source == 'qmt_8002':
-            if table not in ('daily_raw', 'etf_daily_raw', 'cb_daily_raw') or not (codes and start and end):
+        actual_source = source
+        fallback_reason = None
+        frame = None
+        endpoint = ''
+        if source == 'auto':
+            try:
+                qmt_frame, qmt_info = _qmt_fetch_table(
+                    table, codes=codes, start=start, end=end, params=params,
+                )
+                if qmt_frame is not None and not qmt_frame.empty:
+                    frame = qmt_frame
+                    endpoint = qmt_info
+                    actual_source = 'qmt_8002'
+                else:
+                    fallback_reason = str(qmt_info)
+                    actual_source = 'tushare'
+            except Exception as exc:
+                fallback_reason = f'qmt_error:{type(exc).__name__}'
+                actual_source = 'tushare'
+        elif source == 'qmt_8002':
+            if table not in QMT_OHLCV_TABLES or not (codes and start and end):
                 raise ValueError('QMT 8002 仅支持指定标的及区间的原始日线')
             if urlsplit(sources.QMT_BASE_URL).port != 8002:
                 raise ValueError('实时 QMT 只允许 8002 只读行情端口')
-            frame = sources.qmt_fetch_raw_close(codes, start, end)
+            frame = sources.qmt_fetch_raw_ohlcv(codes, start, end)
             endpoint = '/api/v1/market_data'
-        elif source == 'tushare':
+        elif source != 'tushare':
+            raise ValueError('实时读取只允许 auto、tushare 或 qmt_8002')
+
+        if actual_source == 'tushare':
             query = dict(params or {})
             if start and end:
                 query.update(start_date=start.replace('-', ''), end_date=end.replace('-', ''))
@@ -82,8 +159,6 @@ class LakeAdapter:
             frame = pd.concat([sources.tushare_query(api, batch, fields=fields) for batch in batches],
                               ignore_index=True)
             endpoint = api
-        else:
-            raise ValueError('实时读取只允许 tushare 或 qmt_8002')
 
         if codes and 'ts_code' in frame:
             frame = frame[frame['ts_code'].isin(codes)]
@@ -94,10 +169,13 @@ class LakeAdapter:
                 frame = frame[frame[date_col] >= start]
             if end:
                 frame = frame[frame[date_col] <= end]
-        self.fetches.append(dict(source=source, endpoint=endpoint, table=table, rows=len(frame),
-                                 start_date=start, end_date=end,
-                                 fetched_at=datetime.now(timezone.utc).isoformat(),
-                                 sha256=sha256(frame.to_csv(index=False).encode('utf-8')).hexdigest()))
+        fetch_rec = dict(source=actual_source, endpoint=endpoint, table=table, rows=len(frame),
+                         start_date=start, end_date=end,
+                         fetched_at=datetime.now(timezone.utc).isoformat(),
+                         sha256=sha256(frame.to_csv(index=False).encode('utf-8')).hexdigest())
+        if fallback_reason:
+            fetch_rec['fallback_reason'] = fallback_reason
+        self.fetches.append(fetch_rec)
         return frame.reset_index(drop=True)
 
     def write_input(self, relative, frame, *, date_column=None):
