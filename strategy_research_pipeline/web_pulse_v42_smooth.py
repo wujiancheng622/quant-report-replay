@@ -564,7 +564,7 @@ def model_turn(job, work, config, effort, session=None):
         diagnostic_fn=diagnostic,
         plain_file_fn=plain_file,
         session=session,
-        timeout=2400,
+        timeout=3600,
     )
 
 

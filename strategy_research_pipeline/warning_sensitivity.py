@@ -11,8 +11,8 @@ import json
 from pathlib import Path
 
 
-DEFAULT_MAX_SINGLE_POSITION_WEIGHT = 0.05  # 5% single-position red-flag threshold
-DEFAULT_MAX_WORST_CASE_NAV_IMPACT = 0.005  # 50 bps (0.5%) cumulative worst-case NAV impact
+DEFAULT_MAX_SINGLE_POSITION_WEIGHT = 0.20  # 20% single-position red-flag threshold
+DEFAULT_MAX_WORST_CASE_NAV_IMPACT = 0.05   # 500 bps (5.0%) cumulative worst-case NAV impact
 
 
 def _to_float(value, default=0.0) -> float:

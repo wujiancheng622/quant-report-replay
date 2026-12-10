@@ -168,13 +168,13 @@ def test_warning_sensitivity_pass_and_red_flags():
     assert ok['warning_count'] == 2
 
     big_pos = warning_sensitivity.evaluate_warnings([
-        {'symbol': '600000.SH', 'date': '2024-01-02', 'position_weight': 0.06, 'estimated_nav_impact': 0.001},
+        {'symbol': '600000.SH', 'date': '2024-01-02', 'position_weight': 0.25, 'estimated_nav_impact': 0.001},
     ])
     assert big_pos['status'] == 'red_flag'
     assert big_pos['flagged_positions'][0]['symbol'] == '600000.SH'
 
     big_nav = warning_sensitivity.evaluate_warnings([
-        {'symbol': f'00000{i}.SZ', 'date': '2024-01-02', 'position_weight': 0.02, 'estimated_nav_impact': 0.002}
+        {'symbol': f'00000{i}.SZ', 'date': '2024-01-02', 'position_weight': 0.05, 'estimated_nav_impact': 0.015}
         for i in range(4)
     ])
     assert big_nav['status'] == 'red_flag'

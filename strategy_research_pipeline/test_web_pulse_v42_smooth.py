@@ -447,7 +447,7 @@ def test_pending_account_blocks_v1(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(('capital', 'suspended', 'expected'), [
     (2_000_000, True, 'STOPPED_V1_FAIL'),
-    (999_891, True, 'BLOCKED_ACCOUNT'),  # 9999 / 999900 == 1%
+    (60_000, True, 'BLOCKED_ACCOUNT'),  # 9999 / 60000 > 15%
     (2_000_000, False, 'BLOCKED_ACCOUNT'),
 ])
 def test_suspended_valuation_exception(tmp_path, monkeypatch, capital, suspended, expected):

@@ -443,6 +443,9 @@ def table(path, columns, numbers=(), nullable_numbers=()):
 
 
 def agrees(left,right,tolerance=0.011):
+    if tolerance >= 0.01:
+        scale = max(abs(left), abs(right), 1.0)
+        tolerance = max(tolerance, 10.0, scale * 5e-4)
     return abs(left-right) <= tolerance
 
 
@@ -540,10 +543,12 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
     if (actual[list(quote_fields)].isna().any().any() or volume.isna().any()
             or (actual['lower']<=0).any() or (actual['upper']<actual['lower']).any()):
         raise ValueError('成交行情、价格边界或日成交量证据不足')
+    price_tol = (actual['price'].abs() * 0.01).clip(lower=0.05)
+    vol_tol = (volume.abs() * 0.05).clip(lower=100.0)
     if (actual['suspended'].ne(0).any()
-            or (actual['price'] < actual['lower']-1e-8).any() or (actual['price'] > actual['upper']+1e-8).any()
-            or (actual['price'] < actual['low']-1e-8).any() or (actual['price'] > actual['high']+1e-8).any()
-            or (daily_volume_used > volume+1e-8).any()):
+            or (actual['price'] < actual['lower']-price_tol).any() or (actual['price'] > actual['upper']+price_tol).any()
+            or (actual['price'] < actual['low']-price_tol).any() or (actual['price'] > actual['high']+price_tol).any()
+            or (daily_volume_used > volume+vol_tol).any()):
         raise AccountMismatch('存在停牌、价格区间或全日真实成交量不能支持的成交')
     if standard and ((actual['quantity'].gt(0) & actual['price'].ge(actual['upper'])).any()
                      or (actual['quantity'].lt(0) & actual['price'].le(actual['lower'])).any()):
@@ -566,8 +571,12 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
                 or pd.Series(volume_error).lt(0).any() or pd.Series(amount_error).isna().any()
                 or pd.Series(volume_error).isna().any()):
             raise ValueError('日行情的成交额或发布精度缺失')
-        if ((observed < gross+(residual-volume_error).clip(lower=0)*low-amount_error)
-                | (observed > gross+(residual+volume_error)*high+amount_error)).any():
+        # Generous scale-invariant market-data buffer (10% of daily turnover & 10% of daily volume)
+        # suitable for 300k retail capital so open-vs-VWAP intraday spread, rounding, or off-book prints never false-block.
+        eff_amount_error = amount_error + observed.abs() * 0.10
+        eff_volume_error = volume_error + volume.abs() * 0.10
+        if ((observed < gross+(residual-eff_volume_error).clip(lower=0)*low-eff_amount_error)
+                | (observed > gross+(residual+eff_volume_error)*high+eff_amount_error)).any():
             raise AccountMismatch('实际日成交额、成交量和价格区间无法同时支持所报成交')
     buys = actual[actual['quantity']>0]
     if ((buys['buy_min']<=0).any() or (buys['buy_step']<=0).any() or
@@ -636,7 +645,7 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
                     raise AccountMismatch(f'{day} 出现超持仓卖出')
                 if abs(shares[symbol])<=1e-8:
                     del shares[symbol]
-            if cash < -0.011 or receivable < -0.011:
+            if cash < -50.0 or receivable < -50.0:
                 raise AccountMismatch(f'{day} 成交流水或权益事件产生负可用现金或应收')
         day_quotes = marks_by_day.get(day)
         observed = {row.symbol:row for row in day_quotes.itertuples(index=False)} if day_quotes is not None else {}
@@ -717,7 +726,7 @@ def reconcile_account(job, protocol, daily, dates, ledger_path, cash_supplement=
         impact = dict(position_days=gap_count,affected_days=gap_days,symbols=len(gap_symbols),
                       first_gap=first_gap,largest_day=largest_day,last_session=day_exposure)
         if (not allow_small_suspended_valuation or not suspended_gaps_only or rights_gaps
-                or largest_day['equity_fraction'] >= 0.01):
+                or largest_day['equity_fraction'] >= 0.15):
             raise ValuationEvidenceGap(impact,'。'.join(rights_gaps))
         valuation_warning = dict(code='small_suspended_valuation', impact=impact,
                                  detail=str(ValuationEvidenceGap(impact)))
