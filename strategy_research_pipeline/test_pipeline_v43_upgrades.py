@@ -20,25 +20,87 @@ def test_model_routing_defaults_and_pluggable_scope():
     routes = model_routing.load()
     assert model_routing.backend_for(routes['design_review']) == 'codex_cli'
     assert model_routing.backend_for(routes['coding']) == 'codex_cli'
-    assert 'backend' not in routes['audit']
+    assert model_routing.backend_for(routes['audit']) == 'codex_cli'
 
     overridden = model_routing.load({
         'design_review_backend': 'opencode_cli',
         'design_review_model': 'zai-coding-plan/glm-5.4',
         'coding_backend': 'opencode_cli',
         'coding_model': 'zai-coding-plan/glm-5.4',
+        'audit_backend': 'opencode_cli',
+        'audit_model': 'zai-coding-plan/glm-5.4',
+        'audit_effort': 'max',
     })
     assert overridden['design_review']['backend'] == 'opencode_cli'
     assert overridden['design_review']['model'] == 'zai-coding-plan/glm-5.4'
     assert overridden['coding']['backend'] == 'opencode_cli'
     assert overridden['coding']['model'] == 'zai-coding-plan/glm-5.4'
+    assert overridden['audit']['backend'] == 'opencode_cli'
+    assert overridden['audit']['model'] == 'zai-coding-plan/glm-5.4'
+    assert overridden['audit']['effort'] == 'max'
 
 
-def test_model_routing_rejects_audit_backend(tmp_path):
+def test_model_routing_glm54_temp_profile_and_invalid_audit_backend(tmp_path):
+    glm_profile = Path(model_routing.__file__).with_name('model_routing_glm54_temp.json')
+    routes = model_routing.load({'model_config': str(glm_profile)})
+    for stage in ('design_review', 'coding', 'audit'):
+        assert routes[stage]['backend'] == 'opencode_cli'
+        assert routes[stage]['model'] == 'zai-coding-plan/glm-5.4'
+        assert routes[stage]['effort'] == 'max'
+
     bad = tmp_path / 'bad.json'
-    bad.write_text(json.dumps({'audit': {'backend': 'opencode_cli', 'model': 'x', 'effort': 'high'}}), encoding='utf-8')
-    with pytest.raises(ValueError, match='audit 含无效字段'):
+    bad.write_text(json.dumps({'audit': {'backend': 'invalid_cli', 'model': 'x', 'effort': 'high'}}), encoding='utf-8')
+    with pytest.raises(ValueError, match='audit.backend 无效'):
         model_routing.load({'model_config': str(bad)})
+
+
+def test_run_audit_turn_codex_fastpath_vs_opencode_pluggable(tmp_path):
+    fake_codex = tmp_path / 'codex.exe'
+    fake_codex.write_text('', encoding='utf-8')
+    fake_opencode = tmp_path / 'opencode.cmd'
+    fake_opencode.write_text('', encoding='utf-8')
+    seen_codex, seen_opencode = {}, {}
+
+    def fake_capture_codex(command, job, work, *, timeout, prompt=None):
+        seen_codex['command'] = command
+        seen_codex['prompt'] = prompt
+        out = '\n'.join([
+            json.dumps({'type': 'thread.started', 'thread_id': '11111111-2222-3333-4444-555555555555'}),
+            json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '{"verdict":"PASS"}'}}),
+            json.dumps({'type': 'turn.completed'}),
+        ])
+        return SimpleNamespace(stdout=out, stderr='', returncode=0)
+
+    res_c = model_backends.run_audit_turn(
+        backend=model_backends.CODEX_BACKEND,
+        job=tmp_path, work=tmp_path, config={'codex': str(fake_codex)},
+        model='gpt-6.2-sol', effort='high', prompt='audit prompt',
+        capture_fn=fake_capture_codex, diagnostic_fn=lambda x: x, plain_file_fn=Path,
+    )
+    assert res_c['completed'] is True and res_c['backend'] == 'codex_cli'
+    assert '--dangerously-bypass-approvals-and-sandbox' in seen_codex['command']
+    assert 'model_reasoning_effort="high"' in seen_codex['command']
+
+    def fake_capture_opencode(command, job, work, *, timeout, prompt=None, extra_env=None):
+        seen_opencode['command'] = command
+        seen_opencode['extra_env'] = extra_env
+        out = '\n'.join([
+            json.dumps({'type': 'text', 'sessionID': 'ses_audit1', 'part': {'type': 'text', 'text': '{"verdict":"PASS"}'}}),
+            json.dumps({'type': 'step_finish', 'sessionID': 'ses_audit1', 'part': {'reason': 'stop'}}),
+        ])
+        return SimpleNamespace(stdout=out, stderr='', returncode=0)
+
+    res_o = model_backends.run_audit_turn(
+        backend=model_backends.OPENCODE_BACKEND,
+        job=tmp_path, work=tmp_path, config={'opencode': str(fake_opencode)},
+        model='zai-coding-plan/glm-5.4', effort='max', prompt='X' * 7000,
+        capture_fn=fake_capture_opencode, diagnostic_fn=lambda x: x, plain_file_fn=Path,
+    )
+    assert res_o['completed'] is True and res_o['backend'] == 'opencode_cli'
+    assert '-m' in seen_opencode['command'] and 'zai-coding-plan/glm-5.4' in seen_opencode['command']
+    assert '--variant' in seen_opencode['command'] and 'max' in seen_opencode['command']
+    assert '-f' in seen_opencode['command']
+    assert not (tmp_path / '.tmp' / 'opencode_review_prompt.txt').exists()
 
 
 def test_codex_native_command_preserves_all_tuned_flags(tmp_path):

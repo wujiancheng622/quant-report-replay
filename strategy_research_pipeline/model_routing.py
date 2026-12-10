@@ -8,17 +8,18 @@ import re
 
 DEFAULT_CONFIG = Path(__file__).with_name('model_routing_config.json')
 BACKENDS = {'codex_cli', 'opencode_cli'}
-PLUGGABLE_STAGES = {'design_review', 'coding'}
+PLUGGABLE_STAGES = {'design_review', 'coding', 'audit'}
 FIELDS = {
     'design_review': ('backend', 'model', 'effort'),
     'coding': ('backend', 'model', 'effort', 'escalation_effort'),
-    'audit': ('model', 'effort'),
+    'audit': ('backend', 'model', 'effort'),
     'research': ('model', 'effort'),
     'legacy_dual': ('model', 'effort'),
 }
 OPTIONAL_FIELDS = {
     'design_review': {'backend'},
     'coding': {'backend'},
+    'audit': {'backend'},
 }
 OPTIONS = {
     f'{stage}_{field}': (stage, field)

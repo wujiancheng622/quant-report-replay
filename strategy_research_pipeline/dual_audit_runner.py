@@ -222,11 +222,13 @@ def run_dual_audit_and_health(
     if v1_score.get('screening_status') != 'PASS':
         raise ValueError('V1 未 PASS，禁止进入双模型盲审与体检')
 
+    audit_backend = audit_route.get('backend', model_backends.CODEX_BACKEND)
+
     def _call_codex(prompt: str) -> dict:
         if codex_runner is not None:
             return codex_runner(prompt, audit_route)
-        res = model_backends.run_design_review_turn(
-            backend=model_backends.CODEX_BACKEND,
+        res = model_backends.run_audit_turn(
+            backend=audit_backend,
             job=job,
             work=audit_dir,
             config=config,
@@ -239,9 +241,9 @@ def run_dual_audit_and_health(
             timeout=900,
         )
         if not res.get('completed'):
-            raise RuntimeError(f'Codex 审核回合未完成：{res.get("message", "")}')
+            raise RuntimeError(f'独立评审回合({audit_backend})未完成：{res.get("message", "")}')
         data = extract_json_object(res.get('text') or res.get('message', ''))
-        data['_meta'] = {'backend': 'codex_cli', 'model': audit_route['model'],
+        data['_meta'] = {'backend': audit_backend, 'model': audit_route['model'],
                          'effort': audit_route['effort'], 'session': res.get('session')}
         return data
 

@@ -1,7 +1,8 @@
 """Model backend adapters: native Codex fast-path + pluggable OpenCode side-adapter.
 
-Only Stage 2B (design_review) and Stage 3 (coding) support pluggable backends.
-Gemini roles and Stage 5 (audit) remain fixed and untouched.
+Stage 2B (design_review), Stage 3 (coding), and Stage 5 (audit, Codex slot)
+support pluggable backends while keeping native Codex CLI (`codex_cli`) as the
+untouched fast-path whenever Codex is selected. Gemini (`agy_cli`) remains fixed.
 """
 
 from __future__ import annotations
@@ -296,28 +297,58 @@ def run_design_review_turn(
     session: str | None = None,
     timeout: int = 900,
 ) -> dict:
-    """Dispatch a Stage 2B design-review turn via native Codex or pluggable OpenCode."""
+    """Dispatch a Stage 2B design-review or Stage 5 audit turn via native Codex or pluggable OpenCode."""
     if backend == CODEX_BACKEND:
         codex_path = str(plain_file_fn(config['codex']))
         command = build_codex_command(codex_path, work, model, effort, session=session)
-        result = capture_fn(command, job, work, timeout=timeout, prompt=prompt)
-        parsed = parse_codex_jsonl(result.stdout, result.stderr, result.returncode, session=session)
+        try:
+            result = capture_fn(command, job, work, timeout=timeout, prompt=prompt)
+            stdout, stderr, exit_code = result.stdout, result.stderr, result.returncode
+        except subprocess.TimeoutExpired as exc:
+            stdout = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+            stderr, exit_code = f'Codex 会话超过 {timeout} 秒', None
+        parsed = parse_codex_jsonl(stdout, stderr, exit_code, session=session)
     elif backend == OPENCODE_BACKEND:
         opencode_path = resolve_opencode_executable(config)
-        command = build_opencode_command(
-            opencode_path, work, model, effort, session=session,
-            auto_approve=True, prompt_arg=prompt,
-        )
-        try:
-            result = capture_fn(
-                command, job, work, timeout=timeout, prompt=None,
-                extra_env=opencode_max_permission_env(),
+        use_file = len(prompt) > 6000
+        prompt_file = None
+        if use_file:
+            tmp_dir = work / '.tmp'
+            tmp_dir.mkdir(exist_ok=True)
+            prompt_file = tmp_dir / 'opencode_review_prompt.txt'
+            prompt_file.write_text(prompt, encoding='utf-8')
+            command = build_opencode_command(
+                opencode_path, work, model, effort, session=session,
+                auto_approve=True,
+                prompt_arg='Read and execute all instructions in the attached prompt file.',
             )
-        except TypeError:
-            result = capture_fn(command, job, work, timeout=timeout, prompt=None)
-        parsed = parse_opencode_jsonl(result.stdout, result.stderr, result.returncode, session=session)
+            command.extend(['-f', str(prompt_file)])
+        else:
+            command = build_opencode_command(
+                opencode_path, work, model, effort, session=session,
+                auto_approve=True, prompt_arg=prompt,
+            )
+        try:
+            try:
+                result = capture_fn(
+                    command, job, work, timeout=timeout, prompt=None,
+                    extra_env=opencode_max_permission_env(),
+                )
+            except TypeError:
+                result = capture_fn(command, job, work, timeout=timeout, prompt=None)
+            stdout, stderr, exit_code = result.stdout, result.stderr, result.returncode
+        except subprocess.TimeoutExpired as exc:
+            stdout = (exc.stdout or b'').decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+            stderr, exit_code = f'OpenCode 会话超过 {timeout} 秒', None
+        finally:
+            if prompt_file is not None:
+                try:
+                    prompt_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        parsed = parse_opencode_jsonl(stdout, stderr, exit_code, session=session)
     else:
-        raise ValueError(f'不支持的方案评审后端：{backend}')
+        raise ValueError(f'不支持的评审后端：{backend}')
     return dict(
         backend=backend,
         model=model,
@@ -328,6 +359,11 @@ def run_design_review_turn(
         text=parsed['final_text'],
         message=diagnostic_fn(parsed['raw_message']),
     )
+
+
+def run_audit_turn(**kwargs) -> dict:
+    """Dispatch a Stage 5 audit/healthcheck turn (Codex fast-path default, pluggable OpenCode)."""
+    return run_design_review_turn(**kwargs)
 
 
 def resolve_agy_executable(config: dict | None = None) -> str:
