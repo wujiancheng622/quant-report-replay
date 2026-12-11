@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -43,7 +44,8 @@ def test_model_routing_defaults_and_pluggable_scope():
 def test_model_routing_glm54_temp_profile_and_invalid_audit_backend(tmp_path):
     glm_profile = Path(model_routing.__file__).with_name('model_routing_glm54_temp.json')
     routes = model_routing.load({'model_config': str(glm_profile)})
-    expected_efforts = {'design_review': 'high', 'coding': 'high', 'audit': 'max'}
+    assert routes['design_review'] == model_routing.read_config(model_routing.DEFAULT_CONFIG)['design_review']
+    expected_efforts = {'coding': 'high', 'audit': 'max'}
     for stage, expected_effort in expected_efforts.items():
         assert routes[stage]['backend'] == 'opencode_cli'
         assert routes[stage]['model'] == 'zai-coding-plan/glm-5.4'
@@ -235,10 +237,12 @@ def test_scheme_b_runtime_placement_hard_locks_wsl_and_forbids_fallback(tmp_path
         preflight_fn=lambda backend, **kw: {'ok': True},
     )
     assert res['host'] == 'wsl' and res['completed'] is True
-    assert seen['command'][:5] == ['wsl.exe', '-d', 'Ubuntu-24.04', '-u', 'wjc']
+    assert seen['command'][3] == '--wsl-lease'
+    assert re.fullmatch(r'qwl_[0-9a-f]{32}', seen['command'][4])
+    assert seen['command'][5:10] == ['Ubuntu-24.04', 'wjc', '--exec', '/usr/bin/python3', '-B']
     joined = ' '.join(seen['command'])
     assert '/home/wjc/.opencode/bin/opencode' in joined
-    assert 'timeout -k 10s' in joined
+    assert f'run {seen["command"][4]} 2400' in joined
     assert 'env -i' in joined
     assert '/mnt/c/' not in cfg['wsl']['clean_path']
     assert 'PATH=/home/wjc/.venvs/quant-wsl/bin:' in joined
@@ -572,6 +576,56 @@ def test_proxy_zero_mean_oscillation_passes_and_one_sided_drift_rejected():
     assert any('单边漂移' in r for r in drift_res['reasons'])
 
 
+def write_stage45_fixture(job, *, stage='NEED_WEB_R1'):
+    """Create an internally bound Stage 4.5 receipt for audit-focused tests."""
+    import v1_handoff as handoff
+
+    audit = job / 'dual-audit'
+    live = job / 'live_parity'
+    workspace = live / 'workspace'
+    workspace.mkdir(parents=True, exist_ok=True)
+    score = job / 'v1_result.json'
+    packet = audit / 'r1_blind_packet.txt'
+    if not score.exists():
+        handoff.save_json(score, {'screening_status': 'PASS', 'evidence_status': 'clear'})
+    handoff.save_json(job / 'v1_quality.json', {'account_status': 'verified'})
+    handoff.save_json(job / 'implementation.json', {'fixture': job.name})
+    handoff.save_json(audit / 'audit-coverage.json', {'fixture': 'frozen audit coverage'})
+    (job / 'ledger.csv').write_text('date,equity\n2026-12-01,300000\n', encoding='utf-8')
+    (workspace / 'ledger.csv').write_bytes((job / 'ledger.csv').read_bytes())
+    (live / 'v1_result.json').write_bytes(score.read_bytes())
+    provenance = workspace / 'live_data_provenance.json'
+    handoff.save_json(provenance, {'fixture': 'isolated stage 45'})
+    bindings = dict(
+        request_sha256=handoff.digest(job / 'implementation.json'),
+        cache_ledger_sha256=handoff.digest(job / 'ledger.csv'),
+        cache_v1_sha256=handoff.digest(score),
+        live_ledger_sha256=handoff.digest(workspace / 'ledger.csv'),
+        live_v1_sha256=handoff.digest(live / 'v1_result.json'),
+        live_data_provenance=dict(sources=['mock'], input_hashes={'fixture': 'hash'},
+                                  consumed_hashes={'fixture': 'hash'},
+                                  provenance_sha256=handoff.digest(provenance)),
+    )
+    parity = job / 'live_parity_report.json'
+    handoff.save_json(parity, dict(status='PARITY_PASS', passed=True, bindings=bindings,
+                                  metrics=dict(live_v1_status='PASS', live_account_checks_ok=True,
+                                               live_evidence_status='clear')))
+    for name in ('v1_result.json', 'v1_quality.json', 'live_parity_report.json'):
+        (audit / name).write_bytes((job / name).read_bytes())
+    state = dict(version='4.2', candidate=job.name, state=stage, history=[],
+                 ledger=dict(path='ledger.csv', sha256=bindings['cache_ledger_sha256']),
+                 v1=dict(path=score.name, sha256=bindings['cache_v1_sha256'],
+                         screening_status='PASS', evidence_status='clear'),
+                 r1=dict(path='dual-audit/r1_blind_packet.txt', sha256=handoff.digest(packet),
+                         score_sha256=bindings['cache_v1_sha256'],
+                         coverage_sha256=handoff.digest(audit / 'audit-coverage.json')),
+                 live_parity=dict(status='PARITY_PASS', passed=True, path=parity.name, sha256=handoff.digest(parity),
+                                  **{key: bindings[key] for key in (
+                                      'request_sha256', 'live_ledger_sha256', 'live_v1_sha256')}))
+    handoff.save_json(job / 'pipeline_state.json', state)
+    return state
+
+
 def test_post_v1_dual_audit_r1_r2_health_end_to_end(tmp_path):
     import dual_audit_runner
     import v1_handoff as handoff
@@ -596,11 +650,7 @@ def test_post_v1_dual_audit_r1_r2_health_end_to_end(tmp_path):
         'cagr': 0.18, 'mdd': 0.15, 'volatility': 0.14, 'bucket': '平衡',
     })
     handoff.save_json(job / 'config.json', {'codex': 'codex.exe', 'model_overrides': {}})
-    handoff.save_json(job / 'pipeline_state.json', {
-        'version': '4.2', 'candidate': 'sim_pass_green', 'state': 'NEED_WEB_R1', 'history': [],
-        'v1': {'path': 'v1_result.json', 'screening_status': 'PASS', 'evidence_status': 'clear'},
-        'r1': {'path': 'dual-audit/r1_blind_packet.txt', 'sha256': handoff.digest(packet)},
-    })
+    write_stage45_fixture(job)
 
     calls = []
 
@@ -635,24 +685,29 @@ def test_post_v1_dual_audit_r1_r2_health_end_to_end(tmp_path):
     (job_red / 'dual-audit').mkdir(parents=True)
     p2 = job_red / 'dual-audit' / 'r1_blind_packet.txt'
     p2.write_text('packet red', encoding='utf-8')
-    handoff.save_json(job_red / 'v1_result.json', {'screening_status': 'PASS', 'cagr': 0.25, 'mdd': 0.10})
+    handoff.save_json(job_red / 'v1_result.json',
+                      {'screening_status': 'PASS', 'evidence_status': 'clear', 'cagr': 0.25, 'mdd': 0.10})
     handoff.save_json(job_red / 'config.json', {'codex': 'codex.exe', 'model_overrides': {}})
-    handoff.save_json(job_red / 'pipeline_state.json', {
-        'version': '4.2', 'candidate': 'sim_pass_red', 'state': 'NEED_WEB_R1', 'history': [],
-        'v1': {'path': 'v1_result.json', 'screening_status': 'PASS', 'evidence_status': 'clear'},
-        'r1': {'path': 'dual-audit/r1_blind_packet.txt', 'sha256': handoff.digest(p2)},
-    })
+    write_stage45_fixture(job_red)
+
+    def confirmed(evidence):
+        return {'verdict': 'FAIL', 'resolutions': [
+            {'source_reviewer': 'joint', 'finding_id': 'VERDICT_DIFF', 'assessment': 'confirmed',
+             'evidence': evidence},
+            {'source_reviewer': 'codex', 'finding_id': 'F1', 'assessment': 'confirmed',
+             'evidence': evidence},
+        ], 'late_p0': [], 'summary': '确认 P0'}
 
     def fake_codex_red(prompt, route):
         if 'R2 交叉质证' in prompt:
-            return {'verdict': 'FAIL', 'resolutions': [{'id': 'F1', 'assessment': 'confirmed', 'evidence': '确认未来函数'}], 'late_p0': [], 'summary': '确认P0'}
+            return confirmed('确认未来函数')
         return {'verdict': 'FAIL', 'key_evidence_complete': True,
                 'findings': [{'id': 'F1', 'severity': 'P0', 'actual_violation': 'yes', 'evidence': '使用收盘价信号同日成交', 'reference': 'replay_strategy.py'}],
                 'summary': '发现P0'}
 
     def fake_gemini_red(prompt, model):
         if 'R2 交叉质证' in prompt:
-            return {'verdict': 'FAIL', 'resolutions': [{'id': 'F1', 'assessment': 'confirmed', 'evidence': '复核属实'}], 'late_p0': [], 'summary': '同意驳回'}
+            return confirmed('复核属实')
         return {'verdict': 'PASS', 'key_evidence_complete': True, 'findings': [], 'summary': '初看通过'}
 
     st_red = smooth.run_post_v1_audit(job_red, codex_runner=fake_codex_red, gemini_runner=fake_gemini_red)

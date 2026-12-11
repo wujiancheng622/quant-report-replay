@@ -8,14 +8,16 @@ execution halts immediately with RuntimeError (never silently falls back to Wind
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
-from time import monotonic
+from time import monotonic, sleep
 import uuid
 
+from batch_orchestrator import SharedInfrastructureError
 
 DEFAULT_PLACEMENT = Path(__file__).with_name('runtime_placement.json')
 VALID_HOSTS = {'windows', 'wsl'}
@@ -31,6 +33,14 @@ REQUIRED_STAGES = (
     'stage_6_final_adjudication',
 )
 WIN_DRIVE_RE = re.compile(r'^([A-Za-z]):[\\/](.*)$')
+
+
+class OutcomeUnknown(RuntimeError):
+    """The owner has not confirmed that all processes exited."""
+
+
+def new_run_tag():
+    return f'qwl_{uuid.uuid4().hex}'
 
 
 def load_placement(path: Path | str = DEFAULT_PLACEMENT) -> dict:
@@ -100,11 +110,19 @@ def build_wsl_command(
     timeout_seconds: int | None = None,
     extra_env: dict[str, str] | None = None,
     placement: dict | None = None,
+    run_tag: str | None = None,
+    blind_backend: str | None = None,
 ) -> list[str]:
     """Wrap a native Linux command for deterministic, isolated WSL2 execution with orphan cleanup."""
     cfg = placement if placement is not None else load_placement()
     wsl = cfg['wsl']
-    run_tag = f'qwl_{uuid.uuid4().hex}'
+    run_tag = run_tag or new_run_tag()
+    if not re.fullmatch(r'qwl_[0-9a-f]{32}', run_tag):
+        raise ValueError('invalid worker tag')
+    guard = win_to_wsl_path(Path(__file__).with_name('wsl_run_guard.py').resolve())
+    if blind_backend:
+        inner_argv = ['/usr/bin/python3', '-B', guard, 'isolate', run_tag, '0',
+                      work_wsl, blind_backend, wsl['home'], *inner_argv]
     env_pairs = {
         'HOME': wsl['home'],
         'USER': wsl['user'],
@@ -123,10 +141,154 @@ def build_wsl_command(
     return [
         sys.executable, '-B', str(Path(__file__).resolve()), '--wsl-lease', run_tag,
         wsl['distro'], wsl['user'], '--exec', '/usr/bin/python3', '-B',
-        win_to_wsl_path(Path(__file__).with_name('wsl_run_guard.py').resolve()),
+        guard,
         'run' if wsl.get('systemd_scope', True) else 'run-session',
         run_tag, str(max(0, int(timeout_seconds or 0))), work_wsl, *env_cmd, *inner_argv,
     ]
+
+
+def cleanup_wsl(tag):
+    if not tag or not re.fullmatch(r'qwl_[0-9a-f]{32}', tag):
+        return False
+    wsl = load_placement()['wsl']
+    guard = win_to_wsl_path(Path(__file__).with_name('wsl_run_guard.py').resolve())
+    command = ['wsl.exe', '-d', wsl['distro'], '-u', wsl['user'], '--exec',
+               '/usr/bin/python3', '-B', guard, 'cleanup', tag, '0']
+    try:
+        res = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                             timeout=12, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        return res.returncode == 0 and json.loads(res.stdout).get('confirmed_exited') is True
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return False
+
+
+class OwnedProcess:
+    """Keep one process tree attributable until its exit is confirmed."""
+
+    def __init__(self, command, on_started, **kwargs):
+        self.job = None
+        self.process = None
+        if os.name == 'nt':
+            self._start_windows(command, on_started, kwargs)
+        else:
+            self.process = subprocess.Popen(command, start_new_session=True, **kwargs)
+            try:
+                from research_turn import process_identity
+                identity = process_identity(self.process.pid)
+                on_started(self.process.pid, identity['start'] if identity else None)
+            except BaseException:
+                if not self.cleanup():
+                    raise OutcomeUnknown('无法确认回合进程退出')
+                raise
+
+    def _start_windows(self, command, on_started, kwargs):
+        import ctypes as c
+        from ctypes import wintypes as w
+
+        api = self.api = c.WinDLL('kernel32', use_last_error=True)
+        for name, result, arguments in (
+            ('CreateJobObjectW', w.HANDLE, (c.c_void_p, w.LPCWSTR)),
+            ('SetInformationJobObject', w.BOOL, (w.HANDLE, c.c_int, c.c_void_p, w.DWORD)),
+            ('AssignProcessToJobObject', w.BOOL, (w.HANDLE, w.HANDLE)),
+            ('QueryInformationJobObject', w.BOOL, (w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.c_void_p)),
+            ('TerminateJobObject', w.BOOL, (w.HANDLE, w.UINT)),
+            ('GetProcessTimes', w.BOOL, (w.HANDLE, *(c.POINTER(w.FILETIME),) * 4)),
+            ('CloseHandle', w.BOOL, (w.HANDLE,)),
+        ):
+            fn = getattr(api, name)
+            fn.restype, fn.argtypes = result, arguments
+
+        class BasicLimits(c.Structure):
+            _fields_ = [('process_time', c.c_longlong), ('job_time', c.c_longlong), ('flags', w.DWORD),
+                        ('min_working_set', c.c_size_t), ('max_working_set', c.c_size_t),
+                        ('active_limit', w.DWORD), ('affinity', c.c_size_t), ('priority', w.DWORD),
+                        ('scheduling', w.DWORD)]
+
+        class Limits(c.Structure):
+            _fields_ = [('basic', BasicLimits), ('io', c.c_ulonglong * 6),
+                        ('memory', c.c_size_t * 4)]
+
+        self.job = api.CreateJobObjectW(None, None)
+        assigned = False
+        try:
+            limits = Limits()
+            limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not self.job or not api.SetInformationJobObject(self.job, 9, c.byref(limits), c.sizeof(limits)):
+                raise c.WinError(c.get_last_error())
+            flags = kwargs.pop('creationflags', 0) | 0x00000004  # CREATE_SUSPENDED
+            self.process = subprocess.Popen(command, creationflags=flags, **kwargs)
+            handle = w.HANDLE(int(self.process._handle))
+            assigned = bool(api.AssignProcessToJobObject(self.job, handle))
+            stamps = [w.FILETIME() for _ in range(4)]
+            if not assigned or not api.GetProcessTimes(handle, *(c.byref(stamp) for stamp in stamps)):
+                raise c.WinError(c.get_last_error())
+            born = (stamps[0].dwHighDateTime << 32) | stamps[0].dwLowDateTime
+            on_started(self.process.pid, born)
+            resume = c.WinDLL('ntdll').NtResumeProcess
+            resume.argtypes, resume.restype = (w.HANDLE,), c.c_long
+            if resume(handle) != 0:
+                raise OSError('无法启动已登记的 Windows 进程')
+        except BaseException:
+            if assigned:
+                confirmed = self.cleanup()
+            else:
+                try:
+                    if self.process is not None:
+                        self.process.kill()
+                        self.process.wait(timeout=5)
+                    confirmed = True
+                except (OSError, subprocess.TimeoutExpired):
+                    confirmed = False
+                finally:
+                    if self.job:
+                        api.CloseHandle(self.job)
+            if not confirmed:
+                raise OutcomeUnknown('无法确认 Windows 启动失败后的进程退出')
+            raise
+
+    def cleanup(self):
+        if self.job:
+            import ctypes as c
+
+            class Accounting(c.Structure):
+                _fields_ = [('times', c.c_longlong * 4), ('page_faults', c.c_ulong),
+                            ('total', c.c_ulong), ('active', c.c_ulong), ('terminated', c.c_ulong)]
+
+            accounting = Accounting()
+            deadline = monotonic() + 5
+            try:
+                self.api.TerminateJobObject(self.job, 1)
+                while monotonic() < deadline:
+                    if (self.api.QueryInformationJobObject(self.job, 1, c.byref(accounting),
+                                                           c.sizeof(accounting), None)
+                            and accounting.active == 0):
+                        self.process.wait(timeout=1)
+                        return True
+                    sleep(0.05)
+                return False
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+            finally:
+                self.api.CloseHandle(self.job)
+                self.job = None
+        import signal
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            return False
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            self.process.poll()
+            try:
+                os.killpg(self.process.pid, 0)
+            except ProcessLookupError:
+                return True
+            except OSError:
+                return False
+            sleep(0.05)
+        return False
 
 
 def _run_with_windows_lease(tag, distro, user, *command):
@@ -182,13 +344,18 @@ def preflight_wsl(
         timeout_seconds=15,
         placement=cfg,
     )
-    res = runner(
-        cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
-        timeout=20, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-    )
+    try:
+        res = runner(
+            cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
+            timeout=20, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SharedInfrastructureError('wsl', f'WSL2 预检启动失败：{exc}') from exc
     if res.returncode != 0 or 'PREFLIGHT_OK' not in (res.stdout or ''):
         detail = ((res.stdout or '') + '\n' + (res.stderr or '')).strip()[:300]
-        raise RuntimeError(
+        dependency = {11: f'cli:wsl:{backend}', 13: 'qmt:8002'}.get(res.returncode, 'wsl')
+        raise SharedInfrastructureError(
+            dependency,
             f'WSL2 环境硬校验失败（禁止降级回 Windows）：backend={backend} rc={res.returncode} detail={detail}'
         )
     return dict(

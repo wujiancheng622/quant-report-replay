@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from time import sleep
+from uuid import uuid4
 import pandas as pd
 
 import replay_sample
@@ -38,9 +39,7 @@ def read_json(path):
 
 
 def atomic_text(path, content):
-    tmp = path.with_name(f'.{path.name}.tmp')
-    tmp.write_text(content, encoding='utf-8')
-    replace_file(tmp, path)
+    _atomic_write_text(path, content, durable=False)
 
 
 def replace_file(tmp, path):
@@ -55,17 +54,21 @@ def replace_file(tmp, path):
 
 
 def save_json(path, value, *, durable=False):
-    content = json.dumps(value, indent=2, ensure_ascii=False) + '\n'
-    if not durable:
-        atomic_text(path,content)
-        return
-    tmp = path.with_name(f'.{path.name}.tmp')
-    with tmp.open('w',encoding='utf-8') as stream:
-        stream.write(content)
-        stream.flush()
-        os.fsync(stream.fileno())
-    replace_file(tmp, path)
-    if os.name!='nt':
+    _atomic_write_text(path, json.dumps(value, indent=2, ensure_ascii=False) + '\n', durable=durable)
+
+
+def _atomic_write_text(path, content, *, durable):
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{uuid4().hex}.tmp')
+    try:
+        with tmp.open('x', encoding='utf-8') as stream:
+            stream.write(content)
+            if durable:
+                stream.flush()
+                os.fsync(stream.fileno())
+        replace_file(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    if durable and os.name != 'nt':
         directory = os.open(path.parent,os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory)

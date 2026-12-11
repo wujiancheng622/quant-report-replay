@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -15,11 +15,12 @@ import shutil
 import stat
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Lock, Thread
 from time import monotonic, time
 from uuid import uuid4
 
 import account_checks
+import batch_orchestrator as batch
 import document_extract
 import dual_audit_runner
 import execution_profiles
@@ -30,10 +31,11 @@ import model_routing
 import pandas as pd
 import proxy_and_window_gate
 import runner
+import runtime_placement
 import v1_handoff as handoff
 import warning_sensitivity
 from web_pulse_orchestrator import (
-    FORBIDDEN, Hold, config_scan, filtered_env, state_lease,
+    FORBIDDEN, Hold, config_scan, filtered_env, has_unconfirmed_attempts, state_lease,
 )
 
 KERNEL = Path(__file__).resolve().parent
@@ -48,6 +50,12 @@ STATE = 'pipeline_state.json'
 ACTIVE = (S1, S2, S3, S4)
 OUTPUTS = ('ledger.csv', 'trades.csv', 'positions.csv', 'account_evidence.json')
 CACHE_DIRECTORIES = frozenset({'.deps', '.tmp', '__pycache__', '.pytest_cache', '.pip-cache'})
+REPAIR_DELIVERABLES = (
+    'protocol.json', 'freeze_receipt.json', 'data_columns_checked.json', 'replay_strategy.py',
+    'replay_inputs.json', 'replay_seal.json', 'replay_sample_plan.json', 'replay_sample_freeze.json',
+    'replay_sample_result.json',
+)
+REPAIR_DEADLINE = 600
 SECRET = re.compile(
     r'(?i)\b(?:sk-[\w-]{12,}|xox[a-z]-[\w-]{12,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]+)'
     r'|(?:bearer\s+|(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password)'
@@ -505,11 +513,30 @@ In THIS session:
 """
 
 
+class MissingOrdinaryDeliverables(ValueError):
+    def __init__(self, names):
+        self.names = tuple(names)
+        super().__init__('缺普通交付件：' + ', '.join(self.names))
+
+
 def ready(work, candidate, mounted):
     validate_tree(work)
     verify_mounted(work, mounted)
     if any(child(work, name).exists() for name in OUTPUTS):
         raise ValueError('Stage 2 提前产生正式输出')
+    missing = []
+    for name in REPAIR_DELIVERABLES:
+        path = child(work, name)
+        if path.exists():
+            plain_file(path)
+            if path.suffix == '.json' and not json_object(path):
+                raise ValueError(f'交付件 JSON 为空：{name}')
+        else:
+            missing.append(name)
+    if missing:
+        if not {'protocol.json', 'freeze_receipt.json'}.intersection(missing):
+            handoff.check_research_freeze(work, candidate)
+        raise MissingOrdinaryDeliverables(missing)
     columns = json_object(child(work, 'data_columns_checked.json', file=True))
     if not columns:
         raise ValueError('缺数据列与单位的核对结果')
@@ -561,13 +588,214 @@ def environment(job, work, *, for_model=False):
     return env
 
 
-def capture(command, job, work, *, timeout, prompt=None, extra_env=None):
+def capture(command, job, work, *, timeout, prompt=None, extra_env=None, attempt=None, monitor=False):
     env = environment(job, work, for_model=(prompt is not None or extra_env is not None))
     if extra_env:
         env.update(extra_env)
+    if attempt is not None or monitor:
+        return capture_model(command, work, env, timeout, prompt, attempt=attempt, monitor=monitor)
     return subprocess.run(command, cwd=work, env=env,
                           input=prompt, capture_output=True, encoding='utf-8',
                           errors='replace', timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def _stream_model(process, payload, timeout, started):
+    lock, wake = Lock(), Event()
+    streams = [bytearray(), bytearray()]
+    finished = [False, False, False]
+    first, latest, max_silence = None, started, 0.0
+    stalled = False
+    try:
+        threshold = float(os.environ.get('V42_MODEL_STALL_TIMEOUT_SEC', '900'))
+        if not 0 < threshold < float('inf'):
+            threshold = 900.0
+    except ValueError:
+        threshold = 900.0
+    abort = os.environ.get('V42_ENABLE_STALL_ABORT') == '1'
+    # A dedicated, complete stderr line is the only out-of-band inactivity event.
+    inactive = False
+
+    def write():
+        try:
+            if payload:
+                process.stdin.write(payload)
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                process.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
+            with lock:
+                finished[0] = True
+            wake.set()
+
+    def drain(index, pipe):
+        nonlocal first, latest, max_silence, inactive
+        tail = b''
+        try:
+            while chunk := pipe.read1(4096):
+                streams[index].extend(chunk)
+                now = monotonic()
+                with lock:
+                    if first is None:
+                        first = now
+                    max_silence = max(max_silence, now - latest)
+                    latest = now
+                    if index == 1:
+                        parts = (tail + chunk).split(b'\n')
+                        tail = parts.pop()[-256:]
+                        inactive |= any(line.rstrip(b'\r') == b'QUANT_MODEL_INACTIVE' for line in parts)
+                wake.set()
+        except OSError:
+            pass
+        finally:
+            pipe.close()
+            with lock:
+                finished[index + 1] = True
+            wake.set()
+
+    threads = [Thread(target=write, daemon=True),
+               Thread(target=drain, args=(0, process.stdout), daemon=True),
+               Thread(target=drain, args=(1, process.stderr), daemon=True)]
+    for thread in threads:
+        thread.start()
+    timed_out = False
+    while True:
+        now = monotonic()
+        with lock:
+            silence = now - latest
+            max_silence = max(max_silence, silence)
+            if all(finished) and process.poll() is not None:
+                break
+            timed_out = now - started >= timeout
+            stalled = inactive or (abort and silence >= threshold)
+        if timed_out or stalled:
+            break
+        wake.wait(min(0.05, max(0, timeout - (now - started))))
+        wake.clear()
+    with lock:
+        observation = dict(stall_observed=max_silence >= threshold or stalled, max_silence_sec=max_silence,
+                           first_byte_sec=None if first is None else first - started,
+                           silence_threshold_sec=threshold)
+    return streams, threads, observation, stalled, timed_out
+
+
+def capture_model(command, work, env, timeout, prompt, *, attempt, monitor):
+    started = monotonic()
+    on_started = (lambda pid, born: attempt.update(pid=pid, creation_time=born, cleanup_state='running')
+                  if attempt else None)
+    try:
+        owned = runtime_placement.OwnedProcess(
+            command, on_started, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+    except OSError as exc:
+        if attempt and work.is_dir():
+            raise batch.SharedInfrastructureError(attempt.dependency, diagnostic(exc)) from exc
+        raise
+    process = owned.process
+    payload = None if prompt is None else prompt.encode('utf-8')
+    threads = []
+    observation = None
+    timed_out = stalled = False
+    try:
+        if monitor:
+            streams, threads, observation, stalled, timed_out = _stream_model(process, payload, timeout, started)
+        else:
+            try:
+                streams = process.communicate(payload, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                streams, timed_out = (exc.stdout or b'', exc.stderr or b''), True
+        code = process.poll()
+    finally:
+        try:
+            if attempt:
+                attempt.update(cleanup_state='pending', stalled=stalled, observation=observation)
+        finally:
+            confirmed = owned.cleanup()
+            if attempt and attempt.run_tag and (not confirmed or process.returncode != 0 or timed_out or stalled):
+                confirmed = runtime_placement.cleanup_wsl(attempt.run_tag) and confirmed
+            if not confirmed:
+                raise runtime_placement.OutcomeUnknown('无法确认所属进程树退出')
+            if attempt:
+                attempt.update(cleanup_state='confirmed')
+    for thread in threads:
+        thread.join(timeout=1)
+    for pipe in (process.stdin, process.stdout, process.stderr):
+        if not pipe.closed and not any(thread.is_alive() for thread in threads):
+            pipe.close()
+    stdout, stderr = (stream.decode('utf-8', errors='replace') for stream in streams)
+    result = subprocess.CompletedProcess(command, None if stalled or timed_out else code, stdout, stderr)
+    result.confirmed_exited = confirmed
+    result.stalled = stalled
+    if observation is not None:
+        result.observation = observation
+    return result
+
+
+class ActiveAttempts:
+    def __init__(self, job, state):
+        self.path = child(job, STATE, file=True)
+        self.state = state
+        self.lock = Lock()
+
+    def invoke(self, step, route, host, callback, *, coding=False, monitor=False, before_start=None):
+        controller = batch.CONTROLLER.get()
+        dependencies = batch.model_dependencies(route, host, coding=coding)
+        if controller:
+            controller.admit(route, dependencies)
+        attempt_id = uuid4().hex
+        tag = runtime_placement.new_run_tag() if host == 'wsl' else None
+        record = dict(step_key=step, pid=None, creation_time=None, host=host,
+                      wsl_run_tag=tag, started_ts=time(), cleanup_state='pending')
+        with self.lock:
+            self.state.setdefault('active_attempts', {})[attempt_id] = record
+            handoff.save_json(self.path, self.state, durable=True)
+
+        def update(**fields):
+            with self.lock:
+                record.update(fields)
+                handoff.save_json(self.path, self.state, durable=True)
+
+        class Owner:
+            run_tag = tag
+            dependency = dependencies[0]
+
+        owner = Owner()
+        owner.update = update
+
+        def capture_fn(*args, **kwargs):
+            if controller:
+                controller.admit(route, dependencies)
+            return capture(*args, **kwargs, attempt=owner, monitor=monitor)
+
+        keep = False
+        try:
+            if before_start:
+                before_start()
+            result = callback(capture_fn, tag)
+            if result.get('confirmed_exited') is False:
+                raise runtime_placement.OutcomeUnknown('回合退出尚未确认')
+            if result.get('quota_limited'):
+                details = controller.note_quota(route, result) if controller else batch.quota_result(route, result)
+                return {**result, **details}
+            if controller and result.get('exit_code') == 0 and result.get('completed') is True:
+                controller.success(dependencies[0])
+            return result
+        except runtime_placement.OutcomeUnknown:
+            keep = True
+            update(cleanup_state='pending')
+            raise
+        except batch.SharedInfrastructureError as exc:
+            if controller:
+                controller.failure(exc.dependency)
+            raise
+        finally:
+            if not keep:
+                with self.lock:
+                    self.state['active_attempts'].pop(attempt_id)
+                    handoff.save_json(self.path, self.state, durable=True)
 
 
 def mount_kernel(work):
@@ -594,18 +822,21 @@ def mount_kernel(work):
 
 
 def model_turn(job, work, config, effort, session=None):
-    import runtime_placement
     route = model_routes(config)['coding']
     model = config.get('resolved_coding_model') or route['model']
     backend = config.get('resolved_coding_backend') or route.get('backend', model_backends.CODEX_BACKEND)
     host = config.get('execution_host') or runtime_placement.require_stage_host('stage_3_coding')
     folder = '.kernel/' if host == 'wsl' else (str(work/'.kernel') + os.sep)
-    prompt = session_prompt(job, work).replace(str(KERNEL) + os.sep, folder)
+    repair = config.get('repair_prompt')
+    prompt = repair or session_prompt(job, work).replace(str(KERNEL) + os.sep, folder)
     if host == 'wsl':
         prompt = prompt.replace(str(work), '.')
-    if session:
+    if session and not repair:
         prompt = ('Continue in the same workspace and preserve the frozen protocol. '
                   'Complete any missing implementation and micro-sample evidence.\n\n' + prompt)
+    kwargs = {}
+    if config.get('run_tag'):
+        kwargs['run_tag'] = config['run_tag']
     return model_backends.run_coding_turn(
         backend=backend,
         job=job,
@@ -614,21 +845,43 @@ def model_turn(job, work, config, effort, session=None):
         model=model,
         effort=effort,
         prompt=prompt,
-        capture_fn=capture,
+        capture_fn=config.get('turn_capture', capture),
         diagnostic_fn=diagnostic,
         plain_file_fn=plain_file,
         session=session,
-        timeout=5400,
+        timeout=REPAIR_DEADLINE if repair else 5400,
+        **kwargs,
     )
 
 
+def repair_fingerprints(work, missing):
+    """Bind the existing controller-visible freeze and every present sealed input."""
+    stable = {}
+    for name in ('protocol.json', 'freeze_receipt.json', 'replay_inputs.json', 'replay_seal.json'):
+        path = child(work, name)
+        if path.is_file():
+            stable[name] = handoff.digest(delivery_file(work, name))
+    if 'replay_seal.json' in stable:
+        sealed = json_object(child(work, 'replay_seal.json', file=True))['files']
+        for name, token in sealed.items():
+            if name not in missing:
+                if handoff.digest(delivery_file(work, name)) != token:
+                    raise ValueError(f'补交前封存回放输入指纹失配：{name}')
+                stable[name] = token
+    return stable
+
+
 def implement(job, config, state, routing_overrides=None):
-    route = model_routes(config, routing_overrides)['coding']
-    backend = route.get('backend', model_backends.CODEX_BACKEND)
+    route = model_backends.resolve_route({'backend': model_backends.CODEX_BACKEND,
+                                         **model_routes(config, routing_overrides)['coding']})
+    backend = route['backend']
+    host = config.get('execution_host') or runtime_placement.require_stage_host('stage_3_coding')
     model_config = {
         **config,
         'resolved_coding_model': route['model'],
         'resolved_coding_backend': backend,
+        'execution_host': host,
+        'quota_route': route,
     }
     work, mounted = mount_inputs(job, config)
     verify_mounted(work, mounted)
@@ -636,31 +889,87 @@ def implement(job, config, state, routing_overrides=None):
     state.pop('sandbox', None)
     state['execution_mode'] = 'live_env'
     attempts = state.setdefault('attempts', [])
-    for effort in dict.fromkeys((route['effort'], route['escalation_effort'])):
-        if any(item['effort'] == effort
-               and item.get('model', route['model']) == route['model']
-               and item.get('backend', model_backends.CODEX_BACKEND) == backend
-               for item in attempts):
-            continue
-        session = attempts[-1].get('session') if attempts else state.get('resume_session')
-        attempt = model_turn(job, work, model_config, effort, session)
-        attempt['model'] = route['model']
-        attempt['backend'] = backend
-        attempts.append(attempt)
-        if attempt.get('quota_limited'):
-            state['quota_limited'] = True
-            state['error'] = f"模型额度/频控受限（可稍后 --retry-blocked 续跑）：{attempt.get('quota_reason') or attempt.get('message', '')}"
+    manager = ActiveAttempts(job, state)
+    binding = dict(backend=backend, account_profile=batch.quota_bucket(route)[1],
+                   exec_host=host, workspace_dir=str(work.resolve()))
+    session = None
+    previous = attempts[-1] if attempts else state.pop('resume_attempt', {})
+    state.pop('resume_session', None)
+    if previous.get('session_binding') == binding:
+        session = previous.get('session')
+
+    def turn(effort, session, *, missing=None):
+        def call(capture_fn, tag):
+            relevant = dict(model_config, turn_capture=capture_fn, run_tag=tag)
+            if missing:
+                relevant['repair_prompt'] = (
+                    'Complete only the missing ordinary delivery files in the current workspace. '
+                    'Preserve the frozen protocol and inputs. Missing files: ' + ', '.join(missing)
+                )
+            return model_turn(job, work, relevant, effort, session)
+
+        def consume_repair_budget():
+            state['repair_turns_used'] = 1
             handoff.save_json(child(job, STATE), state, durable=True)
-            return 'QUOTA_PAUSED'
+
+        result = manager.invoke(
+            'coding_repair' if missing else f'coding_{effort}', {**route, 'effort': effort}, host, call,
+            coding=True, monitor=missing is None, before_start=consume_repair_budget if missing else None,
+        )
+        result.pop('text', None)
+        result.update(model=route['model'], backend=backend, effort=effort, session_binding=binding)
+        attempts.append(result)
+        if result.get('quota_limited'):
+            raise batch.QuotaPaused({key: result[key] for key in (
+                'quota_limited', 'backend', 'account_profile', 'limit_scope', 'resets_at', 'quota_reason')})
+        return result
+
+    def assess(attempt):
+        if attempt.get('finish_reason') == 'length':
+            raise ValueError(attempt.get('message') or '模型输出达到 length 上限')
+        request = ready(work, job.name, mounted)
+        handoff.save_json(child(job, 'implementation.json'), request, durable=True)
+
+    efforts = list(dict.fromkeys(
+        model_backends.resolve_route({**route, 'effort': effort})['effort']
+        for effort in (route['effort'], route['escalation_effort'])
+    ))
+    for effort in efforts:
+        attempt = next((item for item in attempts if item.get('effort') == effort
+                        and item.get('model') == route['model'] and item.get('session_binding') == binding), None)
+        if attempt is None:
+            attempt = turn(effort, session)
+        session = attempt.get('session')
         try:
-            request = ready(work, job.name, mounted)
-            handoff.save_json(child(job, 'implementation.json'), request, durable=True)
+            assess(attempt)
+        except MissingOrdinaryDeliverables as exc:
+            attempt['readiness_error'] = diagnostic(exc)
+            if (effort == efforts[-1] and attempt.get('exit_code') == 0
+                    and attempt.get('completed') is True and attempt.get('confirmed_exited') is True
+                    and session and set(exc.names).issubset(REPAIR_DELIVERABLES)
+                    and state.get('repair_turns_used', 0) < 1):
+                verify_mounted(work, mounted)
+                frozen = repair_fingerprints(work, exc.names)
+                repair = turn(effort, session, missing=exc.names)
+                if any(handoff.digest(delivery_file(work, name)) != sha for name, sha in frozen.items()):
+                    raise ValueError('短补交改动了已冻结输入')
+                try:
+                    assess(repair)
+                except MissingOrdinaryDeliverables as remaining:
+                    repair['readiness_error'] = state['error'] = diagnostic(remaining)
+                    state['repair_budget_exhausted'] = True
+                    return 'FINISHED_UNVERIFIED'
+                return S3
+            if state.get('repair_turns_used', 0) >= 1:
+                state['repair_budget_exhausted'] = True
+                state['error'] = attempt['readiness_error']
+                return 'FINISHED_UNVERIFIED'
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             attempt['readiness_error'] = diagnostic(exc)
-            handoff.save_json(child(job, STATE), state, durable=True)
         else:
             return S3
-    state['error'] = attempts[-1].get('readiness_error', attempts[-1]['message'])
+        handoff.save_json(child(job, STATE), state, durable=True)
+    state['error'] = attempts[-1].get('readiness_error') or attempts[-1].get('message')
     return 'BLOCKED_IMPLEMENTATION'
 
 
@@ -1057,7 +1366,8 @@ def build_audit(job, state, config=None, routing_overrides=None):
     for name in ('v1_result.json', 'v1_quality.json', 'live_parity_report.json'):
         shutil.copyfile(child(job, name, file=True), child(audit, name))
     state['r1'] = dict(path=packet.relative_to(job).as_posix(), sha256=handoff.digest(packet),
-                       score_sha256=handoff.digest(score), model=route['model'], effort=route['effort'])
+                       score_sha256=handoff.digest(score), model=route['model'], effort=route['effort'],
+                       coverage_sha256=handoff.digest(child(audit, 'audit-coverage.json', file=True)))
     live_parity_gate.validate_live_parity_receipt(job, state)
     return 'NEED_WEB_R1'
 
@@ -1066,6 +1376,7 @@ def run_post_v1_audit(
     job,
     *,
     routing_overrides=None,
+    retry_blocked=False,
     codex_runner=None,
     gemini_runner=None,
 ):
@@ -1075,23 +1386,29 @@ def run_post_v1_audit(
             raise RuntimeError('已有进程处理候选')
         path = child(job, STATE, file=True)
         state = json_object(path)
-        if state['state'] != 'NEED_WEB_R1':
+        if block_unconfirmed(state, path):
             return state
-        config = json_object(child(job, 'config.json', file=True))
-        routes = model_routes(config, routing_overrides)
-        audit_route = routes['audit']
-        audit_config = {**config, 'gemini_route': routes.get('gemini') or {}}
+        stage = state['state']
+        if not audit_eligible(stage, retry_blocked):
+            return state
+        if stage != 'NEED_WEB_R1':
+            state.setdefault('recoveries', []).append(dict(state=stage, error=state.pop('error', None)))
+        clear_quota(state)
         try:
+            config = json_object(child(job, 'config.json', file=True))
+            routes = model_routes(config, routing_overrides)
+            audit_config = {**config, 'gemini_route': routes.get('gemini') or {}}
             report = dual_audit_runner.run_dual_audit_and_health(
                 job,
                 audit_config,
                 state,
-                audit_route=audit_route,
+                audit_route=routes['audit'],
                 capture_fn=capture,
                 diagnostic_fn=diagnostic,
                 plain_file_fn=plain_file,
                 codex_runner=codex_runner,
                 gemini_runner=gemini_runner,
+                invoke=ActiveAttempts(job, state).invoke,
             )
             next_stage = report['final_state']
             state['final_report'] = dict(
@@ -1101,15 +1418,69 @@ def run_post_v1_audit(
                 adjudication_tier=report['adjudication_tier'],
                 health=report.get('health'),
             )
+        except batch.QuotaPaused as exc:
+            state.update(exc.result, error=diagnostic(exc))
+            next_stage = 'QUOTA_PAUSED_AUDIT'
+        except runtime_placement.OutcomeUnknown as exc:
+            next_stage = 'OUTCOME_UNKNOWN'
+            state['error'] = diagnostic(exc)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
                 subprocess.SubprocessError) as exc:
             next_stage = 'BLOCKED_AUDIT'
             state['error'] = diagnostic(exc)
-        state['history'].append(dict(stage='NEED_WEB_R1', outcome=next_stage,
-                                     at=datetime.now(timezone.utc).isoformat()))
-        state['state'] = next_stage
-        handoff.save_json(path, state, durable=True)
+        commit_transition(path, state, next_stage)
         return state
+
+
+AUDIT_RETRY = {'QUOTA_PAUSED_AUDIT', 'BLOCKED_AUDIT'}
+CODING_RETRY = {'BLOCKED_S2', 'BLOCKED_IMPLEMENTATION', 'QUOTA_PAUSED', 'FINISHED_UNVERIFIED'}
+AUDIT_OUTCOMES = {'COMPLETED_PUBLISHED', 'STOPPED_AUDIT_FAIL', 'QUOTA_PAUSED_AUDIT',
+                  'BLOCKED_AUDIT', 'OUTCOME_UNKNOWN'}
+LEGAL_TRANSITIONS = {
+    S1: {S2, 'BLOCKED_S1', 'BLOCKED_UNKNOWN_DATA', 'UNSUPPORTED_DATA', 'STOPPED_HISTORY_SHORT'},
+    S2: {S3, 'QUOTA_PAUSED', 'BLOCKED_S2', 'BLOCKED_IMPLEMENTATION',
+         'OUTCOME_UNKNOWN', 'FINISHED_UNVERIFIED'},
+    S3: {S4, 'STOPPED_V1_FAIL', 'STOPPED_HISTORY_SHORT', 'BLOCKED_ACCOUNT',
+         'DATA_PARITY_MISMATCH', 'BLOCKED_WARNING_SENSITIVITY', 'BLOCKED_S3'},
+    S4: {'NEED_WEB_R1', 'BLOCKED_S4'},
+    'NEED_WEB_R1': AUDIT_OUTCOMES,
+    'DATA_PARITY_MISMATCH': {S3},
+    **{stage: {S2} for stage in CODING_RETRY},
+    **{stage: AUDIT_OUTCOMES for stage in AUDIT_RETRY},
+}
+
+
+def audit_eligible(stage, retry):
+    return stage == 'NEED_WEB_R1' or (retry and stage in AUDIT_RETRY)
+
+
+def assert_legal_transition(from_stage, to_stage):
+    if to_stage not in LEGAL_TRANSITIONS.get(from_stage, set()):
+        raise ValueError(f'非法流水线状态迁移：{from_stage} -> {to_stage}')
+
+
+def commit_transition(path, state, next_stage):
+    stage = state['state']
+    assert_legal_transition(stage, next_stage)
+    state.setdefault('history', []).append(dict(stage=stage, outcome=next_stage,
+                                                at=datetime.now(timezone.utc).isoformat()))
+    state['state'] = next_stage
+    handoff.save_json(path, state, durable=True)
+
+
+def block_unconfirmed(state, path):
+    if state['state'] == 'OUTCOME_UNKNOWN':
+        return True
+    if not has_unconfirmed_attempts(state):
+        return False
+    state['error'] = '尚未确认已登记的模型进程树退出'
+    commit_transition(path, state, 'OUTCOME_UNKNOWN')
+    return True
+
+
+def clear_quota(state):
+    for key in ('quota_limited', 'quota_reason', 'resets_at', 'backend', 'account_profile', 'limit_scope'):
+        state.pop(key, None)
 
 
 def run_candidate_to_v1(
@@ -1126,10 +1497,11 @@ def run_candidate_to_v1(
     state = tick(job, retry_blocked=retry_blocked, routing_overrides=routing_overrides)
     while state['state'] in ACTIVE:
         state = tick(job, routing_overrides=routing_overrides)
-    if auto_audit and state['state'] == 'NEED_WEB_R1':
+    if auto_audit and audit_eligible(state['state'], retry_blocked):
         state = run_post_v1_audit(
             job,
             routing_overrides=routing_overrides,
+            retry_blocked=retry_blocked,
             codex_runner=codex_runner,
             gemini_runner=gemini_runner,
         )
@@ -1139,33 +1511,113 @@ def run_candidate_to_v1(
 MAX_CONCURRENT_WORKERS = 10
 
 
+def _batch_dependencies(root, name, retry_blocked, routing_overrides, auto_audit):
+    job = job_path(root, name)
+    path = child(job, STATE)
+    if not path.is_file():
+        return [], [], None  # The worker reports candidate-local input failures.
+    state = json_object(plain_file(path))
+    stage = state['state']
+    coding = stage in (S1, S2) or (retry_blocked and stage in CODING_RETRY)
+    audit = auto_audit and (stage in ACTIVE or audit_eligible(stage, retry_blocked)
+                            or (retry_blocked and stage == 'DATA_PARITY_MISMATCH'))
+    routes, dependencies = [], []
+    if coding or audit:
+        config = json_object(child(job, 'config.json', file=True))
+        selected = model_routes(config, routing_overrides)
+        host = config.get('execution_host')
+        if coding:
+            coding_route = model_backends.resolve_route(
+                {'backend': model_backends.CODEX_BACKEND, **selected['coding']})
+            routes.append(coding_route)
+            dependencies.extend(batch.model_dependencies(
+                coding_route, host or runtime_placement.require_stage_host('stage_3_coding'), coding=True))
+        if audit:
+            audit_routes = dual_audit_runner.resolved_routes(
+                selected['audit'], {**config, 'gemini_route': selected.get('gemini')})
+            for route in audit_routes.values():
+                audit_host = ('web' if route['backend'] == model_backends.GEMINI_WEB_BACKEND else
+                              host or runtime_placement.require_stage_host('stage_5_dual_audit'))
+                routes.append(route)
+                dependencies.extend(batch.model_dependencies(route, audit_host))
+    return routes, dependencies, handoff.digest(path)
+
+
 def run_parallel(root, candidates, *, workers=3, retry_blocked=False, routing_overrides=None, auto_audit=False):
     """Run multiple independent candidates concurrently (up to MAX_CONCURRENT_WORKERS=10)."""
     unique = list(dict.fromkeys(candidates))
     if not unique:
         return {}
     max_workers = max(1, min(int(workers), MAX_CONCURRENT_WORKERS, len(unique)))
-    results = {}
+    results, queued = {}, {}
+    dispatch = batch.BatchDispatchController()
+    remaining = iter(unique)
+    kwargs = dict(retry_blocked=retry_blocked, routing_overrides=routing_overrides)
+    if auto_audit:
+        kwargs['auto_audit'] = True
+
+    def run(name):
+        with dispatch.bind():
+            return run_candidate_to_v1(root, name, **kwargs)
+
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        kwargs = dict(retry_blocked=retry_blocked, routing_overrides=routing_overrides)
-        if auto_audit:
-            kwargs['auto_audit'] = True
-        futures = {
-            pool.submit(
-                run_candidate_to_v1,
-                root,
-                name,
-                **kwargs,
-            ): name
-            for name in unique
-        }
-        for future in as_completed(futures):
-            name = futures[future]
-            try:
-                results[name] = future.result()
-            except Exception as exc:
-                results[name] = dict(candidate=name, state='ERROR', error=diagnostic(exc))
+        futures = {}
+
+        def refill():
+            while len(futures) < max_workers and (name := next(remaining, None)) is not None:
+                try:
+                    routes, deps, state_sha = _batch_dependencies(
+                        root, name, retry_blocked, routing_overrides, auto_audit)
+                    waiting = dispatch.queued_state(routes, deps)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+                    results[name] = dict(candidate=name, state='ERROR', error=diagnostic(exc))
+                    continue
+                if waiting:
+                    results[name] = dict(candidate=name, state=waiting)
+                    queued[name] = dict(state=waiting, state_sha256=state_sha)
+                else:
+                    futures[pool.submit(run, name)] = name
+
+        refill()
+        while futures:
+            completed, _ = wait(futures, return_when=FIRST_COMPLETED)
+            # A worker records quota/dependency outcomes before its future can complete.
+            completed.update(future for future in futures if future.done())
+            for future in completed:
+                name = futures.pop(future)
+                try:
+                    results[name] = future.result()
+                except Exception as exc:
+                    results[name] = dict(candidate=name, state='ERROR', error=diagnostic(exc))
+            refill()
+    handoff.save_json(child(local_path(root), 'batch_summary.json'),
+                      dict(**dispatch.summary(), queued=queued,
+                           updated_at=datetime.now(timezone.utc).isoformat()), durable=True)
     return {name: results[name] for name in unique}
+
+
+def batch_status(root, *, auto_audit=False):
+    root = local_path(root)
+    if root == root.parent or any(item.is_relative_to(root) for item in FORBIDDEN):
+        raise ValueError('候选根目录包含生产路径')
+    states, queued = {}, {}
+    summary = child(root, 'batch_summary.json')
+    waiting = json_object(plain_file(summary)).get('queued', {}) if summary.is_file() else {}
+    for entry in sorted(root.iterdir()):
+        if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}', entry.name):
+            continue
+        candidate_path = child(root, entry.name)
+        if not candidate_path.is_dir():
+            continue
+        path = child(candidate_path, STATE)
+        if path.is_file():
+            path = plain_file(path)
+            states[entry.name] = json_object(path)
+            marker = waiting.get(entry.name, {})
+            if (marker.get('state') in batch.QUEUED
+                    and marker.get('state_sha256') == handoff.digest(path)):
+                queued[entry.name] = marker['state']
+    return batch.summarize(states, queued, auto_audit=auto_audit)
 
 
 def tick(job, *, retry_blocked=False, routing_overrides=None):
@@ -1174,26 +1626,31 @@ def tick(job, *, retry_blocked=False, routing_overrides=None):
             raise RuntimeError('已有进程处理候选')
         path = child(job, STATE, file=True)
         state = json_object(path)
+        if block_unconfirmed(state, path):
+            return state
         stage = state['state']
         if retry_blocked and stage == 'DATA_PARITY_MISMATCH':
             state.setdefault('recoveries', []).append(dict(
                 state=stage, error=state.pop('error', None), live_parity=state.pop('live_parity', None),
             ))
-            stage = state['state'] = S3
-            handoff.save_json(path, state, durable=True)
-        if retry_blocked and stage in ('BLOCKED_S2', 'BLOCKED_IMPLEMENTATION', 'QUOTA_PAUSED'):
+            commit_transition(path, state, S3)
+            stage = S3
+        exhausted = stage == 'FINISHED_UNVERIFIED' and (state.get('repair_budget_exhausted')
+                                                        or state.get('repair_turns_used', 0) >= 1)
+        if retry_blocked and stage in CODING_RETRY and not exhausted:
             previous = state.pop('attempts', [])
-            state.pop('quota_limited', None)
+            clear_quota(state)
+            state.pop('resume_session', None)
+            state.pop('resume_attempt', None)
             state.setdefault('recoveries', []).append(dict(
                 state=stage, error=state.pop('error', None), attempts=previous,
             ))
             for attempt in reversed(previous):
                 if attempt.get('session'):
-                    state['resume_session'] = attempt['session']
+                    state['resume_attempt'] = attempt
                     break
+            commit_transition(path, state, S2)
             stage = S2
-            state['state'] = S2
-            handoff.save_json(path, state, durable=True)
         if stage not in ACTIVE:
             return state
         config = json_object(child(job, 'config.json', file=True))
@@ -1206,14 +1663,17 @@ def tick(job, *, retry_blocked=False, routing_overrides=None):
                 next_stage = replay_and_score(job, config, state)
             else:
                 next_stage = build_audit(job, state, config, routing_overrides)
+        except batch.QuotaPaused as exc:
+            state.update(exc.result, error=diagnostic(exc))
+            next_stage = 'QUOTA_PAUSED'
+        except runtime_placement.OutcomeUnknown as exc:
+            state['error'] = diagnostic(exc)
+            next_stage = 'OUTCOME_UNKNOWN'
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
                 subprocess.SubprocessError) as exc:
             next_stage = 'BLOCKED_' + stage.split('_', 1)[0]
             state['error'] = diagnostic(exc)
-        state['history'].append(dict(stage=stage, outcome=next_stage,
-                                     at=datetime.now(timezone.utc).isoformat()))
-        state['state'] = next_stage
-        handoff.save_json(path, state, durable=True)
+        commit_transition(path, state, next_stage)
         return state
 
 
@@ -1237,14 +1697,19 @@ def main(argv=None):
             if command in ('run-to-v1', 'run-full'):
                 subcommand.add_argument('--auto-audit', action='store_true')
             model_routing.add_cli_options(subcommand)
-    batch = commands.add_parser('run-batch')
-    batch.add_argument('candidates', nargs='+')
-    batch.add_argument('--workers', type=int, default=3)
-    batch.add_argument('--retry-blocked', action='store_true')
-    batch.add_argument('--auto-audit', action='store_true')
-    model_routing.add_cli_options(batch)
+    batch_command = commands.add_parser('run-batch')
+    batch_command.add_argument('candidates', nargs='+')
+    batch_command.add_argument('--workers', type=int, default=3)
+    batch_command.add_argument('--retry-blocked', action='store_true')
+    batch_command.add_argument('--auto-audit', action='store_true')
+    model_routing.add_cli_options(batch_command)
+    status = commands.add_parser('batch-status')
+    status.add_argument('--auto-audit', action='store_true')
     args = parser.parse_args(argv)
     try:
+        if args.command == 'batch-status':
+            print(json.dumps(batch_status(args.root, auto_audit=args.auto_audit), ensure_ascii=False, indent=2))
+            return 0
         if args.command == 'run-batch':
             overrides = model_routing.cli_overrides(args)
             results = run_parallel(
@@ -1256,11 +1721,7 @@ def main(argv=None):
                 auto_audit=args.auto_audit,
             )
             print(json.dumps(results, ensure_ascii=False, indent=2))
-            failed = any(
-                item.get('state', '').startswith('BLOCKED_')
-                or item.get('state') in ('ERROR', 'DATA_PARITY_MISMATCH')
-                for item in results.values()
-            )
+            failed = any(batch.failed_exit(item['state']) for item in results.values())
             return int(failed)
         job = job_path(args.root, args.candidate)
         if args.command == 'init':
@@ -1269,16 +1730,17 @@ def main(argv=None):
             state = json_object(child(job, STATE, file=True))
         elif args.command == 'run-audit':
             overrides = model_routing.cli_overrides(args)
-            state = run_post_v1_audit(job, routing_overrides=overrides)
+            state = run_post_v1_audit(job, routing_overrides=overrides, retry_blocked=args.retry_blocked)
         else:
             overrides = model_routing.cli_overrides(args)
             state = tick(job, retry_blocked=args.retry_blocked, routing_overrides=overrides)
             while args.command in ('run-to-v1', 'run-full') and state['state'] in ACTIVE:
                 state = tick(job, routing_overrides=overrides)
-            if (args.command == 'run-full' or getattr(args, 'auto_audit', False)) and state['state'] == 'NEED_WEB_R1':
-                state = run_post_v1_audit(job, routing_overrides=overrides)
+            if ((args.command == 'run-full' or getattr(args, 'auto_audit', False))
+                    and audit_eligible(state['state'], args.retry_blocked)):
+                state = run_post_v1_audit(job, routing_overrides=overrides, retry_blocked=args.retry_blocked)
         print(json.dumps(state, ensure_ascii=False, indent=2))
-        return int(state['state'].startswith('BLOCKED_') or state['state'] == 'DATA_PARITY_MISMATCH')
+        return int(batch.failed_exit(state['state']))
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(2, diagnostic(exc) + '\n')
 

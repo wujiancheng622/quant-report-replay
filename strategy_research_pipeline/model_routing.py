@@ -25,6 +25,10 @@ OPTIONAL_FIELDS = {
     'audit': {'backend'},
     'gemini': {'backend', 'model'},
 }
+QUOTA_FIELDS = ('account_profile', 'limit_scope')
+for stage in (*sorted(PLUGGABLE_STAGES), 'gemini'):
+    FIELDS[stage] += QUOTA_FIELDS
+    OPTIONAL_FIELDS[stage].update(QUOTA_FIELDS)
 OPTIONS = {
     f'{stage}_{field}': (stage, field)
     for stage in ('design_review', 'coding', 'audit', 'gemini')
@@ -107,8 +111,10 @@ def load(overrides=None, *, environ=None, check_path=Path, legacy_model=None):
             value = routes.get(stage, {}).get(field)
             if field == 'backend':
                 allowed = GEMINI_BACKENDS if stage == 'gemini' else BACKENDS
+                if stage == 'coding':
+                    allowed = allowed | {'agy_cli'}
                 valid = isinstance(value, str) and value in allowed
-            elif field == 'model':
+            elif field == 'model' or field in QUOTA_FIELDS:
                 valid = isinstance(value, str) and bool(
                     re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*', value)
                 )

@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import json
 import os
 from pathlib import Path
 import re
@@ -56,20 +57,73 @@ def _cleanup(owner, worker, worker_identity, tag, scope):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
         except (OSError, subprocess.TimeoutExpired):
             pass
-    members = _worker_processes(owner, tag)
-    current = _identity(worker)
-    if current is None or current[2] == worker_identity:
-        try:
-            os.killpg(worker, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    for pid, start in members.items():
-        info = _identity(pid)
-        if info and info[2] == start:
+    deadline = monotonic() + 5
+    while True:
+        members = _worker_processes(owner, tag)
+        current = _identity(worker) if worker else None
+        if current and current[2] == worker_identity and current[0] != 'Z':
             try:
-                os.kill(pid, signal.SIGKILL)
+                os.killpg(worker, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        elif not members:
+            return True
+        for pid, start in members.items():
+            info = _identity(pid)
+            if info and info[2] == start:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        if monotonic() >= deadline:
+            return False
+        sleep(0.05)
+
+
+def _cancel(args):
+    import fcntl
+
+    # Fence a transport that may have been interrupted before the worker launch.
+    args.cancelled.touch(exist_ok=True)
+    try:
+        heartbeat = args.heartbeat.open()
+    except FileNotFoundError:
+        return _cleanup(None, None, None, args.tag, f'{args.tag}.scope')
+    with heartbeat:
+        fcntl.flock(heartbeat, fcntl.LOCK_SH)
+        try:
+            record = json.load(heartbeat)
+        except ValueError:
+            return False
+    owner = record.get('owner')
+    identity = _identity(owner) if owner else None
+    if not identity or identity[2] != record.get('owner_start'):
+        owner = None
+    return _cleanup(owner, record.get('worker'), record.get('worker_start'), args.tag, record.get('scope'))
+
+
+def _isolate(args):
+    work, backend, home, executable, *argv = args.command
+    runtime_by_backend = {
+        'codex_cli': ('.codex/auth.json',),
+        'opencode_cli': ('.local/share/opencode/auth.json',),
+        'agy_cli': ('.gemini/antigravity-cli/antigravity-oauth-token', '.gemini/antigravity-cli/bin/agentapi',
+                    '.gemini/antigravity-cli/cache/default_project_id.txt', '.config/antigravity/credential-user-scope'),
+    }
+    command = ['/usr/bin/bwrap', '--unshare-pid', '--unshare-ipc', '--die-with-parent',
+               '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp']
+    for path in ('/usr', '/bin', '/lib', '/lib64', '/etc'):
+        if Path(path).exists():
+            command.extend(['--ro-bind', path, path])
+    # Bind individual runtime files and use a fresh HOME view. Provider history,
+    # tool hooks and prior R2/health sessions stay outside the mount namespace.
+    for relative in runtime_by_backend[backend]:
+        path = Path(home) / relative
+        if path.is_file():
+            command.extend(['--ro-bind', str(path.resolve(strict=True)), str(path)])
+    command.extend(['--ro-bind', str(Path(executable).resolve(strict=True)), executable])
+    command.extend(['--ro-bind', work, work, '--chdir', work, '--', executable, *argv])
+    os.execv(command[0], command)
 
 
 def _watch(args):
@@ -92,8 +146,9 @@ def _watch(args):
         if now - last_update >= 20 or (deadline is not None and now >= deadline):
             break
         sleep(0.25)
-    _cleanup(owner, worker, worker_start, args.tag, scope)
-    args.heartbeat.unlink(missing_ok=True)
+    identity = _identity(owner)
+    return _cleanup(owner if identity and identity[2] == owner_start else None,
+                    worker, worker_start, args.tag, scope)
 
 
 def _systemd_scope(tag):
@@ -108,6 +163,8 @@ def _systemd_scope(tag):
 
 
 def _run(args):
+    import fcntl
+
     # Keep detached descendants attributable even if they clear the environment.
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise OSError(ctypes.get_errno(), 'PR_SET_CHILD_SUBREAPER')
@@ -119,38 +176,50 @@ def _run(args):
         command = ['timeout', '--foreground', '-k', '10s', f'{args.timeout}s', *command]
     if scope:
         command = ['systemd-run', '--user', '--scope', '--quiet', '--unit', scope, '--', *command]
-    args.heartbeat.touch(exist_ok=False)
     owner = os.getpid()
     worker = None
     watchdog = None
     worker_start = ''
+    owns_heartbeat = False
+    confirmed = False
     try:
-        worker = subprocess.Popen(command, cwd=args.work, stdin=sys.stdin, start_new_session=True)
-        identity = _identity(worker.pid)
-        if identity is None:
-            return worker.wait()
-        worker_start = identity[2]
-        watchdog = subprocess.Popen(
-            [sys.executable, __file__, 'watch', args.tag, str(args.timeout),
-             str(owner), str(worker.pid), _identity(owner)[2], worker_start, scope],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        if args.cancelled.exists():
+            return 125
+        with args.heartbeat.open('x') as heartbeat:
+            owns_heartbeat = True
+            fcntl.flock(heartbeat, fcntl.LOCK_EX)
+            if args.cancelled.exists():
+                return 125
+            worker = subprocess.Popen(command, cwd=args.work, stdin=sys.stdin, start_new_session=True)
+            identity = _identity(worker.pid)
+            worker_start = identity[2] if identity else ''
+            owner_start = _identity(owner)[2]
+            json.dump(dict(owner=owner, owner_start=owner_start, worker=worker.pid,
+                           worker_start=worker_start, scope=scope), heartbeat)
+            heartbeat.flush()
+        if identity:
+            watchdog = subprocess.Popen(
+                [sys.executable, __file__, 'watch', args.tag, str(args.timeout),
+                 str(owner), str(worker.pid), owner_start, worker_start, scope],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
         code = worker.wait()
-        return code if code >= 0 else 128 - code
     finally:
         if watchdog and watchdog.poll() is None:
             watchdog.kill()
             watchdog.wait()
-        if worker:
-            _cleanup(owner, worker.pid, worker_start, args.tag, scope)
-            worker.wait()
-        args.heartbeat.unlink(missing_ok=True)
+        confirmed = _cleanup(owner, worker.pid if worker else None, worker_start, args.tag, scope)
+        if owns_heartbeat and confirmed:
+            args.heartbeat.unlink(missing_ok=True)
+    if not confirmed:
+        return 125
+    return code if code >= 0 else 128 - code
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=('run', 'run-session', 'watch'))
+    parser.add_argument('mode', choices=('run', 'run-session', 'watch', 'cleanup', 'isolate'))
     parser.add_argument('tag')
     parser.add_argument('timeout', type=int)
     parser.add_argument('command', nargs=argparse.REMAINDER)
@@ -158,9 +227,15 @@ def main():
     if not re.fullmatch(r'qwl_[0-9a-f]{32}', args.tag):
         parser.error('invalid worker tag')
     args.heartbeat = Path('/tmp') / f'qwl_hb_{args.tag}'
+    args.cancelled = Path('/tmp') / f'qwl_cancel_{args.tag}'
+    if args.mode == 'cleanup':
+        confirmed = _cancel(args)
+        print(json.dumps({'confirmed_exited': confirmed}), flush=True)
+        return 0 if confirmed else 1
+    if args.mode == 'isolate':
+        return _isolate(args)
     if args.mode == 'watch':
-        _watch(args)
-        return 0
+        return 0 if _watch(args) else 125
     args.work, *args.command = args.command
     return _run(args)
 

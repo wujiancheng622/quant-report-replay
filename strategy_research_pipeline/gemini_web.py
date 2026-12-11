@@ -28,6 +28,8 @@ DOC_MIME = 'application/vnd.google-apps.document'
 DOCS = 'https://docs.google.com/document/d/'
 GMAIL = 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send'
 MAX_RESULT = 100_000
+MAX_LEGACY_INPUT = 230_000
+MAX_AUDIT_INPUT = 3_000_000
 BROWSER_FRESH = 'browser-fresh-neon-v1'
 _client_lock = Lock()
 
@@ -71,7 +73,7 @@ def _google_client():
     return RefreshingGoogle(), NoRedirect, ACCOUNT
 
 
-def api(method, url, payload=None, content_type='application/json'):
+def api(method, url, payload=None, content_type='application/json', *, max_bytes=300_000):
     client, no_redirect, _ = google()
     with client.refresh_lock:
         if client.access_token is None or time.monotonic() >= client.deadline:
@@ -85,8 +87,8 @@ def api(method, url, payload=None, content_type='application/json'):
     for attempt in range(3):
         try:
             with build_opener(no_redirect()).open(Request(url, payload, headers, method=method), timeout=25) as response:
-                result = response.read(300_001)
-            if len(result) > 300_000:
+                result = response.read(max_bytes + 1)
+            if len(result) > max_bytes:
                 raise WebPending('Google API 回执超过预设上限')
             return result
         except HTTPError as exc:
@@ -94,7 +96,11 @@ def api(method, url, payload=None, content_type='application/json'):
             delay = int(retry) if retry.isdigit() else 2 ** attempt
             if method != 'GET' or attempt == 2 or exc.code not in (429, 500, 502, 503, 504) or delay > 30:
                 error = ApiIncomplete if method == 'GET' and exc.code in (429,500,502,503,504) else WebPending
-                raise error(f'Google API 返回 HTTP {exc.code}') from None
+                failure = error(f'Google API 返回 HTTP {exc.code}')
+                failure.code = exc.code
+                if exc.code == 429 and retry.isdigit():
+                    failure.resets_at = time.time() + int(retry)
+                raise failure from None
             time.sleep(max(1, delay))
         except (OSError, URLError):
             if method != 'GET' or attempt == 2:
@@ -355,6 +361,17 @@ def route(parent, phase):
     return lane, routing['task_url']
 
 
+def require_blind_channel(root, routing):
+    """A new blind input must not reach a Task that already has another audit turn."""
+    lane, task_url, *_ = routing
+    if task_url == BROWSER_FRESH or (root / 'cloud.json').is_file():
+        return
+    for manifest in root.parent.parent.glob('*/*/cloud.json'):
+        prior = read_json(manifest)
+        if prior.get('lane') == lane or prior.get('task_url') == task_url:
+            raise WebUncertain('新版盲审输入需要新的 Task 会话')
+
+
 def accept_browser_start(attempt, proof):
     """Register the trusted local browser worker's observation."""
     job = read_json(attempt/'cloud.json')
@@ -554,6 +571,8 @@ def browser_output_pending(attempt, deadline):
 
 
 def input_wire(phase, schema, binding_hash, instruction):
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', phase) or not re.fullmatch(r'[0-9a-f]{64}', binding_hash):
+        raise WebPending('网页阶段或完整输入指纹无效')
     request_id = 'qrw-' + binding_hash[:24]
     preface = (
         f'任务号 {request_id}。请求指纹 {binding_hash}。阶段 {phase}。\n'
@@ -566,9 +585,18 @@ def input_wire(phase, schema, binding_hash, instruction):
     return (preface + instruction + f'\n[INPUT_END {request_id}]\n').encode()
 
 
+def _export_input(job):
+    url = f'{DRIVE}/{job["input_id"]}/export?mimeType=text%2Fplain'
+    size = job.get('input_size', 0)
+    if MAX_LEGACY_INPUT < size <= MAX_AUDIT_INPUT:
+        # Docs can add paragraph separators while round-tripping the frozen body.
+        return api('GET', url, max_bytes=min(MAX_AUDIT_INPUT, size) + 300_000)
+    return api('GET', url)
+
+
 def input_export(job):
     version = document(job['input_id'], job['input_name'])
-    raw = api('GET', f'{DRIVE}/{job["input_id"]}/export?mimeType=text%2Fplain')
+    raw = _export_input(job)
     if version != document(job['input_id'], job['input_name']):
         raise WebUncertain('远端输入在读取期间变动，保留原任务')
     return version, raw
@@ -586,7 +614,7 @@ def docs_revision(job):
 def revision_export(job):
     document(job['input_id'],job['input_name'])
     revision = docs_revision(job)
-    raw = api('GET', f'{DRIVE}/{job["input_id"]}/export?mimeType=text%2Fplain')
+    raw = _export_input(job)
     if revision != docs_revision(job):
         raise WebUncertain('远端正文在读取期间变动，保留原任务')
     return revision,raw
@@ -650,6 +678,8 @@ def create_documents(root, phase, binding_hash, lane, task_url, lease, wire, fre
     request_id = 'qrw-' + binding_hash[:24]
     job = dict(request_id=request_id, request_sha256=binding_hash, phase=phase, lane=lane, task_url=task_url,
                input_name=request_id+'-input', output_name=request_id+'-output', wire_sha256=sha256(wire).hexdigest())
+    if freeze_input and len(wire) > MAX_LEGACY_INPUT:
+        job['input_size'] = len(wire)
     if lease:
         job['lease_id'] = lease[0]
     (root/'wire.bin').write_bytes(wire)
@@ -685,6 +715,7 @@ def execute(root, phase, schema, binding_hash, instruction, deadline, routing, *
     lane, task_url, *lease = routing
     root.mkdir(exist_ok=True)
     request_id = 'qrw-' + binding_hash[:24]
+    wire = input_wire(phase, schema, binding_hash, instruction)
     manifest = root/'cloud.json'
     if manifest.exists():
         job = read_json(manifest)
@@ -695,14 +726,16 @@ def execute(root, phase, schema, binding_hash, instruction, deadline, routing, *
         if any((root/name).is_file() for name in ('browser-request.json','browser-click-intent.json',
                                                   'browser-start.json','gmail.json','gmail-attempt.json')):
             raise WebUncertain('已有网页提交证据但缺失原云端文档清单，禁止重新创建派发')
-        wire = input_wire(phase,schema,binding_hash,instruction)
-        if len(wire)>230_000:
+        limit = MAX_AUDIT_INPUT if require_input and freeze_input and phase in ('r1', 'r2', 'health') else MAX_LEGACY_INPUT
+        if len(wire) > limit:
             raise WebPending('网页 Task 输入超过试点证据预算')
         job = create_documents(root,phase,binding_hash,lane,task_url,lease,wire,freeze_input)
     if job.get('lease_id') != (lease[0] if lease else None):
         raise WebPending('云端文档属于其他工位批次')
     if sha256((root/'wire.bin').read_bytes()).hexdigest() != job['wire_sha256']:
         raise WebPending('已记录的文档输入指纹不吻合')
+    if require_input and sha256(wire).hexdigest() != job['wire_sha256']:
+        raise WebUncertain('当前输入正文与已绑定网页请求不符')
     if lease:
         track_request(lease[0], binding_hash)
     browser = task_url == BROWSER_FRESH

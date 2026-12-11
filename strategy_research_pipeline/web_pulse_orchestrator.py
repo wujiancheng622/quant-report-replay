@@ -80,6 +80,7 @@ import managed_replay
 import quant_gate
 import review_preflight as market
 import runner
+import runtime_placement
 import simulation_gate
 import source_grounding
 import v1_handoff as handoff
@@ -257,8 +258,20 @@ class Pulse:
                     until = now + 1
                 return dict(status='WAIT_BG', busy_until=until)
             state = read_json(self.state_file)
+            if state['state'] == 'OUTCOME_UNKNOWN' or has_unconfirmed_attempts(state):
+                return dict(status='OUTCOME_UNKNOWN', active_attempts=state.get('active_attempts', {}))
             version = state['state_version']
             previous_bg = state['background']
+            if previous_bg:
+                attempt = strict_child(self.job, previous_bg['path'])
+                exit_file = strict_child(attempt, 'exit_meta.json')
+                if exit_file.is_file():
+                    meta = read_json(exit_file)
+                    if (meta.get('request_sha256') == previous_bg['request_sha256']
+                            and meta.get('confirmed_exited') is False):
+                        state.update(state='OUTCOME_UNKNOWN', hold_reason='后台进程树退出尚未确认')
+                        self.commit(version, owner, state)
+                        return dict(status='OUTCOME_UNKNOWN', active_attempts={})
             try:
                 config = read_json(strict_child(self.job, CONFIG, file=True))
                 hints(self.job, config, state)
@@ -838,6 +851,7 @@ def worker(job, relative):
     for path in streams:
         path.touch(exist_ok=False)
     code, error, output, command = 1, '', None, None
+    confirmed_exited = True
     workspace = strict_child(job, request['workspace'])
     try:
         state = read_json(job / STATE)
@@ -877,22 +891,31 @@ def worker(job, relative):
                                         effort, phase == 'implement')
                 wire = request['instruction']
             with streams[0].open('wb') as stdout, streams[1].open('wb') as stderr:
-                finished = subprocess.run(command, cwd=workspace, env=environment,
-                                          input=wire.encode(),
-                                          stdout=stdout, stderr=stderr, timeout=request['deadline'],
-                                          creationflags=subprocess.CREATE_NO_WINDOW)
-            code = finished.returncode
+                owned = runtime_placement.OwnedProcess(
+                    command, lambda pid, created: immutable(
+                        attempt / 'process.json', dict(pid=pid, creation_time=created, request_sha256=request_sha)),
+                    cwd=workspace, env=environment, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                try:
+                    owned.process.communicate(wire.encode(), timeout=request['deadline'])
+                    code = owned.process.returncode
+                finally:
+                    if not owned.cleanup():
+                        raise runtime_placement.OutcomeUnknown('后台进程树退出尚未确认')
             if phase == 'replay' and code == 0:
                 output = replay_receipt(job, state, request['binding'])
         isolation(job, state, closing=False)
         if phase in ('implement', 'replay'):
             require(sealed_evidence(workspace, state['book_inputs']) == state['book_inputs'],
                     '后台退出后 S5 冻结输入被修改')
+    except runtime_placement.OutcomeUnknown as exc:
+        confirmed_exited, code, error = False, 1, str(exc)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, pilot.Pending,
             subprocess.SubprocessError) as exc:
         code, error = 1, f'{type(exc).__name__}: {exc}'
     put(attempt / 'exit_meta.json', dict(
-        request_sha256=request_sha, phase=phase, returncode=code, reason=error,
+        request_sha256=request_sha, phase=phase, returncode=code, reason=error, confirmed_exited=confirmed_exited,
         stdout_sha256=digest(streams[0]), stderr_sha256=digest(streams[1]),
         workspace=request['workspace'], mail='disabled', network='disabled',
         allowlist=[request['workspace']], allowed_data_port=8002, output=output,
@@ -1084,6 +1107,12 @@ def state_lease(job, now):
         finally:
             if read_json(record)['owner'] == owner:
                 record.unlink()
+
+
+def has_unconfirmed_attempts(state):
+    """Both Pulse entry points must respect outstanding model process ownership."""
+    return any(record.get('cleanup_state') != 'confirmed'
+               for record in (state.get('active_attempts') or {}).values())
 
 
 def schema_errors(value, schema, location='$'):
