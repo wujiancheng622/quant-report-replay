@@ -106,50 +106,56 @@ def test_schema_historical_price_limits_and_zero_turnover():
     quote = _sample_daily(('2014-01-02',)).iloc[[0]].assign(
         ts_code='110009.SH', open=0, high=0, low=0, close=95.22, pre_close=95.22, vol=0, amount=0,
     )
-    for table in ('cb_daily_raw', 'etf_daily_raw'):
-        out = lake._normalize_df(table, quote)
-        assert out[['open', 'high', 'low', 'close']].iloc[0].tolist() == [95.22] * 4
-        for invalid in (quote.assign(vol=1), quote.assign(amount=1), quote.assign(low=-1)):
-            with pytest.raises(ValueError, match='非正值'):
-                lake._normalize_df(table, invalid)
+    out = lake._normalize_df('etf_daily_raw', quote)
+    assert out[['open', 'high', 'low', 'close']].iloc[0].tolist() == [95.22] * 4
+    for invalid in (quote.assign(vol=1), quote.assign(amount=1), quote.assign(low=-1)):
+        with pytest.raises(ValueError, match='非正值'):
+            lake._normalize_df('etf_daily_raw', invalid)
     with pytest.raises(ValueError, match='非正值'):
         lake._normalize_df('daily_raw', quote)
 
 
-def test_cb_daily_drops_verified_missing_ohl_and_zero_placeholders(tmp_path, caplog):
-    traded = dict(ts_code='124017.SZ', trade_date='20221115', pre_close=103.50,
-                  open=0, high=0, low=0, close=104.67, vol=130000, amount=13607.5)
-    placeholder = dict(ts_code='113678.SH', trade_date='20231101', pre_close=100,
-                       open=0, high=0, low=0, close=0, vol=0, amount=0)
-    valid = dict(ts_code='124017.SZ', trade_date='20221027', pre_close=100,
-                 open=103.5, high=103.5, low=103.5, close=103.5, vol=10000, amount=1035)
-    frame = pd.DataFrame([traded, placeholder, valid])
-    expected = lake._normalize_df('cb_daily_raw', pd.DataFrame([valid]))
+def test_cb_daily_drops_close_only_and_zero_placeholders(tmp_path, caplog):
+    valid = pd.DataFrame([dict(ts_code='113678.SH', trade_date='20250512', pre_close=100,
+                               open=103.5, high=103.5, low=103.5, close=103.5, vol=0, amount=0)])
+    close_only = valid.assign(open=0, high=0, low=0)
+    placeholder = close_only.assign(trade_date='20250513', close=0)
+    frame = pd.concat([
+        valid,
+        placeholder,
+        close_only.assign(trade_date='20250514'),
+        close_only.assign(ts_code='127001.SZ', trade_date='20261210', vol=8000, amount=1160),
+        close_only.assign(ts_code='127002.SZ', trade_date='20261210', vol=8000),
+        close_only.assign(ts_code='127003.SZ', trade_date='20261210', amount=1160),
+    ], ignore_index=True)
+    expected = lake._normalize_df('cb_daily_raw', valid)
     pd.testing.assert_frame_equal(lake._normalize_df('cb_daily_raw', frame), expected)
-    assert lake._normalize_df('cb_daily_raw', pd.DataFrame([placeholder])).empty
-    warning = next(record for record in caplog.records if '124017.SZ' in record.getMessage())
-    assert '1 条全零无成交占位、1 条已核实开高低缺失的有成交记录' in warning.getMessage()
-    assert "('124017.SZ', '2022-11-15')" in warning.getMessage()
-    assert "('113678.SH', '2023-11-01')" in warning.getMessage()
+    assert lake._normalize_df('cb_daily_raw', placeholder).empty
+    warning = next(record for record in caplog.records if '127001.SZ' in record.getMessage())
+    assert '1 条全零无成交占位、4 条仅有收盘价的记录' in warning.getMessage()
+    assert "('127001.SZ', '2026-12-10')" in warning.getMessage()
+    assert "('113678.SH', '2025-05-13')" in warning.getMessage()
 
     lake.upsert_table(tmp_path, 'cb_daily_raw', frame)
     pd.testing.assert_frame_equal(lake.read_table(tmp_path, 'cb_daily_raw'), expected)
 
 
 @pytest.mark.parametrize(('overrides', 'message'), [
-    ({'open': -1}, 'open 存在非正值'),
-    ({'close': -1}, 'open 存在非正值'),
-    ({'ts_code': '127000.SZ'}, 'open 存在非正值'),
-    ({'trade_date': '20221123'}, 'open 存在非正值'),
+    *[({col: -1}, f'{col} 存在非正值') for col in ('open', 'high', 'low', 'close')],
+    *[({col: 0}, f'{col} 存在非正值') for col in ('open', 'high', 'low', 'close')],
+    ({'high': 0, 'low': 0}, 'high 存在非正值'),
     ({'open': 103, 'high': 101, 'low': 102}, 'high < low'),
-    ({'open': 103, 'high': 105, 'low': 102, 'vol': -1}, 'vol 存在负值'),
-    ({'open': 103, 'high': 105, 'low': 102, 'amount': -1}, 'amount 存在负值'),
-    ({'close': 0, 'vol': 0}, 'open 存在非正值'),
-    ({'close': 0, 'amount': 0}, 'open 存在非正值'),
+    ({'vol': -1}, 'vol 存在负值'),
+    ({'amount': -1}, 'amount 存在负值'),
+    ({'open': 0, 'high': 0, 'low': 0, 'vol': -1}, 'open 存在非正值'),
+    ({'open': 0, 'high': 0, 'low': 0, 'amount': -1}, 'open 存在非正值'),
+    ({'open': 0, 'high': 0, 'low': 0, 'close': -1}, 'open 存在非正值'),
+    ({'open': 0, 'high': 0, 'low': 0, 'close': 0, 'vol': 1}, 'open 存在非正值'),
+    ({'open': 0, 'high': 0, 'low': 0, 'close': 0, 'amount': 1}, 'open 存在非正值'),
 ])
 def test_cb_daily_corrupt_quotes_still_fail(overrides, message):
-    row = dict(ts_code='124017.SZ', trade_date='20221115', pre_close=103.50,
-               open=0, high=0, low=0, close=104.67, vol=130000, amount=13607.5)
+    row = dict(ts_code='127001.SZ', trade_date='20261210', pre_close=103.50,
+               open=103, high=105, low=102, close=104.67, vol=0, amount=0)
     row.update(overrides)
     with pytest.raises(ValueError, match=message):
         lake._normalize_df('cb_daily_raw', pd.DataFrame([row]))

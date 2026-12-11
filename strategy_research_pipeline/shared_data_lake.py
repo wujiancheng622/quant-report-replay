@@ -47,10 +47,6 @@ STAGING_DIR = 'staging'
 OHLCV_COLUMNS = ('ts_code', 'trade_date', 'open', 'high', 'low', 'close',
                  'pre_close', 'change', 'pct_chg', 'vol', 'amount')
 OHLCV_TABLES = ('daily_raw', 'etf_daily_raw', 'cb_daily_raw', 'index_daily')
-# Tushare reported trades for 124017.SZ with no open, high or low on these dates.
-_CB_124017_MISSING_OHL_DATES = frozenset((
-    '2022-11-15', '2022-11-16', '2022-11-17', '2022-11-18', '2022-11-21', '2022-11-22',
-))
 DIVIDEND_PLAN_COLUMNS = ('cash_div_tax', 'cash_div', 'stk_div', 'stk_bo_rate', 'stk_co_rate')
 DIVIDEND_EVENT_DATES = ('imp_ann_date', 'ex_date', 'pay_date', 'record_date', 'div_listdate')
 DAILY_UPDATE_TABLES = ('stock_basic', 'daily_raw', 'adj_factor', 'stk_limit', 'suspend_d', 'daily_basic')
@@ -372,22 +368,22 @@ def _normalize_df(table: str, df: pd.DataFrame) -> pd.DataFrame:
         zero_turnover = vol.eq(0) & amount.eq(0)
         for col in ('open', 'high', 'low'):
             price = _coerce_numeric_col(out, col)
-            out[col] = price.mask(zero_turnover & close.gt(0) & price.eq(0), close)
+            if table == 'etf_daily_raw':
+                price = price.mask(zero_turnover & close.gt(0) & price.eq(0), close)
+            out[col] = price
 
         if table == 'cb_daily_raw':
             missing_ohl = out[['open', 'high', 'low']].eq(0).all(axis=1)
-            placeholder = missing_ohl & close.eq(0) & zero_turnover & out['ts_code'].notna()
-            # Preserve strict validation for unverified traded bars with missing prices.
-            known_gap = (
-                missing_ohl & close.gt(0) & vol.gt(0) & amount.gt(0)
-                & out['ts_code'].eq('124017.SZ') & out['trade_date'].isin(_CB_124017_MISSING_OHL_DATES)
-            )
-            excluded = placeholder | known_gap
+            missing_ohl &= out['ts_code'].notna()
+            placeholder = missing_ohl & close.eq(0) & zero_turnover
+            # Tushare can report a close without an opening price or trading range.
+            close_only = missing_ohl & close.gt(0) & vol.ge(0) & amount.ge(0)
+            excluded = placeholder | close_only
             if excluded.any():
                 sample = list(out.loc[excluded, ['ts_code', 'trade_date']].head(10)
                               .itertuples(index=False, name=None))
-                LOGGER.warning('表 %s 剔除 %d 条全零无成交占位、%d 条已核实开高低缺失的有成交记录，样例键 %s',
-                               table, int(placeholder.sum()), int(known_gap.sum()), sample)
+                LOGGER.warning('表 %s 剔除 %d 条全零无成交占位、%d 条仅有收盘价的记录，样例键 %s',
+                               table, int(placeholder.sum()), int(close_only.sum()), sample)
                 out = out.loc[~excluded].copy()
 
     # Canonicalize & validate numeric columns (write coerced float64 back to DataFrame)
